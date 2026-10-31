@@ -5,6 +5,7 @@ import { PosLockGuard } from './components/shared/PosLockGuard'
 import LoginPage      from './pages/LoginPage'
 import RegisterPage   from './pages/RegisterPage'
 import DashboardPage  from './pages/DashboardPage'
+import OrdersPage     from './pages/OrdersPage'
 import ProfilePage    from './pages/ProfilePage'
 import StaffPage      from './pages/StaffPage'
 import RegistersPage  from './pages/RegistersPage'
@@ -62,6 +63,7 @@ export default function App() {
 
       {/* Dashboard-family routes — gated by capability, wrapped in the inactivity lock */}
       <Route path="/dashboard" element={<RequireCap cap="dashboard"><PosLockGuard><DashboardPage /></PosLockGuard></RequireCap>} />
+      <Route path="/orders"    element={<RequireCap cap="orders"><PosLockGuard><OrdersPage /></PosLockGuard></RequireCap>} />
       <Route path="/staff"     element={<RequireCap cap="staff"><PosLockGuard><StaffPage /></PosLockGuard></RequireCap>} />
       <Route path="/registers" element={<RequireCap cap="registers"><PosLockGuard><RegistersPage /></PosLockGuard></RequireCap>} />
       <Route path="/logs"      element={<RequireCap cap="logs"><PosLockGuard><LogsPage /></PosLockGuard></RequireCap>} />

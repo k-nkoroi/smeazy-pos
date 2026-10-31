@@ -1,7 +1,7 @@
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { LayoutDashboard, Grid3X3, UtensilsCrossed, Package, BarChart2, Users, User, LogOut, Monitor, CreditCard, ScrollText, Settings, BedDouble, Wallet } from 'lucide-react'
+import { LayoutDashboard, Grid3X3, UtensilsCrossed, Package, BarChart2, Users, User, LogOut, Monitor, CreditCard, ScrollText, Settings, BedDouble, Wallet, FileText } from 'lucide-react'
 import { useAuthStore, useDeviceStore } from '../../hooks/useAuth'
-import { can, isWaitstaffOnly } from '../../lib/permissions'
+import { can } from '../../lib/permissions'
 import clsx from 'clsx'
 
 export function Sidebar() {
@@ -14,6 +14,7 @@ export function Sidebar() {
   // Build nav from capabilities (union across all roles)
   const nav: { href: string; label: string; icon: any; show: boolean }[] = [
     { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, show: can(roles, 'dashboard') },
+    { href: '/orders',    label: 'Orders',    icon: FileText,        show: can(roles, 'orders') },
     { href: '/floor',     label: 'Floor Plan', icon: Grid3X3,        show: can(roles, 'pos') },
     { href: '/kitchen',   label: 'Kitchen',    icon: UtensilsCrossed, show: can(roles, 'kitchen') },
     { href: '/inventory', label: 'Inventory',  icon: Package,        show: can(roles, 'inventory') },

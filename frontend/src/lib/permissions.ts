@@ -35,15 +35,16 @@ export type Capability =
   | 'settings'    // business settings
   | 'accommodation' // Room status board (view for all dashboard roles; manual Ready action gated server-side to Storekeeper+)
   | 'customers'   // Customer directory + tab (partial-payment) settlement
+  | 'orders'      // Orders history, order detail, and receipt reprint
 
 const ROLE_CAPS: Record<string, Capability[]> = {
-  entrepreneur:      ['dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics','staff','registers','logs','settings','accommodation','customers'],
-  admin_staff:       ['dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics','staff','registers','logs','settings','accommodation','customers'],
-  executive_staff:   ['dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit','accommodation','customers'],
+  entrepreneur:      ['dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics','staff','registers','logs','settings','accommodation','customers','orders'],
+  admin_staff:       ['dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics','staff','registers','logs','settings','accommodation','customers','orders'],
+  executive_staff:   ['dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit','accommodation','customers','orders'],
   // Cashiers were given full dashboard access in 2.6.2 (per operator request):
   // every operation an admin/manager can perform. The matching server-side gate
   // change (cashier counts as manager) is in smeazy-common roles.
-  cashier:           ['dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit','registers','staff','logs','settings','accommodation','customers'],
+  cashier:           ['dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit','registers','staff','logs','settings','accommodation','customers','orders'],
   storekeeper:       ['dashboard','inventory','inventory_edit','accommodation'],
   operational_staff: ['pos','kitchen'],          // NO dashboard
   guest_contractor:  [],                         // profile only

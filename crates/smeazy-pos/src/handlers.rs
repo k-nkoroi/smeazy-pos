@@ -81,3 +81,14 @@ pub async fn get_customer(State(s): State<PosState>, Extension(ctx): Extension<T
 pub async fn update_customer(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateCustomerReq>) -> Result<(StatusCode, Json<ApiResponse<Customer>>), ApiError> {
     Ok(ApiResponse::ok(s.update_customer(&ctx, &id, req).await?))
 }
+
+// ── Orders history & detail (Phase 3) ─────────────────────────────────────────
+pub async fn list_all_orders(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Query(q): Query<ListOrdersQuery>) -> Result<(StatusCode, Json<ApiResponse<OrdersPageResponse>>), ApiError> {
+    Ok(ApiResponse::ok(s.list_all_orders(&ctx, q).await?))
+}
+pub async fn get_order_full_detail(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<OrderFullDetail>>), ApiError> {
+    Ok(ApiResponse::ok(s.get_order_full_detail(&ctx, &id).await?))
+}
+pub async fn reprint_order_receipt(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<OrderFullDetail>>), ApiError> {
+    Ok(ApiResponse::ok(s.reprint_order_receipt(&ctx, &id).await?))
+}

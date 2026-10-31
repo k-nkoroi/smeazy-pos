@@ -38,6 +38,90 @@ pub struct OrderWithItems {
     pub payments: Vec<PaymentRecord>,
 }
 
+// ── Orders history & detail (Phase 3) ─────────────────────────────────────────
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct ListOrdersQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub status: Option<String>,
+    pub payment_status: Option<String>,
+    pub table: Option<String>,
+    pub staff: Option<String>,
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrderSummaryRow {
+    pub id: String,
+    pub order_number: String,
+    pub opened_at: String,
+    pub closed_at: Option<String>,
+    pub table_id: Option<String>,
+    pub table_name: Option<String>,
+    pub customer_id: Option<String>,
+    pub customer_name: Option<String>,
+    pub customer_phone: Option<String>,
+    pub cashier_id: String,
+    pub cashier_name: Option<String>,
+    pub waitstaff_id: Option<String>,
+    pub waitstaff_name: Option<String>,
+    pub status: String,
+    pub payment_status: String,
+    pub total_amount: f64,
+    pub discount: f64,
+    pub amount_paid: f64,
+    pub balance_due: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OrdersPageResponse {
+    pub items: Vec<OrderSummaryRow>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub total_pages: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentDetailRecord {
+    pub id: String,
+    pub order_id: String,
+    pub method: String,
+    pub amount: f64,
+    pub reference: Option<String>,
+    pub confirmed_by: Option<String>,
+    pub confirmed_by_name: Option<String>,
+    pub confirmed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderStatusEvent {
+    pub timestamp: String,
+    pub event: String,
+    pub actor: Option<String>,
+    pub details: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OrderFullDetail {
+    #[serde(flatten)]
+    pub order: PosOrder,
+    pub order_number: String,
+    pub cashier_name: Option<String>,
+    pub net_amount: f64,
+    pub vat_amount: f64,
+    pub discount_type: Option<String>,
+    pub authorized_by: Option<String>,
+    pub authorized_by_name: Option<String>,
+    pub amount_paid: f64,
+    pub effective_balance: f64,
+    pub items: Vec<OrderItem>,
+    pub payments: Vec<PaymentDetailRecord>,
+    pub status_history: Vec<OrderStatusEvent>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateOrderReq {
     pub table_id: Option<String>,

@@ -638,8 +638,359 @@ impl PosService {
             // The order was cleared before payment — any Rooms tied to it were
             // never actually sold, so revert them to Ready.
             let _ = self.accommodation.revert_rooms_for_voided_order(&bid, order_id).await;
+            smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(
+                &bid, "order.void", "order", format!("Voided order #{}", Self::short_order_no(order_id)))
+                .actor(ctx.user_id.to_string())
+                .entity(order_id, format!("#{}", Self::short_order_no(order_id)))
+                .meta(&serde_json::json!({ "order_id": order_id }))).await;
         }
         Ok(())
+    }
+
+    pub fn short_order_no(order_id: &str) -> String {
+        let start = order_id.len().saturating_sub(6);
+        order_id[start..].to_uppercase()
+    }
+
+    fn compute_payment_status_and_balance(status: &str, total_amount: f64, discount: f64, balance_due: f64, amount_paid: f64) -> (String, f64) {
+        let amount_paid = round_money(amount_paid);
+        match status {
+            "voided" => ("voided".to_string(), 0.0),
+            "cancelled" => ("cancelled".to_string(), 0.0),
+            "paid" => ("paid".to_string(), 0.0),
+            "tab" => {
+                let eff_bal = round_money(balance_due.max(0.0));
+                if eff_bal <= 0.01 {
+                    ("paid".to_string(), 0.0)
+                } else if amount_paid > 0.01 {
+                    ("partial".to_string(), eff_bal)
+                } else {
+                    ("unpaid".to_string(), eff_bal)
+                }
+            }
+            _ => {
+                let net_total = round_money((total_amount - discount).max(0.0));
+                let eff_bal = round_money((net_total - amount_paid).max(0.0));
+                if net_total > 0.0 && eff_bal <= 0.01 {
+                    ("paid".to_string(), 0.0)
+                } else if amount_paid > 0.01 {
+                    ("partial".to_string(), eff_bal)
+                } else {
+                    ("unpaid".to_string(), eff_bal)
+                }
+            }
+        }
+    }
+
+    /// Server-side paginated and filtered list of all orders (newest first).
+    /// Requires manager/admin/cashier permissions (`is_manager_or_admin`).
+    pub async fn list_all_orders(&self, ctx: &TenantContext, q: ListOrdersQuery) -> Result<OrdersPageResponse, ApiError> {
+        if !smeazy_common::roles::is_manager_or_admin(ctx) {
+            return Err(ApiError::forbidden("Manager or cashier role required to view order history"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+
+        let page = q.page.unwrap_or(1).max(1);
+        let limit = q.limit.unwrap_or(25).clamp(1, 200);
+
+        let orders = sqlx::query_as::<_, PosOrder>(
+            "SELECT * FROM pos_orders WHERE business_id=? ORDER BY opened_at DESC, id DESC")
+            .bind(&bid).fetch_all(&self.db).await.map_err(ApiError::from)?;
+
+        // Preload user display names for cashiers/waitstaff in this business
+        let user_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT u.id, COALESCE(NULLIF(TRIM(sr.full_name), ''), u.username)
+             FROM users u
+             LEFT JOIN staff_records sr ON sr.user_id = u.id")
+            .fetch_all(&self.db).await.unwrap_or_default();
+        let user_map: std::collections::HashMap<String, String> = user_rows.into_iter().collect();
+
+        // Preload paid sums per order
+        let paid_rows: Vec<(String, f64)> = sqlx::query_as(
+            "SELECT p.order_id, COALESCE(SUM(p.amount), 0.0)
+             FROM payment_records p
+             JOIN pos_orders o ON o.id = p.order_id
+             WHERE o.business_id = ?
+             GROUP BY p.order_id")
+            .bind(&bid).fetch_all(&self.db).await.unwrap_or_default();
+        let paid_map: std::collections::HashMap<String, f64> = paid_rows.into_iter().collect();
+
+        let start_date = q.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let end_date = q.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let status_filter = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let pay_status_filter = q.payment_status.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let table_filter = q.table.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let staff_filter = q.staff.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let search_filter = q.search.as_deref().map(str::trim).map(|s| s.trim_start_matches('#')).filter(|s| !s.is_empty());
+
+        let mut filtered = Vec::new();
+        for o in orders {
+            let order_date = o.opened_at.get(0..10).unwrap_or("");
+            if let Some(sd) = start_date {
+                if order_date < sd { continue; }
+            }
+            if let Some(ed) = end_date {
+                if order_date > ed { continue; }
+            }
+
+            let amount_paid = round_money(*paid_map.get(&o.id).unwrap_or(&0.0));
+            let (payment_status, eff_balance) = Self::compute_payment_status_and_balance(
+                &o.status, o.total_amount, o.discount, o.balance_due, amount_paid,
+            );
+
+            if let Some(sf) = status_filter {
+                if sf.eq_ignore_ascii_case("partially_paid") || sf.eq_ignore_ascii_case("partial") {
+                    if o.status != "partially_paid" && payment_status != "partial" {
+                        continue;
+                    }
+                } else if !o.status.eq_ignore_ascii_case(sf) {
+                    continue;
+                }
+            }
+
+            if let Some(pf) = pay_status_filter {
+                let pf_norm = if pf.eq_ignore_ascii_case("partially_paid") { "partial" } else { pf };
+                if !payment_status.eq_ignore_ascii_case(pf_norm) {
+                    continue;
+                }
+            }
+
+            if let Some(tf) = table_filter {
+                let tf_low = tf.to_lowercase();
+                let matches_id = o.table_id.as_deref().map(|id| id.eq_ignore_ascii_case(tf)).unwrap_or(false);
+                let matches_name = o.table_name.as_deref().map(|n| n.to_lowercase().contains(&tf_low)).unwrap_or(false);
+                if !matches_id && !matches_name {
+                    continue;
+                }
+            }
+
+            let cashier_name = user_map.get(&o.cashier_id).cloned();
+            if let Some(stf) = staff_filter {
+                let stf_low = stf.to_lowercase();
+                let matches_cashier_id = o.cashier_id.eq_ignore_ascii_case(stf);
+                let matches_waiter_id = o.waitstaff_id.as_deref().map(|id| id.eq_ignore_ascii_case(stf)).unwrap_or(false);
+                let matches_cashier_name = cashier_name.as_deref().map(|n| n.to_lowercase().contains(&stf_low)).unwrap_or(false);
+                let matches_waiter_name = o.waitstaff_name.as_deref().map(|n| n.to_lowercase().contains(&stf_low)).unwrap_or(false);
+                if !matches_cashier_id && !matches_waiter_id && !matches_cashier_name && !matches_waiter_name {
+                    continue;
+                }
+            }
+
+            let short_no = Self::short_order_no(&o.id);
+            if let Some(q_str) = search_filter {
+                let q_low = q_str.to_lowercase();
+                let matches_short = short_no.to_lowercase().contains(&q_low);
+                let matches_id = o.id.to_lowercase().contains(&q_low);
+                let matches_cust = o.customer_name.as_deref().map(|c| c.to_lowercase().contains(&q_low)).unwrap_or(false);
+                let matches_tbl = o.table_name.as_deref().map(|t| t.to_lowercase().contains(&q_low)).unwrap_or(false);
+                if !matches_short && !matches_id && !matches_cust && !matches_tbl {
+                    continue;
+                }
+            }
+
+            filtered.push(OrderSummaryRow {
+                id: o.id.clone(),
+                order_number: format!("#{}", short_no),
+                opened_at: o.opened_at,
+                closed_at: o.closed_at,
+                table_id: o.table_id,
+                table_name: o.table_name,
+                customer_id: o.customer_id,
+                customer_name: o.customer_name,
+                customer_phone: o.customer_phone,
+                cashier_id: o.cashier_id,
+                cashier_name,
+                waitstaff_id: o.waitstaff_id,
+                waitstaff_name: o.waitstaff_name,
+                status: o.status,
+                payment_status,
+                total_amount: round_money(o.total_amount),
+                discount: round_money(o.discount),
+                amount_paid,
+                balance_due: eff_balance,
+            });
+        }
+
+        let total = filtered.len() as i64;
+        let total_pages = ((total + limit - 1) / limit).max(1);
+        let offset = ((page - 1) * limit) as usize;
+        let items = filtered.into_iter().skip(offset).take(limit as usize).collect();
+
+        Ok(OrdersPageResponse {
+            items,
+            total,
+            page,
+            limit,
+            total_pages,
+        })
+    }
+
+    /// Detailed view of a single order including items, VAT breakdown, discounts,
+    /// payments with staff names, and chronological status history.
+    pub async fn get_order_full_detail(&self, ctx: &TenantContext, order_id: &str) -> Result<OrderFullDetail, ApiError> {
+        if !smeazy_common::roles::is_manager_or_admin(ctx) {
+            return Err(ApiError::forbidden("Manager or cashier role required to view order details"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order not found"))?;
+
+        let (db_net, db_vat, discount_type, authorized_by): (f64, f64, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT COALESCE(net_amount, 0.0), COALESCE(vat_amount, 0.0), discount_type, authorized_by FROM pos_orders WHERE id=?")
+            .bind(order_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+
+        let user_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT u.id, COALESCE(NULLIF(TRIM(sr.full_name), ''), u.username)
+             FROM users u
+             LEFT JOIN staff_records sr ON sr.user_id = u.id")
+            .fetch_all(&self.db).await.unwrap_or_default();
+        let user_map: std::collections::HashMap<String, String> = user_rows.into_iter().collect();
+
+        let cashier_name = user_map.get(&order.cashier_id).cloned();
+        let authorized_by_name = authorized_by.as_ref().and_then(|uid| user_map.get(uid).cloned());
+
+        let items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=? ORDER BY added_at ASC")
+            .bind(order_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
+
+        let raw_payments: Vec<(String, String, String, f64, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, order_id, method, amount, reference, confirmed_by, confirmed_at
+             FROM payment_records WHERE order_id=? ORDER BY confirmed_at ASC")
+            .bind(order_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
+
+        let mut payments = Vec::with_capacity(raw_payments.len());
+        let mut amount_paid = 0.0;
+        for (pid, oid, method, amount, reference, confirmed_by, confirmed_at) in raw_payments {
+            let amt = round_money(amount);
+            amount_paid = round_money(amount_paid + amt);
+            let confirmed_by_name = confirmed_by.as_ref().and_then(|uid| user_map.get(uid).cloned());
+            payments.push(PaymentDetailRecord {
+                id: pid,
+                order_id: oid,
+                method,
+                amount: amt,
+                reference,
+                confirmed_by,
+                confirmed_by_name,
+                confirmed_at,
+            });
+        }
+
+        let (_pay_status, effective_balance) = Self::compute_payment_status_and_balance(
+            &order.status, order.total_amount, order.discount, order.balance_due, amount_paid,
+        );
+
+        let (net_amount, vat_amount) = if db_net > 0.0 || db_vat > 0.0 || order.total_amount <= 0.0 {
+            (round_money(db_net), round_money(db_vat))
+        } else {
+            let vat_rate: f64 = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT value FROM business_settings WHERE business_id=? AND key='vat_rate'")
+                .bind(&bid).fetch_optional(&self.db).await.ok().flatten().flatten()
+                .and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0) / 100.0;
+            let eff_total = round_money((order.total_amount - order.discount).max(0.0));
+            let v = round_money(eff_total * vat_rate);
+            let n = round_money((eff_total - v).max(0.0));
+            (n, v)
+        };
+
+        // Build chronological status history
+        let mut status_history = Vec::new();
+        status_history.push(OrderStatusEvent {
+            timestamp: order.opened_at.clone(),
+            event: "Order Opened".to_string(),
+            actor: cashier_name.clone().or_else(|| Some(order.cashier_id.clone())),
+            details: Some(format!("Opened on {}", order.table_name.as_deref().unwrap_or("Takeaway"))),
+        });
+
+        if let Some(ref k_at) = order.kitchen_sent_at {
+            status_history.push(OrderStatusEvent {
+                timestamp: k_at.clone(),
+                event: "Sent to Kitchen".to_string(),
+                actor: order.waitstaff_name.clone().or_else(|| cashier_name.clone()),
+                details: None,
+            });
+        }
+
+        for p in &payments {
+            status_history.push(OrderStatusEvent {
+                timestamp: p.confirmed_at.clone(),
+                event: "Payment Recorded".to_string(),
+                actor: p.confirmed_by_name.clone().or_else(|| p.confirmed_by.clone()),
+                details: Some(format!(
+                    "{} KES {:.2}{}",
+                    p.method.to_uppercase(),
+                    p.amount,
+                    p.reference.as_deref().map(|r| format!(" ({})", r)).unwrap_or_default()
+                )),
+            });
+        }
+
+        let audit_rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT created_at, action, COALESCE(actor_name, actor_id), summary
+             FROM audit_logs
+             WHERE business_id=? AND entity_type='order' AND entity_id=?
+             ORDER BY created_at ASC")
+            .bind(&bid).bind(order_id).fetch_all(&self.db).await.unwrap_or_default();
+
+        for (ts, action, actor_id, summary) in audit_rows {
+            let actor = actor_id.as_ref().and_then(|uid| user_map.get(uid).cloned()).or(actor_id);
+            status_history.push(OrderStatusEvent {
+                timestamp: ts,
+                event: action,
+                actor,
+                details: summary,
+            });
+        }
+
+        status_history.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+
+        Ok(OrderFullDetail {
+            order_number: format!("#{}", Self::short_order_no(&order.id)),
+            order,
+            cashier_name,
+            net_amount,
+            vat_amount,
+            discount_type,
+            authorized_by,
+            authorized_by_name,
+            amount_paid,
+            effective_balance,
+            items,
+            payments,
+            status_history,
+        })
+    }
+
+    /// Log a receipt reprint in the audit log (who, when, which order) and return
+    /// the current `OrderFullDetail` for rendering a COPY/DUPLICATE receipt.
+    pub async fn reprint_order_receipt(&self, ctx: &TenantContext, order_id: &str) -> Result<OrderFullDetail, ApiError> {
+        if !smeazy_common::roles::is_manager_or_admin(ctx) {
+            return Err(ApiError::forbidden("Manager or cashier role required to reprint receipts"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order not found"))?;
+
+        let short_no = Self::short_order_no(order_id);
+        let reprinted_at = chrono::Utc::now().to_rfc3339();
+        smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(
+            &bid, "order.reprint_receipt", "order",
+            format!("Reprinted COPY receipt for order #{}", short_no))
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, format!("#{}", short_no))
+            .meta(&serde_json::json!({
+                "order_id": order_id,
+                "order_number": format!("#{}", short_no),
+                "reprinted_by": ctx.user_id.to_string(),
+                "reprinted_at": reprinted_at,
+                "status": order.status,
+                "total_amount": order.total_amount,
+                "balance_due": order.balance_due,
+            }))).await;
+
+        self.get_order_full_detail(ctx, order_id).await
     }
     
     pub async fn daily_summary(&self, business_id: &str, date: &str) -> Result<serde_json::Value, ApiError> {
@@ -771,5 +1122,89 @@ mod tests {
         let total_recorded: f64 = sqlx::query_scalar("SELECT SUM(amount) FROM payment_records WHERE order_id=?")
             .bind(&order.id).fetch_one(&fx.db).await.unwrap();
         assert!((total_recorded - 850.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn orders_history_filters_pagination_detail_and_reprint_audit() {
+        let fx = TestFixture::new().await;
+        let svc = make_pos_service(&fx);
+        let cashier = fx.cashier_ctx();
+        let waiter = fx.waitstaff_ctx();
+
+        // 1. Paid order on Table 1
+        let o1 = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("Table 1".into()), guest_count: Some(2),
+            waitstaff_id: Some(waiter.user_id.to_string()), waitstaff_name: Some("Waiter One".into()),
+            customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        svc.add_item(&cashier, &o1.id, AddItemReq {
+            item_id: None, name: "Tusker".into(), sku: None, quantity: 2, unit_price: 300.0, notes: Some("Cold".into()),
+        }).await.unwrap();
+        svc.checkout(&cashier, &o1.id, CheckoutReq {
+            payments: vec![ConfirmPaymentReq { method: "cash".into(), amount: 600.0, reference: None }],
+            discount: None, discount_type: None, authorized_by: None, allow_partial: None,
+        }).await.unwrap();
+
+        // 2. Partial tab order on Table 2
+        let o2 = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("Table 2".into()), guest_count: Some(1),
+            waitstaff_id: None, waitstaff_name: None, customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        svc.attach_customer(&cashier, &o2.id, AttachCustomerReq {
+            customer_id: None, name: "Diana Prince".into(), phone: Some("0744111222".into()),
+        }).await.unwrap();
+        svc.add_item(&cashier, &o2.id, AddItemReq {
+            item_id: None, name: "Fish Fillet".into(), sku: None, quantity: 1, unit_price: 900.0, notes: None,
+        }).await.unwrap();
+        svc.checkout(&cashier, &o2.id, CheckoutReq {
+            payments: vec![ConfirmPaymentReq { method: "mpesa".into(), amount: 400.0, reference: Some("MP123".into()) }],
+            discount: None, discount_type: None, authorized_by: None, allow_partial: Some(true),
+        }).await.unwrap();
+
+        // 3. Voided order on Table 3
+        let o3 = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("Table 3".into()), guest_count: Some(1),
+            waitstaff_id: None, waitstaff_name: None, customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        svc.void_order(&cashier, &o3.id).await.unwrap();
+
+        // Waitstaff is forbidden from dashboard orders history
+        let forbidden = svc.list_all_orders(&waiter, ListOrdersQuery::default()).await.unwrap_err();
+        assert_eq!(forbidden.code, "FORBIDDEN");
+
+        // Cashier can list all 3 orders with pagination
+        let page1 = svc.list_all_orders(&cashier, ListOrdersQuery {
+            page: Some(1), limit: Some(2), ..Default::default()
+        }).await.unwrap();
+        assert_eq!(page1.total, 3);
+        assert_eq!(page1.total_pages, 2);
+        assert_eq!(page1.items.len(), 2);
+
+        // Filter by payment_status = partial
+        let partial = svc.list_all_orders(&cashier, ListOrdersQuery {
+            payment_status: Some("partial".into()), ..Default::default()
+        }).await.unwrap();
+        assert_eq!(partial.total, 1);
+        assert_eq!(partial.items[0].id, o2.id);
+        assert!((partial.items[0].amount_paid - 400.0).abs() < 0.001);
+        assert!((partial.items[0].balance_due - 500.0).abs() < 0.001);
+
+        // Search by short order number
+        let short_o1 = PosService::short_order_no(&o1.id);
+        let searched = svc.list_all_orders(&cashier, ListOrdersQuery {
+            search: Some(format!("#{}", short_o1)), ..Default::default()
+        }).await.unwrap();
+        assert_eq!(searched.total, 1);
+        assert_eq!(searched.items[0].id, o1.id);
+
+        // Order detail + Reprint receipt writes audit entry and updates status history
+        let detail_before = svc.get_order_full_detail(&cashier, &o1.id).await.unwrap();
+        assert_eq!(detail_before.items.len(), 1);
+        assert_eq!(detail_before.payments.len(), 1);
+        assert_eq!(fx.audit_count("order.reprint_receipt").await, 0);
+
+        let reprinted = svc.reprint_order_receipt(&cashier, &o1.id).await.unwrap();
+        assert_eq!(fx.audit_count("order.reprint_receipt").await, 1);
+        assert!(reprinted.status_history.iter().any(|e| e.event == "order.reprint_receipt"));
     }
 }

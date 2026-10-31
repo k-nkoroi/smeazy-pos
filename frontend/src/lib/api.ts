@@ -83,6 +83,12 @@ export const customersApi = {
   update:  (id: string, d: { name: string; phone?: string; notes?: string }) => api.put(`/customers/${id}`, d),
 }
 
+export const ordersApi = {
+  list:    (params?: any)   => api.get('/orders', { params }),
+  get:     (id: string)     => api.get(`/orders/${id}`),
+  reprint: (id: string)     => api.post(`/orders/${id}/reprint`),
+}
+
 export const accommodationApi = {
   listRooms: ()               => api.get('/accommodation/rooms'),
   setReady:  (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/ready`, { notes }),
