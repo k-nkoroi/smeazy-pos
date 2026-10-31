@@ -1,4 +1,4 @@
-//! SMEazy POS API — Offline-First, SQLite-powered
+//! SMEazy POS API — Offline-First, SQLite-powered (v2.7.1)
 
 use std::sync::Arc;
 use axum::{routing::get, Router};

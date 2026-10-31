@@ -1,6 +1,14 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v2.6)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v2.7.1)
 
 A modular, production-grade point-of-sale platform built for hospitality businesses (bars, restaurants, pools, accommodation). **Fully offline-first**: the Rust binary embeds SQLite and auto-creates the database on first run — no Docker, no PostgreSQL, no network required. Ships as a native Windows desktop app via Tauri 2, or run the API + web frontend separately for development.
+
+## What's new in 2.7.1
+
+**Orders history & receipt reprints.** A new **Orders** dashboard page lists every order ever created with server-side pagination, filters (date range, status, payment status, table, cashier/waiter, order number search), full order detail view (items, VAT breakdown, discounts, payment history, status timeline), and audited **COPY / DUPLICATE** receipt reprinting.
+
+**Customer Tabs item-level & custom settlement.** Clicking any tab on the **Customers** page opens a full Tab Detail screen showing the bill, item-level paid status, payment history, and remaining balance. Settle tabs either by selecting specific items (or partial quantities) or by entering a custom amount, with idempotent submission, cash change calculation, non-cash overpayment protection, and printable tab statements.
+
+**Audit, FEFO & transactional integrity fixes.** Transactional FEFO batch drawdown on negative stock-take variances, duplicate PO line receipt prevention, atomic staged production (`process_batch`), customer profile editing (`PUT /customers/:id`), and complete audit logging across customer, requisition, batch, and staged production actions.
 
 ## What's new in 2.6.2
 
