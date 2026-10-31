@@ -8,6 +8,13 @@ use uuid::Uuid;
 
 pub mod middleware;
 pub mod audit;
+pub mod test_support;
+
+/// Round a money value to 2 decimal places at calculation boundaries.
+#[inline]
+pub fn round_money(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
 
 #[derive(Serialize)]
 pub struct ApiResponse<T: Serialize> {
@@ -94,5 +101,10 @@ pub mod roles {
     /// confirming a room's key is back at reception (Accommodation "Ready" override).
     pub fn is_storekeeper_or_above(ctx: &TenantContext) -> bool {
         is_manager_or_admin(ctx) || matches!(ctx.role, UserRoleType::Cashier | UserRoleType::Storekeeper)
+    }
+    /// Anyone who can operate POS / view orders / reprint / settle tabs:
+    /// Manager/Admin/Cashier/Waitstaff.
+    pub fn is_pos_staff_or_above(ctx: &TenantContext) -> bool {
+        is_manager_or_admin(ctx) || matches!(ctx.role, UserRoleType::OperationalStaff)
     }
 }

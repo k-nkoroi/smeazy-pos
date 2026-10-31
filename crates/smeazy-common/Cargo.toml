@@ -14,3 +14,6 @@ axum = { workspace = true }
 sqlx = { workspace = true }
 jsonwebtoken = { workspace = true }
 smeazy-domain = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

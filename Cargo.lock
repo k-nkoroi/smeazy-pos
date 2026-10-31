@@ -1827,6 +1827,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "smeazy-accommodation"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "serde",
+ "serde_json",
+ "smeazy-common",
+ "smeazy-domain",
+ "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "smeazy-analytics"
 version = "0.1.0"
 dependencies = [
@@ -1855,6 +1872,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "smeazy-accommodation",
  "smeazy-analytics",
  "smeazy-common",
  "smeazy-domain",
@@ -1885,6 +1903,7 @@ dependencies = [
  "smeazy-domain",
  "sqlx",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -1936,6 +1955,7 @@ dependencies = [
  "smeazy-domain",
  "sqlx",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -1966,6 +1986,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "smeazy-accommodation",
  "smeazy-common",
  "smeazy-domain",
  "smeazy-inventory",

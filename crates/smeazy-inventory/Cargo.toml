@@ -16,3 +16,6 @@ axum = { workspace = true }
 csv = { workspace = true }
 smeazy-domain = { workspace = true }
 smeazy-common = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
