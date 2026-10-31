@@ -71,6 +71,8 @@ export const posApi = {
   sendToKitchen:    (orderId: string, d: any) => api.post(`/pos/orders/${orderId}/kitchen`, d),
   checkout:         (orderId: string, d: any) => api.post(`/pos/orders/${orderId}/checkout`, d),
   payTab:           (orderId: string, d: any) => api.post(`/pos/orders/${orderId}/pay`, d),
+  getTabDetail:     (orderId: string)         => api.get(`/pos/orders/${orderId}/tab`),
+  settleTab:        (orderId: string, d: any) => api.post(`/pos/orders/${orderId}/settle`, d),
   voidOrder:        (orderId: string)         => api.post(`/pos/orders/${orderId}/void`),
   summary:          (date?: string)           => api.get('/pos/summary', { params: { date } }),
 }

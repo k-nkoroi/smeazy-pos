@@ -6,7 +6,7 @@ use uuid::Uuid;
 use smeazy_domain::{TenantContext, UserRoleType};
 
 /// Open an isolated in-memory SQLite pool with foreign keys enabled and all
-/// workspace migrations applied.
+/// workspace migrations (001..=012) applied.
 pub async fn test_db() -> SqlitePool {
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")
         .expect("valid sqlite memory url")

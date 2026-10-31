@@ -19,6 +19,8 @@ pub struct OrderItem {
     pub id: String, pub order_id: String,
     pub item_id: Option<String>, pub name: String,
     pub sku: Option<String>, pub quantity: i64,
+    #[serde(default)]
+    pub paid_quantity: i64,
     pub unit_price: f64, pub discount: f64,
     pub status: String, pub notes: Option<String>,
     pub added_at: String, pub dispatched_at: Option<String>,
@@ -233,6 +235,58 @@ pub struct AttachCustomerReq {
 
 #[derive(Debug, Deserialize)]
 pub struct PayTabReq { pub payments: Vec<ConfirmPaymentReq> }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SettleItemSelection {
+    pub item_id: String,
+    pub quantity: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettleTabReq {
+    /// Mode A: select specific items (or partial quantities) to settle.
+    /// Mutually exclusive with `custom_amount`.
+    pub items: Option<Vec<SettleItemSelection>>,
+    /// Mode B: enter a custom amount to settle.
+    /// Mutually exclusive with `items`.
+    pub custom_amount: Option<f64>,
+    /// Optional cash tendered amount when settling selected items with cash.
+    pub tendered_amount: Option<f64>,
+    /// Payment method: "cash" | "mpesa" | "card"
+    pub method: String,
+    pub reference: Option<String>,
+    /// Client-generated idempotency key to prevent double-submission.
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabDetail {
+    #[serde(flatten)]
+    pub order: PosOrder,
+    pub order_number: String,
+    pub customer: Option<Customer>,
+    pub cashier_name: Option<String>,
+    pub net_amount: f64,
+    pub vat_amount: f64,
+    pub amount_paid: f64,
+    pub items_settled_value: f64,
+    pub unallocated_paid_amount: f64,
+    pub items: Vec<OrderItem>,
+    pub payments: Vec<PaymentDetailRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabSettlementResult {
+    pub order_id: String,
+    pub mode: String,
+    pub amount_due: f64,
+    pub paid_now: f64,
+    pub change_due: f64,
+    pub balance_due: f64,
+    pub status: String,
+    pub payment: PaymentDetailRecord,
+    pub tab: TabDetail,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyDiscountReq { pub discount: f64 }

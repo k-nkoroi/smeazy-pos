@@ -17,6 +17,8 @@ pub fn pos_routes(svc: Arc<PosService>, auth: AuthState) -> Router {
         .route("/pos/orders/:id/kitchen",                 post(send_to_kitchen))
         .route("/pos/orders/:id/checkout",                post(checkout))
         .route("/pos/orders/:id/pay",                     post(pay_tab))
+        .route("/pos/orders/:id/tab",                     get(get_tab_detail))
+        .route("/pos/orders/:id/settle",                  post(settle_tab))
         .route("/pos/items/:item_id/status",              put(update_item_status))
         .route("/pos/summary",                            get(daily_summary))
         .route("/orders",                                 get(list_all_orders))

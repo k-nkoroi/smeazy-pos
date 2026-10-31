@@ -92,3 +92,11 @@ pub async fn get_order_full_detail(State(s): State<PosState>, Extension(ctx): Ex
 pub async fn reprint_order_receipt(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<OrderFullDetail>>), ApiError> {
     Ok(ApiResponse::ok(s.reprint_order_receipt(&ctx, &id).await?))
 }
+
+// ── Customer Tabs detail & settlement (Phase 4) ───────────────────────────────
+pub async fn get_tab_detail(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<TabDetail>>), ApiError> {
+    Ok(ApiResponse::ok(s.get_tab_detail(&ctx, &id).await?))
+}
+pub async fn settle_tab(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<SettleTabReq>) -> Result<(StatusCode, Json<ApiResponse<TabSettlementResult>>), ApiError> {
+    Ok(ApiResponse::ok(s.settle_tab(&ctx, &id, req).await?))
+}

@@ -304,8 +304,8 @@ impl PosService {
             .bind(&req.discount_type).bind(&req.authorized_by).bind(balance_due)
             .bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
 
-        sqlx::query("UPDATE pos_order_items SET status='paid' WHERE order_id=?")
-            .bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+        sqlx::query("UPDATE pos_order_items SET status='paid', paid_quantity=CASE WHEN ?='paid' THEN quantity ELSE paid_quantity END WHERE order_id=?")
+            .bind(order_status).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query("UPDATE kitchen_orders SET status='completed', completed_at=datetime('now') WHERE order_id=?")
             .bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
 
@@ -359,6 +359,9 @@ impl PosService {
     /// - For non-cash methods (`mpesa`, `card`), tendering above the balance is
     ///   rejected with a bad_request error.
     pub async fn pay_tab(&self, ctx: &TenantContext, order_id: &str, req: PayTabReq) -> Result<CheckoutResult, ApiError> {
+        if !smeazy_common::roles::is_manager_or_admin(ctx) {
+            return Err(ApiError::forbidden("Manager or cashier role required to settle customer tabs"));
+        }
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
         if req.payments.is_empty() {
             return Err(ApiError::bad_request("Enter at least one payment amount"));
@@ -431,6 +434,10 @@ impl PosService {
         sqlx::query("UPDATE pos_orders SET balance_due=?, status=?, closed_at=CASE WHEN ?='paid' THEN datetime('now') ELSE closed_at END WHERE id=?")
             .bind(new_balance).bind(new_status).bind(new_status).bind(order_id)
             .execute(&mut *tx).await.map_err(ApiError::from)?;
+        if new_status == "paid" {
+            sqlx::query("UPDATE pos_order_items SET paid_quantity=quantity WHERE order_id=?")
+                .bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        }
 
         let (net_amount, vat_amount): (f64, f64) = sqlx::query_as("SELECT net_amount, vat_amount FROM pos_orders WHERE id=?")
             .bind(order_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
@@ -992,6 +999,445 @@ impl PosService {
 
         self.get_order_full_detail(ctx, order_id).await
     }
+
+    // ── Phase 4: Customer Tabs detail & settlement ─────────────────────────────
+    pub async fn get_tab_detail(&self, ctx: &TenantContext, order_id: &str) -> Result<TabDetail, ApiError> {
+        if !smeazy_common::roles::is_manager_or_admin(ctx) {
+            return Err(ApiError::forbidden("Manager or cashier role required to view customer tabs"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+
+        let mut order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Tab order not found"))?;
+
+        let customer = if let Some(ref cid) = order.customer_id {
+            sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE id=? AND business_id=?")
+                .bind(cid).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+        } else {
+            None
+        };
+
+        let (db_net, db_vat): (f64, f64) = sqlx::query_as(
+            "SELECT COALESCE(net_amount, 0.0), COALESCE(vat_amount, 0.0) FROM pos_orders WHERE id=?")
+            .bind(order_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+
+        let user_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT u.id, COALESCE(NULLIF(TRIM(sr.full_name), ''), u.username)
+             FROM users u
+             LEFT JOIN staff_records sr ON sr.user_id = u.id")
+            .fetch_all(&self.db).await.unwrap_or_default();
+        let user_map: std::collections::HashMap<String, String> = user_rows.into_iter().collect();
+
+        let cashier_name = user_map.get(&order.cashier_id).cloned();
+
+        let items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=? ORDER BY added_at ASC")
+            .bind(order_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
+
+        let raw_payments: Vec<(String, String, String, f64, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, order_id, method, amount, reference, confirmed_by, confirmed_at
+             FROM payment_records WHERE order_id=? ORDER BY confirmed_at ASC")
+            .bind(order_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
+
+        let mut payments = Vec::with_capacity(raw_payments.len());
+        let mut recorded_paid = 0.0;
+        for (pid, oid, method, amount, reference, confirmed_by, confirmed_at) in raw_payments {
+            let amt = round_money(amount);
+            recorded_paid = round_money(recorded_paid + amt);
+            let confirmed_by_name = confirmed_by.as_ref().and_then(|uid| user_map.get(uid).cloned());
+            payments.push(PaymentDetailRecord {
+                id: pid,
+                order_id: oid,
+                method,
+                amount: amt,
+                reference,
+                confirmed_by,
+                confirmed_by_name,
+                confirmed_at,
+            });
+        }
+
+        // Derive balance and paid amount for legacy tabs created before migration 012
+        let derived_balance = round_money((order.total_amount - recorded_paid).max(0.0));
+        if order.status == "tab" {
+            let eff_balance = if order.balance_due > 0.01 {
+                round_money(order.balance_due.min(if recorded_paid > 0.01 { derived_balance } else { order.balance_due }))
+            } else {
+                derived_balance
+            };
+            order.balance_due = eff_balance;
+        } else if order.status == "paid" {
+            order.balance_due = 0.0;
+        }
+
+        let amount_paid = if recorded_paid > 0.01 {
+            recorded_paid
+        } else {
+            round_money((order.total_amount - order.balance_due).max(0.0))
+        };
+
+        let mut items_settled_value = 0.0;
+        for it in &items {
+            if it.quantity > 0 && it.paid_quantity > 0 {
+                let line_net = round_money(it.unit_price * it.quantity as f64 - it.discount);
+                let val = round_money(line_net * (it.paid_quantity as f64) / (it.quantity as f64));
+                items_settled_value = round_money(items_settled_value + val);
+            }
+        }
+        let unallocated_paid_amount = round_money((amount_paid - items_settled_value).max(0.0));
+
+        let (net_amount, vat_amount) = if db_net > 0.0 || db_vat > 0.0 || order.total_amount <= 0.0 {
+            (round_money(db_net), round_money(db_vat))
+        } else {
+            let vat_amount = round_money(order.total_amount * 0.16);
+            let net_amount = round_money((order.total_amount - vat_amount).max(0.0));
+            (net_amount, vat_amount)
+        };
+
+        Ok(TabDetail {
+            order_number: format!("#{}", Self::short_order_no(&order.id)),
+            order,
+            customer,
+            cashier_name,
+            net_amount,
+            vat_amount,
+            amount_paid,
+            items_settled_value,
+            unallocated_paid_amount,
+            items,
+            payments,
+        })
+    }
+
+    /// Settle a customer tab in a single database transaction.
+    /// Supports two mutually exclusive modes:
+    /// - Mode A (`items`): select specific items or partial item quantities; backend computes amount due.
+    /// - Mode B (`custom_amount`): enter a custom amount.
+    /// Enforces cash change calculation, non-cash overpayment rejection, idempotency key deduplication,
+    /// and audit logging without touching inventory.
+    pub async fn settle_tab(&self, ctx: &TenantContext, order_id: &str, req: SettleTabReq) -> Result<TabSettlementResult, ApiError> {
+        if !smeazy_common::roles::is_manager_or_admin(ctx) {
+            return Err(ApiError::forbidden("Manager or cashier role required to settle customer tabs"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+
+        let method = req.method.trim().to_lowercase();
+        if !matches!(method.as_str(), "cash" | "mpesa" | "card") {
+            return Err(ApiError::bad_request("Unsupported payment method (use cash, mpesa, or card)"));
+        }
+        let is_cash = method == "cash";
+
+        let has_items = req.items.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+        let has_custom = req.custom_amount.is_some();
+        if has_items && has_custom {
+            return Err(ApiError::bad_request("Cannot mix item selection and custom amount in one settlement"));
+        }
+        if !has_items && !has_custom {
+            return Err(ApiError::bad_request("Specify either items to settle or a custom amount"));
+        }
+
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        // Idempotency check inside the transaction
+        let idem_key = req.idempotency_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(key) = idem_key {
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT order_id, response_json FROM tab_settlements WHERE idempotency_key=?")
+                .bind(key).fetch_optional(&mut *tx).await.map_err(ApiError::from)?;
+            if let Some((existing_order_id, json_str)) = existing {
+                if existing_order_id != order_id {
+                    return Err(ApiError::conflict("Idempotency key already used for a different order"));
+                }
+                let cached: TabSettlementResult = serde_json::from_str(&json_str)
+                    .map_err(|e| ApiError::internal(format!("Failed to decode cached settlement: {}", e)))?;
+                return Ok(cached);
+            }
+        }
+
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order not found"))?;
+        if order.status != "tab" {
+            return Err(ApiError::bad_request("This order does not have an open tab"));
+        }
+
+        let recorded_paid: f64 = sqlx::query_scalar("SELECT COALESCE(SUM(amount), 0.0) FROM payment_records WHERE order_id=?")
+            .bind(order_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        let recorded_paid = round_money(recorded_paid);
+        let derived_balance = round_money((order.total_amount - recorded_paid).max(0.0));
+        let remaining_balance = if order.balance_due > 0.01 {
+            round_money(order.balance_due.min(if recorded_paid > 0.01 { derived_balance } else { order.balance_due }))
+        } else {
+            derived_balance
+        };
+        if remaining_balance <= 0.01 {
+            return Err(ApiError::bad_request("This tab has no remaining balance"));
+        }
+
+        let order_items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=? ORDER BY added_at ASC")
+            .bind(order_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
+
+        let (mode_str, amount_due, applied, change_due, settled_items_meta) = if has_items {
+            let selections = req.items.as_ref().unwrap();
+            let mut sel_map: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+            for s in selections {
+                if s.quantity <= 0 {
+                    return Err(ApiError::bad_request("Selected item quantity must be a positive integer"));
+                }
+                *sel_map.entry(s.item_id.clone()).or_insert(0) += s.quantity;
+            }
+
+            let mut raw_items_due = 0.0;
+            let mut meta_items = Vec::new();
+            for (iid, qty_to_settle) in &sel_map {
+                let item = order_items.iter().find(|it| &it.id == iid)
+                    .ok_or_else(|| ApiError::bad_request(format!("Order item {} not found on this tab", iid)))?;
+                let unpaid_qty = item.quantity - item.paid_quantity;
+                if *qty_to_settle > unpaid_qty {
+                    return Err(ApiError::bad_request(format!(
+                        "Cannot settle {} of {} — only {} remaining unpaid",
+                        qty_to_settle, item.name, unpaid_qty
+                    )));
+                }
+                let line_net = round_money(item.unit_price * item.quantity as f64 - item.discount);
+                let sel_val = round_money(line_net * (*qty_to_settle as f64) / (item.quantity as f64));
+                raw_items_due = round_money(raw_items_due + sel_val);
+                meta_items.push(serde_json::json!({
+                    "item_id": item.id,
+                    "name": item.name,
+                    "quantity": qty_to_settle,
+                    "amount": sel_val,
+                }));
+            }
+
+            if raw_items_due <= 0.0 {
+                return Err(ApiError::bad_request("Selected items have zero amount due"));
+            }
+
+            // Cap at remaining_balance so legacy tabs or tabs with prior custom payments
+            // never charge more than the outstanding balance on the tab.
+            let computed_due = round_money(raw_items_due.min(remaining_balance));
+
+            let tendered = if let Some(t) = req.tendered_amount {
+                if !t.is_finite() || round_money(t) <= 0.0 {
+                    return Err(ApiError::bad_request("Tendered amount must be a positive number"));
+                }
+                let t = round_money(t);
+                if t < computed_due - 0.01 {
+                    return Err(ApiError::bad_request(format!(
+                        "Tendered amount KES {:.2} is less than amount due KES {:.2}",
+                        t, computed_due
+                    )));
+                }
+                t
+            } else {
+                computed_due
+            };
+
+            if !is_cash && tendered > computed_due + 0.01 {
+                return Err(ApiError::bad_request(format!(
+                    "Non-cash payment ({}) of KES {:.2} cannot exceed amount due of KES {:.2}",
+                    method, tendered, computed_due
+                )));
+            }
+
+            let change = if is_cash && tendered > computed_due + 0.01 {
+                round_money(tendered - computed_due)
+            } else {
+                0.0
+            };
+
+            for (iid, qty_to_settle) in &sel_map {
+                sqlx::query("UPDATE pos_order_items SET paid_quantity = paid_quantity + ? WHERE id=? AND order_id=?")
+                    .bind(qty_to_settle).bind(iid).bind(order_id)
+                    .execute(&mut *tx).await.map_err(ApiError::from)?;
+            }
+
+            ("items".to_string(), computed_due, computed_due, change, meta_items)
+        } else {
+            let raw_amt = req.custom_amount.unwrap();
+            if !raw_amt.is_finite() || round_money(raw_amt) <= 0.0 {
+                return Err(ApiError::bad_request("Settlement amount must be a positive number"));
+            }
+            let tendered = round_money(raw_amt);
+
+            if !is_cash && tendered > remaining_balance + 0.01 {
+                return Err(ApiError::bad_request(format!(
+                    "Non-cash payment ({}) of KES {:.2} cannot exceed remaining balance of KES {:.2}",
+                    method, tendered, remaining_balance
+                )));
+            }
+
+            let applied_amt = if tendered >= remaining_balance - 0.01 {
+                remaining_balance
+            } else {
+                tendered
+            };
+            let applied_amt = round_money(applied_amt);
+            let change = if is_cash && tendered > applied_amt + 0.01 {
+                round_money(tendered - applied_amt)
+            } else {
+                0.0
+            };
+
+            ("custom".to_string(), applied_amt, applied_amt, change, Vec::new())
+        };
+
+        let pid = Uuid::new_v4().to_string();
+        let ref_clean = req.reference.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        sqlx::query("INSERT INTO payment_records (id,order_id,method,amount,reference,confirmed_by) VALUES (?,?,?,?,?,?)")
+            .bind(&pid).bind(order_id).bind(&method).bind(applied).bind(&ref_clean).bind(ctx.user_id.to_string())
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+
+        let rem_after = round_money((remaining_balance - applied).max(0.0));
+        let new_balance = if rem_after <= 0.01 { 0.0 } else { rem_after };
+        let new_status = if new_balance <= 0.01 { "paid" } else { "tab" };
+
+        sqlx::query("UPDATE pos_orders SET balance_due=?, status=?, closed_at=CASE WHEN ?='paid' THEN datetime('now') ELSE closed_at END WHERE id=?")
+            .bind(new_balance).bind(new_status).bind(new_status).bind(order_id)
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+
+        if new_status == "paid" {
+            sqlx::query("UPDATE pos_order_items SET paid_quantity=quantity WHERE order_id=?")
+                .bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        }
+
+        smeazy_common::audit::audit_tx(&mut tx, smeazy_common::audit::AuditEntry::new(
+            &bid,
+            if new_status == "paid" { "sale.tab_settled" } else { "sale.tab_payment" },
+            "order",
+            format!(
+                "Tab {} settlement of KES {:.2} ({}) for {}{}",
+                mode_str,
+                applied,
+                method.to_uppercase(),
+                order.customer_name.clone().unwrap_or_else(|| "customer".into()),
+                if new_status == "paid" {
+                    " — tab fully settled".to_string()
+                } else {
+                    format!(" — KES {:.2} still outstanding", new_balance)
+                }
+            ))
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, order.table_name.clone().unwrap_or_else(|| order_id.to_string()))
+            .meta(&serde_json::json!({
+                "mode": mode_str,
+                "amount_due": amount_due,
+                "paid_now": applied,
+                "change_due": change_due,
+                "new_balance": new_balance,
+                "method": method,
+                "reference": ref_clean,
+                "items": settled_items_meta,
+                "customer_id": order.customer_id,
+            }))).await.map_err(ApiError::from)?;
+
+        // Build updated TabDetail inside the transaction so the response can be stored for idempotency
+        let updated_order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=?")
+            .bind(order_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        let customer = if let Some(ref cid) = updated_order.customer_id {
+            sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE id=?")
+                .bind(cid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+        } else {
+            None
+        };
+        let (db_net, db_vat): (f64, f64) = sqlx::query_as(
+            "SELECT COALESCE(net_amount, 0.0), COALESCE(vat_amount, 0.0) FROM pos_orders WHERE id=?")
+            .bind(order_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        let user_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT u.id, COALESCE(NULLIF(TRIM(sr.full_name), ''), u.username)
+             FROM users u
+             LEFT JOIN staff_records sr ON sr.user_id = u.id")
+            .fetch_all(&mut *tx).await.unwrap_or_default();
+        let user_map: std::collections::HashMap<String, String> = user_rows.into_iter().collect();
+        let cashier_name = user_map.get(&updated_order.cashier_id).cloned();
+
+        let updated_items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=? ORDER BY added_at ASC")
+            .bind(order_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
+        let raw_payments: Vec<(String, String, String, f64, Option<String>, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, order_id, method, amount, reference, confirmed_by, confirmed_at
+             FROM payment_records WHERE order_id=? ORDER BY confirmed_at ASC")
+            .bind(order_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
+
+        let mut payments = Vec::with_capacity(raw_payments.len());
+        let mut total_paid_after = 0.0;
+        let mut new_payment_detail: Option<PaymentDetailRecord> = None;
+        for (r_pid, oid, m, amt, r_ref, conf_by, conf_at) in raw_payments {
+            let a = round_money(amt);
+            total_paid_after = round_money(total_paid_after + a);
+            let conf_name = conf_by.as_ref().and_then(|uid| user_map.get(uid).cloned());
+            let rec = PaymentDetailRecord {
+                id: r_pid.clone(),
+                order_id: oid,
+                method: m,
+                amount: a,
+                reference: r_ref,
+                confirmed_by: conf_by,
+                confirmed_by_name: conf_name,
+                confirmed_at: conf_at,
+            };
+            if r_pid == pid {
+                new_payment_detail = Some(rec.clone());
+            }
+            payments.push(rec);
+        }
+
+        let mut items_settled_value = 0.0;
+        for it in &updated_items {
+            if it.quantity > 0 && it.paid_quantity > 0 {
+                let line_net = round_money(it.unit_price * it.quantity as f64 - it.discount);
+                let val = round_money(line_net * (it.paid_quantity as f64) / (it.quantity as f64));
+                items_settled_value = round_money(items_settled_value + val);
+            }
+        }
+        let unallocated_paid_amount = round_money((total_paid_after - items_settled_value).max(0.0));
+
+        let tab_detail = TabDetail {
+            order_number: format!("#{}", Self::short_order_no(&updated_order.id)),
+            order: updated_order,
+            customer,
+            cashier_name,
+            net_amount: round_money(db_net),
+            vat_amount: round_money(db_vat),
+            amount_paid: total_paid_after,
+            items_settled_value,
+            unallocated_paid_amount,
+            items: updated_items,
+            payments,
+        };
+
+        let result = TabSettlementResult {
+            order_id: order_id.to_string(),
+            mode: mode_str,
+            amount_due,
+            paid_now: applied,
+            change_due,
+            balance_due: new_balance,
+            status: new_status.to_string(),
+            payment: new_payment_detail.unwrap_or(PaymentDetailRecord {
+                id: pid.clone(),
+                order_id: order_id.to_string(),
+                method,
+                amount: applied,
+                reference: ref_clean,
+                confirmed_by: Some(ctx.user_id.to_string()),
+                confirmed_by_name: user_map.get(&ctx.user_id.to_string()).cloned(),
+                confirmed_at: chrono::Utc::now().to_rfc3339(),
+            }),
+            tab: tab_detail,
+        };
+
+        if let Some(key) = idem_key {
+            let json_str = serde_json::to_string(&result)
+                .map_err(|e| ApiError::internal(format!("Failed to serialize settlement result: {}", e)))?;
+            sqlx::query("INSERT INTO tab_settlements (idempotency_key, order_id, payment_id, response_json) VALUES (?, ?, ?, ?)")
+                .bind(key).bind(order_id).bind(&pid).bind(json_str)
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
+        }
+
+        tx.commit().await.map_err(ApiError::from)?;
+        Ok(result)
+    }
     
     pub async fn daily_summary(&self, business_id: &str, date: &str) -> Result<serde_json::Value, ApiError> {
         let row = sqlx::query_as::<_, (f64, i64, i64, i64)>(
@@ -1206,5 +1652,202 @@ mod tests {
         let reprinted = svc.reprint_order_receipt(&cashier, &o1.id).await.unwrap();
         assert_eq!(fx.audit_count("order.reprint_receipt").await, 1);
         assert!(reprinted.status_history.iter().any(|e| e.event == "order.reprint_receipt"));
+    }
+
+    #[tokio::test]
+    async fn tab_settlement_modes_overpayment_idempotency_and_legacy_tab() {
+        let fx = TestFixture::new().await;
+        let svc = make_pos_service(&fx);
+        let cashier = fx.cashier_ctx();
+
+        // Create an inventory item to verify tab settlement never touches inventory
+        let inv_item = svc.inventory.create_item(&fx.business_id.to_string(), smeazy_inventory::models::CreateItemReq {
+            category_id: None,
+            sku: Some("BEER-001".into()),
+            name: "Balozi Lager".into(),
+            description: None,
+            unit_of_measure: Some("bottle".into()),
+            cost_price: Some(150.0),
+            sale_price: Some(300.0),
+            quantity: Some(20.0),
+            reorder_level: Some(5.0),
+            image_url: None,
+            tags: None,
+            track_inventory: Some(true),
+            item_type: None,
+            production_type: None,
+        }).await.unwrap();
+
+        // Open a tab with 3x Balozi Lager (300 each = 900) + 1x Samosa Platter (400) = 1300 total, 0 paid upfront
+        let order = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("B4".into()), guest_count: Some(3),
+            waitstaff_id: None, waitstaff_name: None, customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        svc.attach_customer(&cashier, &order.id, AttachCustomerReq {
+            customer_id: None, name: "Evan Settler".into(), phone: Some("0755000111".into()),
+        }).await.unwrap();
+        let line_beer = svc.add_item(&cashier, &order.id, AddItemReq {
+            item_id: Some(inv_item.id.clone()), name: "Balozi Lager".into(), sku: Some("BEER-001".into()),
+            quantity: 3, unit_price: 300.0, notes: None,
+        }).await.unwrap();
+        let line_food = svc.add_item(&cashier, &order.id, AddItemReq {
+            item_id: None, name: "Samosa Platter".into(), sku: None,
+            quantity: 1, unit_price: 400.0, notes: None,
+        }).await.unwrap();
+
+        svc.checkout(&cashier, &order.id, CheckoutReq {
+            payments: vec![],
+            discount: None, discount_type: None, authorized_by: None, allow_partial: Some(true),
+        }).await.unwrap();
+
+        // Inventory was deducted once on checkout (20 - 3 = 17)
+        let stock_after_checkout: f64 = sqlx::query_scalar("SELECT quantity_on_hand FROM inventory_items WHERE id=?")
+            .bind(&inv_item.id).fetch_one(&fx.db).await.unwrap();
+        assert!((stock_after_checkout - 17.0).abs() < 0.001);
+
+        // Reject mixing item selection and custom amount
+        let mix_err = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+            items: Some(vec![SettleItemSelection { item_id: line_beer.id.clone(), quantity: 1 }]),
+            custom_amount: Some(300.0),
+            tendered_amount: None,
+            method: "cash".into(),
+            reference: None,
+            idempotency_key: None,
+        }).await.unwrap_err();
+        assert_eq!(mix_err.code, "BAD_REQUEST");
+
+        // Reject zero, negative, and NaN amounts
+        for bad_amt in [0.0, -50.0, f64::NAN] {
+            let err = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+                items: None,
+                custom_amount: Some(bad_amt),
+                tendered_amount: None,
+                method: "cash".into(),
+                reference: None,
+                idempotency_key: None,
+            }).await.unwrap_err();
+            assert_eq!(err.code, "BAD_REQUEST");
+        }
+
+        // 1. Item-based settlement (partial quantity: 2 of 3 Balozi Lagers = KES 600) with idempotency key
+        let s1 = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+            items: Some(vec![SettleItemSelection { item_id: line_beer.id.clone(), quantity: 2 }]),
+            custom_amount: None,
+            tendered_amount: Some(1000.0), // Cash tendered 1000 for 600 due -> 400 change
+            method: "cash".into(),
+            reference: None,
+            idempotency_key: Some("idem-key-1".into()),
+        }).await.unwrap();
+        assert_eq!(s1.mode, "items");
+        assert!((s1.amount_due - 600.0).abs() < 0.001);
+        assert!((s1.paid_now - 600.0).abs() < 0.001);
+        assert!((s1.change_due - 400.0).abs() < 0.001);
+        assert!((s1.balance_due - 700.0).abs() < 0.001);
+        assert_eq!(s1.status, "tab");
+        let beer_after_s1 = s1.tab.items.iter().find(|i| i.id == line_beer.id).unwrap();
+        assert_eq!(beer_after_s1.paid_quantity, 2);
+
+        // 2. Double submit with the same idempotency_key must return the exact same result without taking payment twice
+        let s1_dup = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+            items: Some(vec![SettleItemSelection { item_id: line_beer.id.clone(), quantity: 2 }]),
+            custom_amount: None,
+            tendered_amount: Some(1000.0),
+            method: "cash".into(),
+            reference: None,
+            idempotency_key: Some("idem-key-1".into()),
+        }).await.unwrap();
+        assert_eq!(s1_dup.payment.id, s1.payment.id);
+        assert!((s1_dup.balance_due - 700.0).abs() < 0.001);
+        let payment_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_records WHERE order_id=?")
+            .bind(&order.id).fetch_one(&fx.db).await.unwrap();
+        assert_eq!(payment_count, 1);
+
+        // 3. Custom amount settlement (KES 200 via M-Pesa -> balance becomes 500)
+        let s2 = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+            items: None,
+            custom_amount: Some(200.0),
+            tendered_amount: None,
+            method: "mpesa".into(),
+            reference: Some("MP-200".into()),
+            idempotency_key: Some("idem-key-2".into()),
+        }).await.unwrap();
+        assert_eq!(s2.mode, "custom");
+        assert!((s2.paid_now - 200.0).abs() < 0.001);
+        assert!((s2.balance_due - 500.0).abs() < 0.001);
+        assert_eq!(s2.status, "tab");
+
+        // 4. Non-cash overpayment rejection (M-Pesa 600 on 500 remaining balance)
+        let non_cash_err = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+            items: None,
+            custom_amount: Some(600.0),
+            tendered_amount: None,
+            method: "card".into(),
+            reference: Some("CARD-OVER".into()),
+            idempotency_key: None,
+        }).await.unwrap_err();
+        assert_eq!(non_cash_err.code, "BAD_REQUEST");
+
+        // 5. Exact payoff of remaining balance (KES 500 via card -> status becomes 'paid', all items marked paid)
+        let s3 = svc.settle_tab(&cashier, &order.id, SettleTabReq {
+            items: None,
+            custom_amount: Some(500.0),
+            tendered_amount: None,
+            method: "card".into(),
+            reference: Some("CARD-500".into()),
+            idempotency_key: Some("idem-key-3".into()),
+        }).await.unwrap();
+        assert_eq!(s3.status, "paid");
+        assert!((s3.balance_due - 0.0).abs() < 0.001);
+        assert!(s3.tab.items.iter().all(|i| i.paid_quantity == i.quantity));
+        let _ = line_food;
+
+        // Verify inventory was never touched by any settlement
+        let stock_after_settlements: f64 = sqlx::query_scalar("SELECT quantity_on_hand FROM inventory_items WHERE id=?")
+            .bind(&inv_item.id).fetch_one(&fx.db).await.unwrap();
+        assert!((stock_after_settlements - 17.0).abs() < 0.001);
+
+        // 6. Legacy tab with prior payments (all items have paid_quantity = 0, but 350 was already paid at checkout)
+        let leg_order = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("L1".into()), guest_count: Some(1),
+            waitstaff_id: None, waitstaff_name: None, customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        svc.attach_customer(&cashier, &leg_order.id, AttachCustomerReq {
+            customer_id: None, name: "Legacy Customer".into(), phone: Some("0766000222".into()),
+        }).await.unwrap();
+        let leg_i1 = svc.add_item(&cashier, &leg_order.id, AddItemReq {
+            item_id: None, name: "Pizza".into(), sku: None, quantity: 1, unit_price: 600.0, notes: None,
+        }).await.unwrap();
+        let leg_i2 = svc.add_item(&cashier, &leg_order.id, AddItemReq {
+            item_id: None, name: "Juice".into(), sku: None, quantity: 1, unit_price: 250.0, notes: None,
+        }).await.unwrap();
+        // Open tab with 350 paid upfront -> total = 850, balance_due = 500, both items have paid_quantity = 0
+        svc.checkout(&cashier, &leg_order.id, CheckoutReq {
+            payments: vec![ConfirmPaymentReq { method: "cash".into(), amount: 350.0, reference: None }],
+            discount: None, discount_type: None, authorized_by: None, allow_partial: Some(true),
+        }).await.unwrap();
+
+        let leg_tab = svc.get_tab_detail(&cashier, &leg_order.id).await.unwrap();
+        assert!((leg_tab.amount_paid - 350.0).abs() < 0.001);
+        assert!((leg_tab.unallocated_paid_amount - 350.0).abs() < 0.001);
+        assert!((leg_tab.order.balance_due - 500.0).abs() < 0.001);
+        assert!(leg_tab.items.iter().all(|i| i.paid_quantity == 0));
+
+        // Selecting both unpaid items (list sum 850) on the legacy tab caps amount_due at remaining balance (500)
+        // and closes the tab cleanly!
+        let leg_settled = svc.settle_tab(&cashier, &leg_order.id, SettleTabReq {
+            items: Some(vec![
+                SettleItemSelection { item_id: leg_i1.id.clone(), quantity: 1 },
+                SettleItemSelection { item_id: leg_i2.id.clone(), quantity: 1 },
+            ]),
+            custom_amount: None,
+            tendered_amount: None,
+            method: "mpesa".into(),
+            reference: Some("LEG-500".into()),
+            idempotency_key: Some("idem-legacy".into()),
+        }).await.unwrap();
+        assert_eq!(leg_settled.status, "paid");
+        assert!((leg_settled.amount_due - 500.0).abs() < 0.001);
+        assert!((leg_settled.paid_now - 500.0).abs() < 0.001);
+        assert!((leg_settled.balance_due - 0.0).abs() < 0.001);
     }
 }
