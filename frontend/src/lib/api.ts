@@ -80,6 +80,7 @@ export const customersApi = {
   list:    ()               => api.get('/customers'),
   create:  (d: any)         => api.post('/customers', d),
   get:     (id: string)     => api.get(`/customers/${id}`),
+  update:  (id: string, d: { name: string; phone?: string; notes?: string }) => api.put(`/customers/${id}`, d),
 }
 
 export const accommodationApi = {

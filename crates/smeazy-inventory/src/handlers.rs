@@ -128,8 +128,8 @@ pub async fn get_requisition(State(s): State<InvState>, Path(id): Path<String>) 
 pub async fn submit_requisition(State(s): State<InvState>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<Requisition>>), ApiError> {
     Ok(ApiResponse::ok(s.submit_requisition(&id).await?))
 }
-pub async fn receive_line(State(s): State<InvState>, Path(line_id): Path<String>, Json(req): Json<ReceiveLineReq>) -> Result<(StatusCode, Json<ApiResponse<RequisitionLine>>), ApiError> {
-    Ok(ApiResponse::ok(s.receive_line(&line_id, req.received_qty, req.expiry_date.as_deref()).await?))
+pub async fn receive_line(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(line_id): Path<String>, Json(req): Json<ReceiveLineReq>) -> Result<(StatusCode, Json<ApiResponse<RequisitionLine>>), ApiError> {
+    Ok(ApiResponse::ok(s.receive_line(&ctx, &line_id, req.received_qty, req.expiry_date.as_deref()).await?))
 }
 
 // ── Inventory batches ─────────────────────────────────────────────────────────
@@ -153,9 +153,11 @@ pub async fn expiring_batches(State(s): State<InvState>, Extension(ctx): Extensi
 
 // ── Staged kitchen production ─────────────────────────────────────────────────
 pub async fn process_batch(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<ProcessBatchReq>) -> Result<(StatusCode, Json<ApiResponse<InventoryItem>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Only storekeepers and above can start batch processing")); }
     Ok(ApiResponse::ok(s.process_batch(&ctx, &id, req).await?))
 }
 pub async fn complete_processing(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<CompleteProcessingReq>) -> Result<(StatusCode, Json<ApiResponse<InventoryItem>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Only storekeepers and above can complete batch processing")); }
     Ok(ApiResponse::ok(s.complete_processing(&ctx, &id, req).await?))
 }
 

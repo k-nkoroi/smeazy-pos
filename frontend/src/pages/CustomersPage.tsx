@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Search, Users, Wallet, ArrowLeft, CheckCircle } from 'lucide-react'
+import { Search, Users, Wallet, ArrowLeft, CheckCircle, Pencil } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
@@ -20,6 +20,13 @@ export default function CustomersPage() {
   const [settleRef, setSettleRef] = useState('')
   const [settling, setSettling] = useState(false)
 
+  // Edit customer modal state
+  const [editingCustomer, setEditingCustomer] = useState(false)
+  const [editName, setEditName] = useState('')
+  const [editPhone, setEditPhone] = useState('')
+  const [editNotes, setEditNotes] = useState('')
+  const [savingCustomer, setSavingCustomer] = useState(false)
+
   async function load() {
     setLoading(true)
     const res = await customersApi.list().catch(()=>null)
@@ -33,6 +40,35 @@ export default function CustomersPage() {
     const res = await customersApi.get(id).catch(()=>null)
     if (res) setDetail(res.data.data)
     setDetailLoading(false)
+  }
+
+  function startEditCustomer() {
+    if (!detail) return
+    setEditName(detail.name ?? '')
+    setEditPhone(detail.phone ?? '')
+    setEditNotes(detail.notes ?? '')
+    setEditingCustomer(true)
+  }
+
+  async function saveCustomer() {
+    if (!detail) return
+    if (!editName.trim()) return toast.error('Customer name is required')
+    setSavingCustomer(true)
+    try {
+      await customersApi.update(detail.id, {
+        name: editName.trim(),
+        phone: editPhone.trim() || undefined,
+        notes: editNotes.trim() || undefined,
+      })
+      toast.success('Customer updated')
+      setEditingCustomer(false)
+      await openCustomer(detail.id)
+      load()
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? 'Failed to update customer')
+    } finally {
+      setSavingCustomer(false)
+    }
   }
 
   const filtered = customers.filter((c:any) =>
@@ -50,8 +86,13 @@ export default function CustomersPage() {
     if (isNaN(amt) || amt <= 0) return toast.error('Enter a valid amount')
     setSettling(true)
     try {
-      await posApi.payTab(settleOrder.id, { payments: [{ method: settleMethod, amount: amt, reference: settleRef || undefined }] })
-      toast.success('Payment recorded')
+      const res = await posApi.payTab(settleOrder.id, { payments: [{ method: settleMethod, amount: amt, reference: settleRef || undefined }] })
+      const change = res.data?.data?.change_due ?? 0
+      if (change > 0.01) {
+        toast.success(`Payment recorded · Change due: KES ${change.toFixed(2)}`)
+      } else {
+        toast.success('Payment recorded')
+      }
       setSettleOrder(null)
       await openCustomer(detail.id)
       load()
@@ -105,8 +146,14 @@ export default function CustomersPage() {
                 <div className="flex items-center gap-4">
                   <div className="w-14 h-14 rounded-2xl bg-brand-100 flex items-center justify-center"><Users className="w-6 h-6 text-brand-600"/></div>
                   <div>
-                    <h1 className="text-2xl font-bold">{detail.name}</h1>
+                    <div className="flex items-center gap-2">
+                      <h1 className="text-2xl font-bold">{detail.name}</h1>
+                      <button onClick={startEditCustomer} className="text-xs text-slate-500 hover:text-brand-600 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100" title="Edit customer details">
+                        <Pencil className="w-3.5 h-3.5"/> Edit
+                      </button>
+                    </div>
                     <p className="text-slate-500 text-sm">{detail.phone ?? 'no phone on file'}{detail.email?` · ${detail.email}`:''}</p>
+                    {detail.notes && <p className="text-slate-400 text-xs mt-0.5">{detail.notes}</p>}
                   </div>
                 </div>
                 <div className={clsx('rounded-xl px-5 py-3 flex items-center gap-3', detail.balance_due>0.01?'bg-amber-50 border border-amber-200':'bg-emerald-50 border border-emerald-200')}>
@@ -153,6 +200,32 @@ export default function CustomersPage() {
             </>
           )}
         </>
+      )}
+
+      {editingCustomer && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-2xl p-6 w-96">
+            <h2 className="font-bold text-xl mb-3">Edit Customer</h2>
+            <div className="mb-3">
+              <label className="label">Name *</label>
+              <input className="input" value={editName} onChange={e=>setEditName(e.target.value)} autoFocus/>
+            </div>
+            <div className="mb-3">
+              <label className="label">Phone</label>
+              <input className="input" value={editPhone} onChange={e=>setEditPhone(e.target.value)} placeholder="e.g. 0712345678"/>
+            </div>
+            <div className="mb-4">
+              <label className="label">Notes</label>
+              <textarea className="input" rows={2} value={editNotes} onChange={e=>setEditNotes(e.target.value)} placeholder="Optional notes..."/>
+            </div>
+            <div className="flex gap-3">
+              <button onClick={saveCustomer} disabled={savingCustomer} className="btn-primary flex-1">
+                {savingCustomer ? <Spinner size="sm"/> : 'Save'}
+              </button>
+              <button className="btn-secondary" onClick={()=>setEditingCustomer(false)}>Cancel</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {settleOrder && (

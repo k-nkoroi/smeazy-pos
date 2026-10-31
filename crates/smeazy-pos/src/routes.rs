@@ -20,7 +20,7 @@ pub fn pos_routes(svc: Arc<PosService>, auth: AuthState) -> Router {
         .route("/pos/items/:item_id/status",              put(update_item_status))
         .route("/pos/summary",                            get(daily_summary))
         .route("/customers",                              get(list_or_search_customers).post(create_customer))
-        .route("/customers/:id",                           get(get_customer))
+        .route("/customers/:id",                          get(get_customer).put(update_customer))
         .route_layer(middleware::from_fn_with_state(auth, require_auth))
         .with_state(svc)
 }

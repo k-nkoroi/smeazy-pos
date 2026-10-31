@@ -72,10 +72,12 @@ pub async fn list_or_search_customers(State(s): State<PosState>, Extension(ctx):
     }
 }
 pub async fn create_customer(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateCustomerReq>) -> Result<(StatusCode, Json<ApiResponse<Customer>>), ApiError> {
-    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::created(s.create_customer(&bid, req).await?))
+    Ok(ApiResponse::created(s.create_customer(&ctx, req).await?))
 }
 pub async fn get_customer(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<CustomerDetail>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     Ok(ApiResponse::ok(s.get_customer(&bid, &id).await?))
+}
+pub async fn update_customer(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateCustomerReq>) -> Result<(StatusCode, Json<ApiResponse<Customer>>), ApiError> {
+    Ok(ApiResponse::ok(s.update_customer(&ctx, &id, req).await?))
 }

@@ -1,4 +1,4 @@
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 use smeazy_common::ApiError;
 use smeazy_domain::TenantContext;
@@ -82,6 +82,15 @@ impl InventoryService {
 
     pub async fn update_item(&self, id: &str, business_id: &str, req: UpdateItemReq) -> Result<InventoryItem, ApiError> {
         let production_type = match req.production_type.as_deref() { Some("staged") => Some("staged"), Some(_) => Some("one_step"), None => None };
+        if production_type == Some("one_step") {
+            let current: Option<(String, f64)> = sqlx::query_as("SELECT production_type, wip_quantity FROM inventory_items WHERE id=? AND business_id=?")
+                .bind(id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?;
+            if let Some((pt, wip)) = current {
+                if pt == "staged" && wip > 0.0001 {
+                    return Err(ApiError::bad_request(format!("Cannot switch item from staged to one-step while {} unit(s) are still in processing", wip)));
+                }
+            }
+        }
         sqlx::query("UPDATE inventory_items SET name=COALESCE(?,name), category_id=COALESCE(?,category_id), description=COALESCE(?,description), cost_price=COALESCE(?,cost_price), sale_price=COALESCE(?,sale_price), reorder_level=COALESCE(?,reorder_level), is_active=COALESCE(?,is_active), image_url=COALESCE(?,image_url), tags=COALESCE(?,tags), production_type=COALESCE(?,production_type), updated_at=datetime('now') WHERE id=? AND business_id=?")
             .bind(&req.name).bind(&req.category_id).bind(&req.description)
             .bind(req.cost_price).bind(req.sale_price).bind(req.reorder_level)
@@ -116,7 +125,7 @@ impl InventoryService {
         if req.cost_price.is_some() && before.cost_price != after.cost_price {
             parts.push(format!("cost {}→{}", before.cost_price.map(|p| p.to_string()).unwrap_or_else(|| "—".into()), after.cost_price.map(|p| p.to_string()).unwrap_or_else(|| "—".into())));
         }
-        let summary = if parts.is_empty() { format!("Price unchanged for {}", after.name) } else { format!("Price change on {} — {}", after.name, parts.join(", ")) };
+        let summary = if parts.is_empty() { format!("Price confirmed on {}", after.name) } else { format!("Price updated on {} ({})", after.name, parts.join(", ")) };
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.price_update", "inventory_item", summary)
             .actor(ctx.user_id.to_string()).entity(item_id, after.name.clone())
             .meta(&serde_json::json!({ "old_sale": before.sale_price, "new_sale": after.sale_price, "old_cost": before.cost_price, "new_cost": after.cost_price }))).await;
@@ -206,12 +215,8 @@ impl InventoryService {
 
     /// Keep the batch overlay in step with real stock: whenever stock leaves an
     /// item (a sale, a spoil, an ingredient depletion, a staged-production
-    /// start, or a negative manual adjustment), draw the quantity down from its
-    /// open batches earliest-expiry-first (FEFO). This is what makes the Expiry
-    /// screen show *remaining* batch quantities rather than the amount first
-    /// received. Best-effort and never fails the caller: batches are an overlay,
-    /// so if they don't fully cover the quantity the remainder is simply not
-    /// represented (and a batch is never driven below zero).
+    /// start, a stock take negative variance, or a negative manual adjustment),
+    /// draw the quantity down from its open batches earliest-expiry-first (FEFO).
     pub async fn consume_batches_fefo(&self, business_id: &str, item_id: &str, quantity: f64) {
         let mut remaining = quantity;
         if remaining <= 0.0 { return; }
@@ -225,6 +230,24 @@ impl InventoryService {
                 .bind(take).bind(&batch_id).execute(&self.db).await;
             remaining -= take;
         }
+    }
+
+    /// Transactional variant of `consume_batches_fefo` so callers running inside
+    /// a `sqlx::Transaction` draw down batches atomically with the stock update.
+    pub async fn consume_batches_fefo_tx(tx: &mut Transaction<'_, Sqlite>, business_id: &str, item_id: &str, quantity: f64) -> Result<(), sqlx::Error> {
+        let mut remaining = quantity;
+        if remaining <= 0.0 { return Ok(()); }
+        let batches = sqlx::query_as::<_, (String, f64)>(
+            "SELECT id, quantity FROM inventory_batches WHERE business_id=? AND item_id=? AND quantity > 0 ORDER BY (expiry_date IS NULL), expiry_date, received_at")
+            .bind(business_id).bind(item_id).fetch_all(&mut **tx).await?;
+        for (batch_id, batch_qty) in batches {
+            if remaining <= 0.0001 { break; }
+            let take = remaining.min(batch_qty);
+            sqlx::query("UPDATE inventory_batches SET quantity = quantity - ?, updated_at=datetime('now') WHERE id=?")
+                .bind(take).bind(&batch_id).execute(&mut **tx).await?;
+            remaining -= take;
+        }
+        Ok(())
     }
 
     // ── CSV import/export ───────────────────────────────────────────────────
@@ -388,20 +411,27 @@ impl InventoryService {
     }
 
     pub async fn complete_stock_take(&self, st_id: &str, business_id: &str) -> Result<StockTakeWithLines, ApiError> {
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
         let lines = sqlx::query_as::<_, StockTakeLine>("SELECT * FROM stock_take_lines WHERE stock_take_id=?")
-            .bind(st_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
+            .bind(st_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
         for line in &lines {
             if let Some(counted) = line.counted_qty {
+                let variance = line.variance.unwrap_or(counted - line.expected_qty);
                 sqlx::query("UPDATE inventory_items SET quantity_on_hand=?, updated_at=datetime('now') WHERE id=? AND business_id=?")
                     .bind(counted).bind(&line.item_id).bind(business_id)
-                    .execute(&self.db).await.map_err(ApiError::from)?;
+                    .execute(&mut *tx).await.map_err(ApiError::from)?;
                 sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'stock_take',?,?)")
-                    .bind(Uuid::new_v4().to_string()).bind(&line.item_id).bind(line.variance.unwrap_or(0.0))
-                    .bind(format!("Stock take {}", st_id)).execute(&self.db).await.map_err(ApiError::from)?;
+                    .bind(Uuid::new_v4().to_string()).bind(&line.item_id).bind(variance)
+                    .bind(format!("Stock take {}", st_id)).execute(&mut *tx).await.map_err(ApiError::from)?;
+                if variance < -0.0001 {
+                    Self::consume_batches_fefo_tx(&mut tx, business_id, &line.item_id, -variance)
+                        .await.map_err(ApiError::from)?;
+                }
             }
         }
-        sqlx::query("UPDATE stock_takes SET status='completed', completed_at=datetime('now') WHERE id=?")
-            .bind(st_id).execute(&self.db).await.map_err(ApiError::from)?;
+        sqlx::query("UPDATE stock_takes SET status='completed', completed_at=datetime('now') WHERE id=? AND business_id=?")
+            .bind(st_id).bind(business_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
         self.get_stock_take(st_id).await
     }
 
@@ -488,36 +518,72 @@ impl InventoryService {
             .bind(req_id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
-    pub async fn receive_line(&self, line_id: &str, qty: f64, expiry_date: Option<&str>) -> Result<RequisitionLine, ApiError> {
-        sqlx::query("UPDATE requisition_lines SET received_qty=?, received_at=datetime('now') WHERE id=?")
-            .bind(qty).bind(line_id).execute(&self.db).await.map_err(ApiError::from)?;
+    pub async fn receive_line(&self, ctx: &TenantContext, line_id: &str, qty: f64, expiry_date: Option<&str>) -> Result<RequisitionLine, ApiError> {
+        if !qty.is_finite() || qty <= 0.0 {
+            return Err(ApiError::bad_request("Received quantity must be positive"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        let existing = sqlx::query_as::<_, RequisitionLine>("SELECT * FROM requisition_lines WHERE id=?")
+            .bind(line_id).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Requisition line not found"))?;
+
+        let req_bid: Option<String> = sqlx::query_scalar("SELECT business_id FROM requisitions WHERE id=?")
+            .bind(&existing.requisition_id).fetch_optional(&mut *tx).await.map_err(ApiError::from)?;
+        if req_bid.as_deref() != Some(bid.as_str()) {
+            return Err(ApiError::not_found("Requisition line not found"));
+        }
+
+        if existing.received_at.is_some() {
+            return Err(ApiError::conflict("This requisition line has already been received"));
+        }
+
+        let res = sqlx::query("UPDATE requisition_lines SET received_qty=?, received_at=datetime('now') WHERE id=? AND received_at IS NULL")
+            .bind(qty).bind(line_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::conflict("This requisition line has already been received"));
+        }
+
         let line = sqlx::query_as::<_, RequisitionLine>("SELECT * FROM requisition_lines WHERE id=?")
-            .bind(line_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+            .bind(line_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+
         if let Some(ref iid) = line.item_id {
             sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand + ?, updated_at=datetime('now') WHERE id=?")
-                .bind(qty).bind(iid).execute(&self.db).await.map_err(ApiError::from)?;
-            sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'purchase',?,?)")
-                .bind(Uuid::new_v4().to_string()).bind(iid).bind(qty).bind(format!("Requisition line {}", line_id))
-                .execute(&self.db).await.map_err(ApiError::from)?;
+                .bind(qty).bind(iid).execute(&mut *tx).await.map_err(ApiError::from)?;
+            sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,moved_by,notes) VALUES (?,?,'purchase',?,?,?)")
+                .bind(Uuid::new_v4().to_string()).bind(iid).bind(qty)
+                .bind(ctx.user_id.to_string()).bind(format!("Requisition line {}", line_id))
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
             let (total, received): (i64, i64) = sqlx::query_as(
                 "SELECT COUNT(*), COUNT(received_at) FROM requisition_lines WHERE requisition_id=?")
-                .bind(&line.requisition_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+                .bind(&line.requisition_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
             let new_status = if received == total { "received" } else { "partially_received" };
             sqlx::query("UPDATE requisitions SET status=?, received_at=CASE WHEN ?='received' THEN datetime('now') ELSE received_at END WHERE id=?")
                 .bind(new_status).bind(new_status).bind(&line.requisition_id)
-                .execute(&self.db).await.map_err(ApiError::from)?;
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
 
-            // A PO receipt is a restock — create a system-numbered batch for this
-            // item so it can be tracked (and its expiry set now, or later from the
-            // Inventory list). Resolve the business id via the requisition itself.
-            if qty > 0.0 {
-                let bid: Option<String> = sqlx::query_scalar("SELECT business_id FROM requisitions WHERE id=?")
-                    .bind(&line.requisition_id).fetch_optional(&self.db).await.map_err(ApiError::from)?;
-                if let Some(bid) = bid {
-                    let _ = self.create_batch(&bid, iid, qty, expiry_date, "restock", Some(line_id), None).await;
-                }
-            }
+            let batch_id = Uuid::new_v4().to_string();
+            let batch_number = Self::generate_batch_number();
+            sqlx::query("INSERT INTO inventory_batches (id,business_id,item_id,batch_number,quantity,expiry_date,source,requisition_line_id,notes) VALUES (?,?,?,?,?,?,'restock',?,NULL)")
+                .bind(&batch_id).bind(&bid).bind(iid).bind(&batch_number).bind(qty)
+                .bind(expiry_date.filter(|s| !s.is_empty())).bind(line_id)
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
         }
+
+        smeazy_common::audit::audit_tx(&mut tx, smeazy_common::audit::AuditEntry::new(
+            &bid, "requisition.receive_line", "requisition_line",
+            format!("Received {} × {} on PO", qty, line.item_name))
+            .actor(ctx.user_id.to_string())
+            .entity(line_id, line.item_name.clone())
+            .meta(&serde_json::json!({
+                "requisition_id": line.requisition_id,
+                "item_id": line.item_id,
+                "received_qty": qty,
+                "expiry_date": expiry_date,
+            }))).await.map_err(ApiError::from)?;
+
+        tx.commit().await.map_err(ApiError::from)?;
         Ok(line)
     }
 
@@ -547,7 +613,8 @@ impl InventoryService {
         let item_id = item_exists.ok_or_else(|| ApiError::not_found("Item not found"))?;
         let batch = self.create_batch(&bid, &item_id, req.quantity, req.expiry_date.as_deref(), "manual", None, req.notes.as_deref()).await?;
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.batch_create", "inventory_batch", format!("Recorded batch {} ({} units)", batch.batch_number, batch.quantity))
-            .actor(ctx.user_id.to_string()).entity(&batch.id, batch.batch_number.clone())).await;
+            .actor(ctx.user_id.to_string()).entity(&batch.id, batch.batch_number.clone())
+            .meta(&serde_json::json!({ "item_id": item_id, "quantity": batch.quantity, "expiry_date": batch.expiry_date }))).await;
         Ok(batch)
     }
 
@@ -558,10 +625,10 @@ impl InventoryService {
     }
 
     /// Batches expiring within `days` days (or already expired), across the
-    /// whole business — used for an expiry alert list.
+    /// whole business — used for an expiry alert list. Excludes depleted batches.
     pub async fn expiring_batches(&self, business_id: &str, days: i64) -> Result<Vec<InventoryBatch>, ApiError> {
         sqlx::query_as::<_, InventoryBatch>(
-            "SELECT * FROM inventory_batches WHERE business_id=? AND expiry_date IS NOT NULL AND date(expiry_date) <= date('now', ?) ORDER BY expiry_date")
+            "SELECT * FROM inventory_batches WHERE business_id=? AND quantity > 0 AND expiry_date IS NOT NULL AND date(expiry_date) <= date('now', ?) ORDER BY expiry_date")
             .bind(business_id).bind(format!("+{} days", days.max(0)))
             .fetch_all(&self.db).await.map_err(ApiError::from)
     }
@@ -574,7 +641,8 @@ impl InventoryService {
         let batch = sqlx::query_as::<_, InventoryBatch>("SELECT * FROM inventory_batches WHERE id=? AND business_id=?")
             .bind(batch_id).bind(&bid).fetch_one(&self.db).await.map_err(ApiError::from)?;
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.batch_update", "inventory_batch", format!("Updated batch {}", batch.batch_number))
-            .actor(ctx.user_id.to_string()).entity(&batch.id, batch.batch_number.clone())).await;
+            .actor(ctx.user_id.to_string()).entity(&batch.id, batch.batch_number.clone())
+            .meta(&serde_json::json!({ "quantity": batch.quantity, "expiry_date": batch.expiry_date, "notes": batch.notes }))).await;
         Ok(batch)
     }
 }
@@ -612,6 +680,17 @@ impl InventoryService {
 
     pub async fn set_recipe(&self, ctx: &TenantContext, product_id: &str, req: SetRecipeReq) -> Result<ProductRecipe, ApiError> {
         let bid = ctx.business_id.map(|b| b.to_string()).unwrap_or_default();
+        let current: Option<(String, f64)> = sqlx::query_as(
+            "SELECT production_type, wip_quantity FROM inventory_items WHERE id=? AND business_id=?")
+            .bind(product_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?;
+        let (current_pt, current_wip) = current.ok_or_else(|| ApiError::not_found("Product not found"))?;
+        if !req.is_assembled && current_pt == "staged" && current_wip > 0.0001 {
+            return Err(ApiError::bad_request(format!(
+                "Cannot switch item from staged to one-step while {} unit(s) are still in processing",
+                current_wip
+            )));
+        }
+
         // Validate all ingredients exist and are assembly items in this business.
         for c in &req.components {
             let ok: Option<String> = sqlx::query_scalar("SELECT item_type FROM inventory_items WHERE id=? AND business_id=?")
@@ -694,56 +773,72 @@ impl InventoryService {
 
     // ── Staged kitchen production ─────────────────────────────────────────────
     /// Put a batch of a Staged item into production: deducts its recipe's
-    /// ingredients right away (same math as deplete_ingredients) and moves the
-    /// produced quantity into wip_quantity — the "processing" status (e.g. raw
-    /// beef has become formed samosas, not yet fried). Real-time stock levels
-    /// for the raw ingredient (beef) reflect the deduction immediately, even
-    /// though the samosas themselves aren't sellable yet.
+    /// ingredients right away and moves the produced quantity into wip_quantity
+    /// inside a single database transaction so any failure rolls everything back.
     pub async fn process_batch(&self, ctx: &TenantContext, product_id: &str, req: ProcessBatchReq) -> Result<InventoryItem, ApiError> {
-        if req.quantity <= 0.0 { return Err(ApiError::bad_request("Quantity to process must be positive")); }
+        if !smeazy_common::roles::is_storekeeper_or_above(ctx) {
+            return Err(ApiError::forbidden("Only storekeepers and above can start batch processing"));
+        }
+        if !req.quantity.is_finite() || req.quantity <= 0.0 {
+            return Err(ApiError::bad_request("Quantity to process must be positive"));
+        }
         let bid = ctx.business_id.map(|b| b.to_string()).unwrap_or_default();
-        let row: Option<(i64, String)> = sqlx::query_as("SELECT is_assembled, production_type FROM inventory_items WHERE id=? AND business_id=?")
-            .bind(product_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?;
-        let is_staged = match row { Some((1, pt)) => pt == "staged", Some(_) => false, None => return Err(ApiError::not_found("Item not found")) };
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        let row: Option<(i64, String, String)> = sqlx::query_as("SELECT is_assembled, production_type, name FROM inventory_items WHERE id=? AND business_id=?")
+            .bind(product_id).bind(&bid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?;
+        let (is_staged, item_name) = match row {
+            Some((1, pt, name)) => (pt == "staged", name),
+            Some((_, _, name)) => (false, name),
+            None => return Err(ApiError::not_found("Item not found")),
+        };
         if !is_staged { return Err(ApiError::bad_request("Only a Staged item with a recipe can be put into production")); }
 
         let components = sqlx::query_as::<_, (String, f64)>(
             "SELECT ingredient_id, quantity FROM recipe_components WHERE product_id=? AND business_id=?")
-            .bind(product_id).bind(&bid).fetch_all(&self.db).await.map_err(ApiError::from)?;
+            .bind(product_id).bind(&bid).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
         if components.is_empty() { return Err(ApiError::bad_request("This item has no recipe components to consume")); }
 
         for (ing_id, per_unit) in &components {
             let consumed = per_unit * req.quantity;
             let on_hand: f64 = sqlx::query_scalar("SELECT quantity_on_hand FROM inventory_items WHERE id=?")
-                .bind(ing_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+                .bind(ing_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
             if on_hand < consumed - 0.0001 {
                 return Err(ApiError::bad_request(format!("Not enough ingredient stock to process {} units", req.quantity)));
             }
-        }
-        for (ing_id, per_unit) in &components {
-            let consumed = per_unit * req.quantity;
             sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand - ?, updated_at=datetime('now') WHERE id=?")
-                .bind(consumed).bind(ing_id).execute(&self.db).await.map_err(ApiError::from)?;
-            sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'kitchen_process_start',?,?)")
+                .bind(consumed).bind(ing_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+            sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,moved_by,notes) VALUES (?,?,'kitchen_process_start',?,?,?)")
                 .bind(Uuid::new_v4().to_string()).bind(ing_id).bind(-consumed)
+                .bind(ctx.user_id.to_string())
                 .bind(format!("Put into production for staged item ({} units)", req.quantity))
-                .execute(&self.db).await.map_err(ApiError::from)?;
-            self.consume_batches_fefo(&bid, ing_id, consumed).await;
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
+            Self::consume_batches_fefo_tx(&mut tx, &bid, ing_id, consumed).await.map_err(ApiError::from)?;
         }
-        sqlx::query("UPDATE inventory_items SET wip_quantity = wip_quantity + ?, updated_at=datetime('now') WHERE id=?")
-            .bind(req.quantity).bind(product_id).execute(&self.db).await.map_err(ApiError::from)?;
 
-        let item = self.get_item(product_id).await?;
-        smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "kitchen.process_start", "inventory_item", format!("Started processing {} × {} (ingredients deducted)", req.quantity, item.name))
-            .actor(ctx.user_id.to_string()).entity(product_id, item.name.clone())
-            .meta(&serde_json::json!({ "quantity": req.quantity, "wip_quantity": item.wip_quantity }))).await;
-        Ok(item)
+        sqlx::query("UPDATE inventory_items SET wip_quantity = wip_quantity + ?, updated_at=datetime('now') WHERE id=?")
+            .bind(req.quantity).bind(product_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+
+        let new_wip: f64 = sqlx::query_scalar("SELECT wip_quantity FROM inventory_items WHERE id=?")
+            .bind(product_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+
+        smeazy_common::audit::audit_tx(&mut tx, smeazy_common::audit::AuditEntry::new(&bid, "kitchen.process_start", "inventory_item", format!("Started processing {} × {} (ingredients deducted)", req.quantity, item_name))
+            .actor(ctx.user_id.to_string()).entity(product_id, item_name)
+            .meta(&serde_json::json!({ "quantity": req.quantity, "wip_quantity": new_wip }))).await.map_err(ApiError::from)?;
+
+        tx.commit().await.map_err(ApiError::from)?;
+        self.get_item(product_id).await
     }
 
     /// Mark units that were in the "processing" stage as finished — moves them
     /// from wip_quantity into quantity_on_hand (ready-to-eat, sellable stock).
     pub async fn complete_processing(&self, ctx: &TenantContext, product_id: &str, req: CompleteProcessingReq) -> Result<InventoryItem, ApiError> {
-        if req.quantity <= 0.0 { return Err(ApiError::bad_request("Quantity to complete must be positive")); }
+        if !smeazy_common::roles::is_storekeeper_or_above(ctx) {
+            return Err(ApiError::forbidden("Only storekeepers and above can complete batch processing"));
+        }
+        if !req.quantity.is_finite() || req.quantity <= 0.0 {
+            return Err(ApiError::bad_request("Quantity to complete must be positive"));
+        }
         let bid = ctx.business_id.map(|b| b.to_string()).unwrap_or_default();
         let wip: Option<f64> = sqlx::query_scalar("SELECT wip_quantity FROM inventory_items WHERE id=? AND business_id=? AND production_type='staged'")
             .bind(product_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?;
@@ -753,8 +848,9 @@ impl InventoryService {
         }
         sqlx::query("UPDATE inventory_items SET wip_quantity = wip_quantity - ?, quantity_on_hand = quantity_on_hand + ?, updated_at=datetime('now') WHERE id=?")
             .bind(req.quantity).bind(req.quantity).bind(product_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'kitchen_process_complete',?,?)")
+        sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,moved_by,notes) VALUES (?,?,'kitchen_process_complete',?,?,?)")
             .bind(Uuid::new_v4().to_string()).bind(product_id).bind(req.quantity)
+            .bind(ctx.user_id.to_string())
             .bind(format!("Finished processing {} units — now ready to sell", req.quantity))
             .execute(&self.db).await.map_err(ApiError::from)?;
 
@@ -763,5 +859,204 @@ impl InventoryService {
             .actor(ctx.user_id.to_string()).entity(product_id, item.name.clone())
             .meta(&serde_json::json!({ "quantity": req.quantity, "on_hand": item.quantity_on_hand, "wip_remaining": item.wip_quantity }))).await;
         Ok(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smeazy_common::test_support::TestFixture;
+
+    fn item_req(name: &str, item_type: &str, qty: f64, production_type: Option<&str>) -> CreateItemReq {
+        CreateItemReq {
+            sku: None,
+            name: name.to_string(),
+            category_id: None,
+            description: None,
+            item_type: Some(item_type.to_string()),
+            quantity: Some(qty),
+            reorder_level: Some(5.0),
+            unit_of_measure: Some("unit".to_string()),
+            cost_price: Some(50.0),
+            sale_price: Some(100.0),
+            image_url: None,
+            tags: None,
+            track_inventory: Some(true),
+            production_type: production_type.map(|s| s.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn expiring_batches_excludes_zero_quantity_and_logs_audit() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+        let ctx = fx.storekeeper_ctx();
+
+        let item = svc.create_item(&bid, item_req("Milk", "product", 20.0, None)).await.unwrap();
+        let b1 = svc.create_batch_manual(&ctx, &item.id, CreateBatchReq {
+            quantity: 10.0,
+            expiry_date: Some("2020-01-01".into()),
+            notes: Some("early".into()),
+        }).await.unwrap();
+        let b2 = svc.create_batch_manual(&ctx, &item.id, CreateBatchReq {
+            quantity: 10.0,
+            expiry_date: Some("2020-01-05".into()),
+            notes: Some("later".into()),
+        }).await.unwrap();
+
+        assert_eq!(fx.audit_count("inventory.batch_create").await, 2);
+
+        // Consume all 10 units of b1 via FEFO
+        svc.consume_batches_fefo(&bid, &item.id, 10.0).await;
+
+        let expiring = svc.expiring_batches(&bid, 14).await.unwrap();
+        assert_eq!(expiring.len(), 1);
+        assert_eq!(expiring[0].id, b2.id);
+
+        // Update b2 notes and verify audit log
+        svc.update_batch(&ctx, &b2.id, UpdateBatchReq {
+            expiry_date: None,
+            quantity: None,
+            notes: Some("updated note".into()),
+        }).await.unwrap();
+        assert_eq!(fx.audit_count("inventory.batch_update").await, 1);
+        let _ = b1;
+    }
+
+    #[tokio::test]
+    async fn complete_stock_take_draws_down_batches_fefo_on_negative_variance() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+        let ctx = fx.admin_ctx();
+
+        let item = svc.create_item(&bid, item_req("Tusker", "product", 15.0, None)).await.unwrap();
+        let b_early = svc.create_batch_manual(&ctx, &item.id, CreateBatchReq {
+            quantity: 6.0,
+            expiry_date: Some("2026-11-01".into()),
+            notes: None,
+        }).await.unwrap();
+        let b_late = svc.create_batch_manual(&ctx, &item.id, CreateBatchReq {
+            quantity: 9.0,
+            expiry_date: Some("2026-12-01".into()),
+            notes: None,
+        }).await.unwrap();
+
+        let st = svc.start_stock_take(&bid, &fx.user_id.to_string(), "Admin", None).await.unwrap();
+        let line = st.lines.iter().find(|l| l.item_id == item.id).unwrap();
+        // Expected 15, counted 7 -> variance -8 (consumes all 6 from b_early + 2 from b_late)
+        svc.update_count_line(&line.id, 7.0).await.unwrap();
+        svc.complete_stock_take(&st.take.id, &bid).await.unwrap();
+
+        let batches = svc.list_batches(&bid, &item.id).await.unwrap();
+        let early_after = batches.iter().find(|b| b.id == b_early.id).unwrap();
+        let late_after = batches.iter().find(|b| b.id == b_late.id).unwrap();
+        assert!((early_after.quantity - 0.0).abs() < 0.001);
+        assert!((late_after.quantity - 7.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn receive_line_creates_batch_logs_audit_and_rejects_duplicate_receipt() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+        let ctx = fx.storekeeper_ctx();
+
+        let item = svc.create_item(&bid, item_req("Flour", "assembly", 0.0, None)).await.unwrap();
+        let po = svc.create_requisition(&bid, &fx.user_id.to_string(), "Storekeeper", CreateRequisitionReq {
+            supplier_id: None,
+            notes: None,
+            lines: vec![CreateRequisitionLine {
+                item_id: Some(item.id.clone()),
+                item_name: item.name.clone(),
+                item_sku: Some(item.sku.clone()),
+                unit_of_measure: Some("kg".into()),
+                requested_qty: 25.0,
+                unit_cost: Some(80.0),
+                notes: None,
+            }],
+        }).await.unwrap();
+
+        let line_id = &po.lines[0].id;
+        let received = svc.receive_line(&ctx, line_id, 25.0, Some("2027-03-01")).await.unwrap();
+        assert_eq!(received.received_qty, 25.0);
+        assert!(received.received_at.is_some());
+        assert_eq!(fx.audit_count("requisition.receive_line").await, 1);
+
+        let updated_item = svc.get_item(&item.id).await.unwrap();
+        assert!((updated_item.quantity_on_hand - 25.0).abs() < 0.001);
+        let batches = svc.list_batches(&bid, &item.id).await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!((batches[0].quantity - 25.0).abs() < 0.001);
+
+        // Second receive on the same line must be rejected and must not change stock or batches
+        let dup_err = svc.receive_line(&ctx, line_id, 25.0, Some("2027-03-01")).await.unwrap_err();
+        assert_eq!(dup_err.code, "CONFLICT");
+        let after_dup = svc.get_item(&item.id).await.unwrap();
+        assert!((after_dup.quantity_on_hand - 25.0).abs() < 0.001);
+        assert_eq!(svc.list_batches(&bid, &item.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_production_transaction_rollback_roles_and_set_recipe_guard() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+        let admin = fx.admin_ctx();
+        let storekeeper = fx.storekeeper_ctx();
+        let waitstaff = fx.waitstaff_ctx();
+
+        let beef = svc.create_item(&bid, item_req("Minced Beef", "assembly", 10.0, None)).await.unwrap();
+        let pastry = svc.create_item(&bid, item_req("Pastry Sheet", "assembly", 5.0, None)).await.unwrap();
+        let samosa = svc.create_item(&bid, item_req("Beef Samosa", "product", 0.0, Some("staged"))).await.unwrap();
+
+        svc.set_recipe(&admin, &samosa.id, SetRecipeReq {
+            is_assembled: true,
+            components: vec![
+                RecipeComponentInput { ingredient_id: beef.id.clone(), quantity: 1.0 },
+                RecipeComponentInput { ingredient_id: pastry.id.clone(), quantity: 1.0 },
+            ],
+        }).await.unwrap();
+
+        // Waitstaff is forbidden from starting processing
+        let role_err = svc.process_batch(&waitstaff, &samosa.id, ProcessBatchReq { quantity: 2.0 }).await.unwrap_err();
+        assert_eq!(role_err.code, "FORBIDDEN");
+
+        // Requesting 8 units when Beef has 10 and Pastry has 5 must fail and roll back Beef deduction
+        let stock_err = svc.process_batch(&storekeeper, &samosa.id, ProcessBatchReq { quantity: 8.0 }).await.unwrap_err();
+        assert_eq!(stock_err.code, "BAD_REQUEST");
+        let beef_after_fail = svc.get_item(&beef.id).await.unwrap();
+        assert!((beef_after_fail.quantity_on_hand - 10.0).abs() < 0.001);
+
+        // Process 4 units with storekeeper role
+        let after_start = svc.process_batch(&storekeeper, &samosa.id, ProcessBatchReq { quantity: 4.0 }).await.unwrap();
+        assert!((after_start.wip_quantity - 4.0).abs() < 0.001);
+        assert_eq!(fx.audit_count("kitchen.process_start").await, 1);
+
+        // Cannot switch from staged to one-step while wip_quantity > 0
+        let guard_err = svc.set_recipe(&admin, &samosa.id, SetRecipeReq {
+            is_assembled: false,
+            components: vec![],
+        }).await.unwrap_err();
+        assert_eq!(guard_err.code, "BAD_REQUEST");
+        assert!(guard_err.message.contains("processing"));
+
+        // Waitstaff is forbidden from completing processing
+        let comp_role_err = svc.complete_processing(&waitstaff, &samosa.id, CompleteProcessingReq { quantity: 2.0 }).await.unwrap_err();
+        assert_eq!(comp_role_err.code, "FORBIDDEN");
+
+        // Complete all 4 units with storekeeper role
+        let after_done = svc.complete_processing(&storekeeper, &samosa.id, CompleteProcessingReq { quantity: 4.0 }).await.unwrap();
+        assert!((after_done.wip_quantity - 0.0).abs() < 0.001);
+        assert!((after_done.quantity_on_hand - 4.0).abs() < 0.001);
+        assert_eq!(fx.audit_count("kitchen.process_complete").await, 1);
+
+        // Now that wip_quantity == 0, switching back to one-step succeeds
+        let switched = svc.set_recipe(&admin, &samosa.id, SetRecipeReq {
+            is_assembled: false,
+            components: vec![],
+        }).await.unwrap();
+        assert!(!switched.is_assembled);
     }
 }

@@ -68,7 +68,7 @@ pub struct UpdateItemStatusReq {
     pub status: String,   // "new" | "processing" | "dispatched"
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ConfirmPaymentReq {
     pub method: String,      // "cash" | "mpesa" | "card"
     pub amount: f64,
@@ -127,6 +127,13 @@ pub struct CustomerDetail {
 #[derive(Debug, Deserialize)]
 pub struct CreateCustomerReq {
     pub name: String, pub phone: Option<String>, pub email: Option<String>, pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateCustomerReq {
+    pub name: String,
+    pub phone: Option<String>,
+    pub notes: Option<String>,
 }
 
 /// Attach a (possibly new) customer to an order. As the waiter types a name into
