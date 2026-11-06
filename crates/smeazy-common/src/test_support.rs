@@ -1,12 +1,15 @@
 //! Shared test-support utilities for in-memory SQLite testing with full migrations.
 
-use std::str::FromStr;
-use sqlx::{sqlite::{SqliteConnectOptions, SqlitePoolOptions}, SqlitePool};
-use uuid::Uuid;
 use smeazy_domain::{TenantContext, UserRoleType};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    SqlitePool,
+};
+use std::str::FromStr;
+use uuid::Uuid;
 
 /// Open an isolated in-memory SQLite pool with foreign keys enabled and all
-/// workspace migrations (001..=012) applied.
+/// workspace migrations (001..=999, including table_service_requests) applied.
 pub async fn test_db() -> SqlitePool {
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")
         .expect("valid sqlite memory url")
@@ -45,11 +48,13 @@ impl TestFixture {
         let user_id = Uuid::new_v4();
         let staff_id = Uuid::new_v4();
 
-        sqlx::query("INSERT INTO tenants (id, slug, name) VALUES (?, 'test-tenant', 'Test Tenant')")
-            .bind(tenant_id.to_string())
-            .execute(&db)
-            .await
-            .expect("seed tenant");
+        sqlx::query(
+            "INSERT INTO tenants (id, slug, name) VALUES (?, 'test-tenant', 'Test Tenant')",
+        )
+        .bind(tenant_id.to_string())
+        .execute(&db)
+        .await
+        .expect("seed tenant");
 
         sqlx::query("INSERT INTO users (id, username, email, password_hash, display_name) VALUES (?, 'admin', 'admin@test.local', 'hash', 'Admin User')")
             .bind(user_id.to_string())
@@ -73,7 +78,12 @@ impl TestFixture {
             .await
             .expect("seed staff record");
 
-        Self { db, tenant_id, business_id, user_id }
+        Self {
+            db,
+            tenant_id,
+            business_id,
+            user_id,
+        }
     }
 
     pub fn ctx(&self, role: UserRoleType) -> TenantContext {
@@ -126,4 +136,3 @@ mod tests {
         assert_eq!(bname, "Test Business");
     }
 }
-

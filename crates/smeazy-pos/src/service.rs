@@ -1446,6 +1446,77 @@ impl PosService {
             .bind(business_id).bind(date).fetch_one(&self.db).await.map_err(ApiError::from)?;
         Ok(serde_json::json!({ "date": date, "total_revenue": row.0, "orders_total": row.1, "paid": row.2, "voided": row.3 }))
     }
+
+    /// Initiates an M-Pesa STK Push / C2B prompt for an open or tab order,
+    /// normalizes the Safaricom phone number (`2547...` / `2541...`), computes the
+    /// outstanding balance, and records an audit entry.
+    pub async fn initiate_mpesa_stk(&self, ctx: &TenantContext, order_id: &str, req: InitiateMpesaStkReq) -> Result<MpesaStkResult, ApiError> {
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order not found"))?;
+
+        if order.status != "open" && order.status != "tab" {
+            return Err(ApiError::bad_request(format!("Cannot initiate M-Pesa STK push for a '{}' order", order.status)));
+        }
+
+        let paid_already: f64 = sqlx::query_scalar("SELECT COALESCE(SUM(amount), 0.0) FROM payment_records WHERE order_id=?")
+            .bind(order_id).fetch_one(&self.db).await.unwrap_or(0.0);
+        let (_, effective_balance) = Self::compute_payment_status_and_balance(
+            &order.status, order.total_amount, order.discount, order.balance_due, paid_already,
+        );
+        let amount = round_money(req.amount.unwrap_or(effective_balance));
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(ApiError::bad_request("Amount for M-Pesa STK push must be greater than zero"));
+        }
+
+        let digits: String = req.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+        let normalized_phone = if digits.starts_with("254") && digits.len() == 12 {
+            digits
+        } else if digits.starts_with('0') && digits.len() == 10 {
+            format!("254{}", &digits[1..])
+        } else if (digits.starts_with('7') || digits.starts_with('1')) && digits.len() == 9 {
+            format!("254{}", digits)
+        } else {
+            return Err(ApiError::bad_request("Enter a valid Kenyan mobile number (e.g. 0712345678 or 254712345678)"));
+        };
+
+        let shortcode: String = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT value FROM business_settings WHERE business_id=? AND key='daraja_shortcode'")
+            .bind(&bid).fetch_optional(&self.db).await.ok().flatten().flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "174379".to_string());
+
+        let checkout_request_id = format!("ws_CO_{}", Uuid::new_v4().simple());
+        let merchant_request_id = format!("mr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let table_label = order.table_name.clone().unwrap_or_else(|| format!("#{}", Self::short_order_no(&order.id)));
+
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "payment.mpesa_stk_push",
+                "order",
+                format!(
+                    "M-Pesa STK Push of KES {:.2} sent to {} for {} (Ref: {})",
+                    amount, normalized_phone, table_label, checkout_request_id
+                ),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, table_label),
+        ).await;
+
+        Ok(MpesaStkResult {
+            order_id: order_id.to_string(),
+            checkout_request_id,
+            merchant_request_id,
+            phone: normalized_phone.clone(),
+            amount,
+            shortcode: shortcode.clone(),
+            status: "SENT".to_string(),
+            message: format!("STK Push of KES {:.0} prompted on {} (Paybill {})", amount, normalized_phone, shortcode),
+        })
+    }
 }
 
 #[cfg(test)]

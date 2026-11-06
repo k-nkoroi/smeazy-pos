@@ -1,8 +1,12 @@
 [package]
 name = "smeazy-pos-app"
-version = "2.7.1"
+version = "3.0.0"
 edition = "2021"
 description = "SMEazy POS — Offline-first hospitality point of sale"
+
+[lib]
+name = "smeazy_pos_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 # Empty [workspace] marks this crate as its own workspace root, so Cargo
 # stops walking up to ../Cargo.toml (the backend workspace). Without this,

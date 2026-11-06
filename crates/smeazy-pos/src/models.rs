@@ -299,3 +299,22 @@ pub struct SetItemDiscountReq { pub discount: f64 }
 pub struct UpdateWaitstaffReq { pub waitstaff_id: String, pub waitstaff_name: String }
 #[derive(Debug, Deserialize)]
 pub struct SendToKitchenReq { pub notes: Option<String> }
+
+#[derive(Debug, Deserialize)]
+pub struct InitiateMpesaStkReq {
+    pub phone: String,
+    pub amount: Option<f64>,
+    pub account_reference: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MpesaStkResult {
+    pub order_id: String,
+    pub checkout_request_id: String,
+    pub merchant_request_id: String,
+    pub phone: String,
+    pub amount: f64,
+    pub shortcode: String,
+    pub status: String,
+    pub message: String,
+}

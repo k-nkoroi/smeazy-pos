@@ -1,9 +1,9 @@
 import { useState, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Upload, Building2, Wifi, ArrowLeft } from 'lucide-react'
+import { Upload, Building2, Wifi, ArrowLeft, CheckCircle2 } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { authApi } from '../lib/api'
-import { useAuthStore } from '../hooks/useAuth'
+import { authApi, apiErrorMessage, probeServer, setServerUrl, type ServerInfo } from '../lib/api'
+import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 
 type OnboardMode = 'choose' | 'new' | 'network'
@@ -12,6 +12,13 @@ export default function RegisterPage() {
   const navigate = useNavigate()
   const setAuth = useAuthStore(s => s.setAuth)
   const fileRef = useRef<HTMLInputElement>(null)
+  const setBusiness = useDeviceStore(s => s.setBusiness)
+  const setRegister = useDeviceStore(s => s.setRegister)
+  // Network pairing
+  const [address, setAddress] = useState('')
+  const [probing, setProbing] = useState(false)
+  const [pairError, setPairError] = useState('')
+  const [found, setFound] = useState<{ url: string; info: ServerInfo } | null>(null)
   const [mode, setMode] = useState<OnboardMode>('choose')
   const [loading, setLoading] = useState(false)
   const [logoPreview, setLogoPreview] = useState<string>('')
@@ -27,6 +34,33 @@ export default function RegisterPage() {
     const reader = new FileReader()
     reader.onload = () => setLogoPreview(reader.result as string)
     reader.readAsDataURL(file)
+  }
+
+  async function findServer(e?: React.FormEvent) {
+    e?.preventDefault()
+    if (!address.trim()) return setPairError('Enter the address shown on the main PC')
+    setProbing(true); setPairError(''); setFound(null)
+    try {
+      setFound(await probeServer(address))
+    } catch (err: any) {
+      if (err?.message === 'NOT_SMEAZY') setPairError('Something answered at that address, but it is not a SMEazy POS server.')
+      else if (err?.response) setPairError(`The server answered with an error (${err.response.status}). Update SMEazy POS on the main PC to the latest version.`)
+      else setPairError('Could not reach that address. Check that both devices are on the same Wi-Fi, SMEazy POS is open on the main PC, and Windows Firewall allows it on private networks.')
+    } finally { setProbing(false) }
+  }
+
+  function joinBusiness() {
+    if (!found?.info.business) return
+    setServerUrl(found.url)
+    setRegister(null)
+    setBusiness({
+      id: found.info.business.id,
+      name: found.info.business.name,
+      industry_package: found.info.business.industry_package,
+      logo_url: found.info.business.logo_url ?? undefined,
+    })
+    toast.success(`Joined ${found.info.business.name}`)
+    navigate('/login')
   }
 
   async function submit(e: React.FormEvent) {
@@ -48,7 +82,7 @@ export default function RegisterPage() {
       toast.success(`Welcome to SMEazy POS, ${form.business_name}!`)
       navigate('/dashboard')
     } catch (err: any) {
-      toast.error(err.response?.data?.error?.message ?? 'Registration failed')
+      toast.error(apiErrorMessage(err, 'Registration failed'))
     } finally { setLoading(false) }
   }
 
@@ -91,21 +125,63 @@ export default function RegisterPage() {
 
         {mode === 'network' && (
           <div className="bg-slate-800 rounded-2xl p-6 border border-slate-700">
-            <button type="button" onClick={() => setMode('choose')} className="flex items-center gap-1 text-slate-400 hover:text-white text-sm mb-4">
+            <button type="button" onClick={() => { setMode('choose'); setFound(null); setPairError('') }} className="flex items-center gap-1 text-slate-400 hover:text-white text-sm mb-4">
               <ArrowLeft className="w-4 h-4" /> Back
             </button>
-            <div className="text-center py-6">
+            <div className="text-center mb-5">
               <div className="w-16 h-16 rounded-2xl bg-slate-700 flex items-center justify-center mx-auto mb-4">
                 <Wifi className="w-8 h-8 text-emerald-400" />
               </div>
-              <h2 className="text-white font-semibold text-lg mb-2">Network Pairing</h2>
-              <p className="text-slate-400 text-sm mb-4">
-                Local-network device discovery and multi-device sync are coming in the next update.
-                For now, register the business on one device; additional devices will be able to join
-                it over the network once sync ships.
+              <h2 className="text-white font-semibold text-lg mb-1">Join Existing Business</h2>
+              <p className="text-slate-400 text-sm">
+                On the main PC open <span className="text-slate-200">Settings → Connect Other Devices</span> and type the address it shows. Both devices must be on the same Wi-Fi.
               </p>
-              <button onClick={() => setMode('new')} className="btn-primary w-full">Register on this device instead</button>
             </div>
+
+            {!found && (
+              <form onSubmit={findServer} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-300 mb-1.5">Server address</label>
+                  <input value={address} onChange={e => { setAddress(e.target.value); setPairError('') }}
+                    className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                    placeholder="192.168.1.20" inputMode="url" autoCapitalize="none" autoCorrect="off" autoFocus />
+                </div>
+                {pairError && <p className="text-sm text-red-400">{pairError}</p>}
+                <button type="submit" disabled={probing}
+                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 rounded-xl transition-colors disabled:opacity-50 flex items-center justify-center">
+                  {probing ? <Spinner size="sm" /> : 'Connect'}
+                </button>
+              </form>
+            )}
+
+            {found && (
+              <div className="space-y-4">
+                <div className="flex items-center gap-3 bg-slate-700/60 border border-slate-600 rounded-xl p-4">
+                  {found.info.business?.logo_url
+                    ? <img src={found.info.business.logo_url} alt="" className="w-12 h-12 rounded-xl object-contain bg-white p-1" />
+                    : <CheckCircle2 className="w-8 h-8 text-emerald-400 shrink-0" />}
+                  <div className="text-left min-w-0">
+                    <p className="text-white font-semibold truncate">{found.info.business?.name ?? 'No business set up yet'}</p>
+                    <p className="text-slate-400 text-xs">{found.url} · v{found.info.version}</p>
+                  </div>
+                </div>
+                {found.info.business ? (
+                  <button onClick={joinBusiness}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 rounded-xl transition-colors">
+                    Join {found.info.business.name}
+                  </button>
+                ) : (
+                  <p className="text-sm text-amber-400">
+                    That server has no business yet. Register the business on the main PC first, then come back here.
+                  </p>
+                )}
+                <button onClick={() => setFound(null)} className="w-full text-slate-400 hover:text-white text-sm">Use a different address</button>
+              </div>
+            )}
+
+            {!found && (
+              <button onClick={() => setMode('new')} className="w-full text-slate-400 hover:text-white text-sm mt-4">Register a new business on this device instead</button>
+            )}
           </div>
         )}
 

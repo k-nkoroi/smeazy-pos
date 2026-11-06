@@ -1,21 +1,117 @@
 import axios from 'axios'
 import { useAuthStore } from '../hooks/useAuth'
 
-// In Tauri the frontend is served from tauri:// origin — API must be absolute.
-const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-const BASE = isTauri ? 'http://127.0.0.1:8000' : ((import.meta as any).env?.VITE_API_URL ?? '/api')
+// ── Where is the server? ────────────────────────────────────────────────────
+// Every Tauri build (Windows and Android) carries its own backend on 127.0.0.1:8000:
+//   Windows: sidecar exe.  Android: smeazy-api embedded in the app (src-tauri/src/lib.rs).
+// A device can instead be PAIRED with another device's server (Join Existing Business,
+// the waiter-terminal mode). A paired address in localStorage always wins.
+// Plain browser/dev: VITE_API_URL or the /api proxy.
+export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+export const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
 
-export const api = axios.create({ baseURL: BASE, timeout: 15000 })
+const SERVER_KEY = 'smeazy-server-url'
+const LEGACY_IP_KEY = 'SMEAZY_PAIRED_IP'   // written by the earlier NetworkPairing.tsx
+const LOCAL_BASE = 'http://127.0.0.1:8000'
+const STARTED_AT = Date.now()
+
+export function getServerUrl(): string | null {
+  try {
+    const v = localStorage.getItem(SERVER_KEY)
+    if (v) return v
+    const legacy = localStorage.getItem(LEGACY_IP_KEY)
+    if (legacy) return `http://${legacy}:8000`
+  } catch { /* storage unavailable */ }
+  return null
+}
+export function setServerUrl(url: string | null) {
+  try {
+    localStorage.removeItem(LEGACY_IP_KEY)
+    url ? localStorage.setItem(SERVER_KEY, url) : localStorage.removeItem(SERVER_KEY)
+  } catch { /* storage unavailable */ }
+}
+
+/** "192.168.1.20" -> "http://192.168.1.20:8000". Accepts a pasted http://host[:port] too. */
+export function normalizeServerUrl(input: string): string {
+  let v = input.trim().replace(/\/+$/, '')
+  if (!v) return ''
+  if (!/^https?:\/\//i.test(v)) v = 'http://' + v
+  const hostPart = v.replace(/^https?:\/\//i, '')
+  if (!hostPart.includes(':')) v += ':8000'
+  return v
+}
+
+function resolveBase(): string {
+  const paired = getServerUrl()
+  if (paired) return paired
+  if (isTauri) return LOCAL_BASE
+  return (import.meta as any).env?.VITE_API_URL ?? '/api'
+}
+
+/** Back-compat for code written against the guide's getApiBaseUrl()/apiFetch(). */
+export const getApiBaseUrl = resolveBase
+export const apiFetch = async (endpoint: string, options: RequestInit = {}) => {
+  const token = useAuthStore.getState().token
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers as Record<string, string> | undefined),
+  }
+  return fetch(`${resolveBase()}${endpoint}`, { ...options, headers })
+}
+
+export const api = axios.create({ baseURL: resolveBase(), timeout: 15000 })
 
 api.interceptors.request.use((config) => {
+  config.baseURL = resolveBase()
   const token = useAuthStore.getState().token
   if (token) config.headers.Authorization = `Bearer ${token}`
   return config
 })
-api.interceptors.response.use(r => r, err => {
+
+const isLocalBase = (b?: string) => !!b && /^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(b)
+
+api.interceptors.response.use(r => r, async err => {
+  // The embedded Android backend starts a moment after the webview. During the first
+  // seconds a refused connection is expected, so retry quietly instead of failing the screen.
+  const cfg: any = err.config
+  if (cfg && !err.response && err.code === 'ERR_NETWORK' && isLocalBase(cfg.baseURL)
+      && Date.now() - STARTED_AT < 20000 && (cfg.__retry ?? 0) < 10) {
+    cfg.__retry = (cfg.__retry ?? 0) + 1
+    await new Promise(r => setTimeout(r, 700))
+    return api.request(cfg)
+  }
   if (err.response?.status === 401) { useAuthStore.getState().logout(); window.location.href = '/login' }
   return Promise.reject(err)
 })
+
+/** Human-readable reason for a failed API call. Prefers the server's own message. */
+export function apiErrorMessage(err: any, fallback: string): string {
+  const serverMsg = err?.response?.data?.error?.message
+  if (serverMsg) return serverMsg
+  if (!err?.response) {
+    return getServerUrl()
+      ? 'Cannot reach the main PC. Check the Wi-Fi connection and that SMEazy POS is running there.'
+      : 'Cannot reach the SMEazy backend on this device. Close and reopen the app.'
+  }
+  return fallback
+}
+
+export interface ServerInfo {
+  app: string
+  version: string
+  port: string
+  addresses: string[]
+  business: { id: string; name: string; industry_package: string; logo_url?: string | null } | null
+}
+
+/** Ask a candidate address whether it is a SMEazy server. Uses a bare axios call so no auth/base is applied. */
+export async function probeServer(address: string, timeoutMs = 5000): Promise<{ url: string; info: ServerInfo }> {
+  const url = normalizeServerUrl(address)
+  const res = await axios.get(`${url}/discovery`, { timeout: timeoutMs })
+  if (res.data?.app !== 'smeazy-pos') throw new Error('NOT_SMEAZY')
+  return { url, info: res.data as ServerInfo }
+}
 
 export const authApi = {
   register:        (d: any) => api.post('/auth/register', d),
@@ -48,12 +144,14 @@ export const receiptTemplatesApi = {
 }
 
 export const tablesApi = {
-  list:     ()       => api.get('/tables'),
-  create:   (d: any) => api.post('/tables', d),
-  update:   (id: string, d: any) => api.put(`/tables/${id}`, d),
-  delete:   (id: string) => api.delete(`/tables/${id}`),
-  transfer: (d: any) => api.post('/tables/transfer', d),
-  merge:    (d: any) => api.post('/tables/merge', d),
+  list:               ()       => api.get('/tables'),
+  create:             (d: any) => api.post('/tables', d),
+  update:             (id: string, d: any) => api.put(`/tables/${id}`, d),
+  delete:             (id: string) => api.delete(`/tables/${id}`),
+  transfer:           (d: any) => api.post('/tables/transfer', d),
+  merge:              (d: any) => api.post('/tables/merge', d),
+  logServiceRequest:  (d: any) => api.post('/tables/service-requests', d),
+  listServiceRequests:(params?: { status?: string; limit?: number }) => api.get('/tables/service-requests', { params }),
 }
 
 export const posApi = {
@@ -73,6 +171,7 @@ export const posApi = {
   payTab:           (orderId: string, d: any) => api.post(`/pos/orders/${orderId}/pay`, d),
   getTabDetail:     (orderId: string)         => api.get(`/pos/orders/${orderId}/tab`),
   settleTab:        (orderId: string, d: any) => api.post(`/pos/orders/${orderId}/settle`, d),
+  initiateMpesaStk: (orderId: string, d: { phone: string; amount?: number; account_reference?: string }) => api.post(`/pos/orders/${orderId}/mpesa-stk`, d),
   voidOrder:        (orderId: string)         => api.post(`/pos/orders/${orderId}/void`),
   summary:          (date?: string)           => api.get('/pos/summary', { params: { date } }),
 }
@@ -144,6 +243,7 @@ export const analyticsApi = {
   products:         (params?: any) => api.get('/analytics/products', { params }),
   categories:       (params?: any) => api.get('/analytics/categories', { params }),
   staff:            (params?: any) => api.get('/analytics/staff', { params }),
+  serviceRequests:  (params?: any) => api.get('/analytics/service-requests', { params }),
   exportRevenue:    (params?: any) => api.get('/analytics/revenue/export',    { params, responseType: 'blob' }),
   exportProducts:   (params?: any) => api.get('/analytics/products/export',   { params, responseType: 'blob' }),
   exportCategories: (params?: any) => api.get('/analytics/categories/export', { params, responseType: 'blob' }),

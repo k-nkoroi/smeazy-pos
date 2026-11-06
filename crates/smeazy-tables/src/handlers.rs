@@ -1,9 +1,23 @@
-use axum::{extract::{Path, State}, Extension, Json, http::StatusCode};
+use axum::{extract::{Path, Query, State}, Extension, Json, http::StatusCode};
+use serde::Deserialize;
 use std::sync::Arc;
 use smeazy_common::{ApiError, ApiResponse};
 use smeazy_domain::TenantContext;
-use super::{models::*, service::TablesService};
+use super::{
+    models::*,
+    service::TablesService,
+    service_requests::{
+        list_table_requests_from_sqlite, log_table_request_to_sqlite,
+        LocalTableServiceRequest, UpsertTableRequestPayload,
+    },
+};
 pub type TablesState = Arc<TablesService>;
+
+#[derive(Deserialize, Default)]
+pub struct ServiceRequestsQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
 
 pub async fn list_tables(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<Vec<TableWithStatus>>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
@@ -31,4 +45,32 @@ pub async fn merge_tables(State(s): State<TablesState>, Extension(ctx): Extensio
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     s.merge_tables(&bid, req).await?;
     Ok(ApiResponse::ok(serde_json::json!({"merged": true})))
+}
+
+pub async fn upsert_service_request(
+    State(s): State<TablesState>,
+    Extension(ctx): Extension<TenantContext>,
+    Json(mut payload): Json<UpsertTableRequestPayload>,
+) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if payload.business_id.is_none() {
+        payload.business_id = ctx.business_id.map(|b| b.to_string());
+    }
+    if payload.handled_by_user_id.is_none() && payload.status != "PENDING" {
+        payload.handled_by_user_id = Some(ctx.user_id.to_string());
+    }
+    log_table_request_to_sqlite(&s.db, payload).await?;
+    Ok(ApiResponse::ok(serde_json::json!({"logged": true})))
+}
+
+pub async fn list_service_requests(
+    State(s): State<TablesState>,
+    Query(q): Query<ServiceRequestsQuery>,
+) -> Result<(StatusCode, Json<ApiResponse<Vec<LocalTableServiceRequest>>>), ApiError> {
+    let rows = list_table_requests_from_sqlite(
+        &s.db,
+        q.status.as_deref(),
+        q.limit.unwrap_or(100),
+    )
+    .await?;
+    Ok(ApiResponse::ok(rows))
 }

@@ -28,6 +28,9 @@ pub async fn staff(State(s): State<AnalyticsState>, Extension(ctx): Extension<Te
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can view staff analytics")); }
     Ok(ApiResponse::ok(s.staff_report(&bid_of(&ctx)?, &q).await?))
 }
+pub async fn service_requests(State(s): State<AnalyticsState>, Extension(ctx): Extension<TenantContext>, Query(q): Query<AnalyticsQuery>) -> Result<(StatusCode, Json<ApiResponse<ServiceRequestsAnalyticsReport>>), ApiError> {
+    Ok(ApiResponse::ok(s.service_requests_report(&bid_of(&ctx)?, &q).await?))
+}
 pub async fn export_revenue(State(s): State<AnalyticsState>, Extension(ctx): Extension<TenantContext>, Query(q): Query<AnalyticsQuery>) -> Result<Response, ApiError> {
     let csv = s.export_revenue_csv(&bid_of(&ctx)?, &q).await?;
     Ok(csv_response(csv, format!("revenue_{}_{}.csv", q.start_date.as_deref().unwrap_or("all"), q.end_date.as_deref().unwrap_or("today"))))

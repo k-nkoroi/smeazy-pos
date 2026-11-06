@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X } from 'lucide-react'
+import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
-import { authApi, receiptTemplatesApi } from '../lib/api'
+import { api, authApi, receiptTemplatesApi, getServerUrl, type ServerInfo } from '../lib/api'
 import { Spinner } from '../components/shared/Spinner'
 import { checkForUpdate, installUpdate, relaunchApp, isDesktopApp, type UpdateInfo } from '../lib/updater'
 
@@ -20,6 +20,7 @@ export default function SettingsPage() {
   const [checking, setChecking] = useState(false)
   const [installing, setInstalling] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null)
 
   // Receipt / Order Note templates
   const [templates, setTemplates] = useState<any[]>([])
@@ -41,6 +42,10 @@ export default function SettingsPage() {
     if (res) setTemplates(res.data.data ?? [])
     setTemplatesLoading(false)
   }
+  useEffect(() => {
+    api.get('/discovery').then(r => setServerInfo(r.data)).catch(() => setServerInfo(null))
+  }, [])
+
   useEffect(() => { load(); loadTemplates() }, [])
 
   const receiptTemplates = templates.filter(t => t.template_type === 'receipt')
@@ -257,6 +262,37 @@ export default function SettingsPage() {
             </div>
           )}
         </div>
+
+        {/* Connect other devices (Network Pairing) */}
+        {(
+          <div className="card p-6">
+            <div className="flex items-center gap-2 mb-4">
+              <Wifi className="w-5 h-5 text-brand-600" />
+              <h2 className="font-semibold text-lg">Connect Other Devices</h2>
+            </div>
+            {getServerUrl() ? (
+              <p className="text-sm text-slate-500">This device is paired with another server ({getServerUrl()}). Other devices should connect to that server.</p>
+            ) : (
+              <>
+                <p className="text-sm text-slate-500 mb-3">
+                  On a phone or tablet on the same Wi-Fi, open SMEazy POS, choose <b>Join Existing Business</b> and enter:
+                </p>
+                {serverInfo && serverInfo.addresses.length > 0 ? (
+                  <div className="space-y-2">
+                    {serverInfo.addresses.map(a => (
+                      <div key={a} className="inline-block mr-2 px-4 py-2 rounded-lg bg-slate-100 font-mono text-lg tracking-wide select-all">{a}:{serverInfo.port}</div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-sm text-amber-600">Could not detect this PC's network address. Connect to Wi-Fi or Ethernet, or find it with <span className="font-mono">ipconfig</span> and use port {serverInfo?.port ?? '8000'}.</p>
+                )}
+                <p className="text-xs text-slate-400 mt-3">
+                  If a device cannot connect, allow SMEazy POS through Windows Firewall on Private networks. Keep this PC on and the app open while other devices are working.
+                </p>
+              </>
+            )}
+          </div>
+        )}
 
         {/* Software Update */}
         <div className="card p-6">

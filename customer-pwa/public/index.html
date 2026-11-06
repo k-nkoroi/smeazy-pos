@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Table Service & Menu</title>
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#0f172a" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-border: #334155;
+      --emerald: #10b981;
+      --emerald-hover: #059669;
+      --amber: #f59e0b;
+      --amber-hover: #d97706;
+      --indigo: #6366f1;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 20px 16px; }
+    .container { width: 100%; max-width: 420px; }
+    .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 20px; padding: 26px 20px; text-align: center; box-shadow: 0 15px 35px rgba(0,0,0,0.45); }
+    .badge { display: inline-flex; align-items: center; gap: 6px; background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); font-weight: 700; font-size: 0.85rem; padding: 6px 16px; border-radius: 999px; margin-bottom: 14px; letter-spacing: 0.04em; }
+    h1 { font-size: 1.65rem; font-weight: 800; margin-bottom: 6px; }
+    p.sub { color: var(--muted); font-size: 0.92rem; margin-bottom: 24px; line-height: 1.4; }
+    
+    .btn { width: 100%; border: none; border-radius: 14px; padding: 16px 18px; font-size: 1.05rem; font-weight: 700; cursor: pointer; display: flex; align-items: center; justify-content: space-between; transition: transform 0.12s ease, opacity 0.2s ease; margin-bottom: 12px; color: #fff; text-align: left; }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-left { display: flex; align-items: center; gap: 14px; }
+    .btn-icon { font-size: 1.4rem; }
+    .btn-desc { display: block; font-size: 0.78rem; font-weight: 500; opacity: 0.85; margin-top: 2px; }
+    
+    .btn-call { background: linear-gradient(135deg, #10b981, #059669); }
+    .btn-bill { background: linear-gradient(135deg, #f59e0b, #d97706); color: #0f172a; }
+    .btn-menu { background: linear-gradient(135deg, #4f46e5, #4338ca); }
+
+    /* Bill Payment Option Selector Modal */
+    .sub-options { display: none; background: rgba(15, 23, 42, 0.75); border: 1px solid var(--card-border); border-radius: 12px; padding: 14px; margin-bottom: 14px; text-align: left; }
+    .sub-options.active { display: block; }
+    .sub-options p { font-size: 0.85rem; color: var(--muted); margin-bottom: 10px; font-weight: 600; }
+    .pay-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .pay-btn { background: #334155; color: #fff; border: 1px solid #475569; padding: 10px; border-radius: 10px; font-weight: 600; font-size: 0.88rem; cursor: pointer; text-align: center; }
+    .pay-btn.mpesa { background: rgba(16, 185, 129, 0.2); border-color: #10b981; color: #34d399; }
+    
+    #status { margin-top: 12px; font-size: 0.9rem; min-height: 22px; font-weight: 600; }
+    .success { color: #34d399; }
+    .error { color: #f87171; }
+
+    /* Menu Drawer */
+    .menu-modal { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.92); z-index: 50; padding: 16px; overflow-y: auto; }
+    .menu-modal.open { display: flex; flex-direction: column; align-items: center; }
+    .menu-box { width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--card-border); border-radius: 20px; padding: 20px; margin-top: 10px; margin-bottom: 30px; }
+    .menu-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--card-border); padding-bottom: 14px; margin-bottom: 16px; }
+    .close-btn { background: #334155; color: #fff; border: none; padding: 8px 14px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    .cat-title { color: #34d399; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.05em; margin: 18px 0 10px; font-weight: 700; text-align: left; }
+    .menu-item { display: flex; justify-content: space-between; align-items: flex-start; padding: 12px 0; border-bottom: 1px solid rgba(51, 65, 85, 0.6); text-align: left; gap: 12px; }
+    .item-name { font-weight: 700; font-size: 0.98rem; color: #f8fafc; }
+    .item-desc { font-size: 0.82rem; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+    .item-price { font-weight: 700; color: #fbbf24; white-space: nowrap; font-size: 0.95rem; }
+    .search-input { width: 100%; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--card-border); background: #0f172a; color: #fff; font-size: 0.9rem; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+
+  <div class="container">
+    <div class="card">
+      <div class="badge" id="table-badge">📍 TABLE --</div>
+      <h1>Welcome!</h1>
+      <p class="sub">Select an option below for instant service at your table.</p>
+
+      <!-- Option 1: Call Waiter -->
+      <button class="btn btn-call" id="btn-call" onclick="sendServiceRequest('CALL_WAITER', null)">
+        <div class="btn-left">
+          <span class="btn-icon">🛎️</span>
+          <div>
+            Call Waiter
+            <span class="btn-desc">Get staff assistance at your table</span>
+          </div>
+        </div>
+        <span>→</span>
+      </button>
+
+      <!-- Option 2: Request / Pay Bill -->
+      <button class="btn btn-bill" id="btn-bill" onclick="toggleBillOptions()">
+        <div class="btn-left">
+          <span class="btn-icon">🧾</span>
+          <div>
+            Request / Pay Bill
+            <span class="btn-desc">Ask for your bill via M-Pesa, Cash or Card</span>
+          </div>
+        </div>
+        <span>▾</span>
+      </button>
+
+      <div class="sub-options" id="bill-options">
+        <p>How would you like to settle your bill?</p>
+        <input
+          type="tel"
+          id="mpesa-phone"
+          class="search-input"
+          style="margin-bottom: 10px; font-size: 0.85rem; padding: 10px 12px;"
+          placeholder="Optional: Safaricom No. for instant M-Pesa prompt (07...)"
+        />
+        <div class="pay-grid">
+          <button class="pay-btn mpesa" onclick="sendServiceRequest('REQUEST_BILL', 'MPESA')">📱 M-Pesa</button>
+          <button class="pay-btn" onclick="sendServiceRequest('REQUEST_BILL', 'CASH_CARD')">💳 Cash / Card</button>
+        </div>
+      </div>
+
+      <!-- Option 3: View Menu -->
+      <button class="btn btn-menu" id="btn-menu" onclick="openMenuModal()">
+        <div class="btn-left">
+          <span class="btn-icon">📖</span>
+          <div>
+            View Menu
+            <span class="btn-desc">Browse dishes, drinks & prices</span>
+          </div>
+        </div>
+        <span>→</span>
+      </button>
+
+      <div id="status"></div>
+    </div>
+  </div>
+
+  <!-- Digital Menu Modal -->
+  <div class="menu-modal" id="menu-modal">
+    <div class="menu-box">
+      <div class="menu-header">
+        <h2>🍴 Digital Menu</h2>
+        <button class="close-btn" onclick="closeMenuModal()">✕ Close</button>
+      </div>
+      <input type="text" id="menu-search" class="search-input" placeholder="Search dishes or drinks..." oninput="renderMenu()" />
+      <div id="menu-list">Loading menu...</div>
+    </div>
+  </div>
+
+  <script>
+    // ============================================================================
+    // CONFIGURATION: Replace with your Supabase Project URL and Anon Key
+    // ============================================================================
+    const SUPABASE_URL = "https://mncdqcwbcgulqndifbjk.supabase.co";
+    const SUPABASE_ANON_KEY = "sb_publishable_rh5V06lEdMBwZ752gRhuoA_ZiOjeAs5";
+    const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    // Fallback menu if Supabase table isn't populated yet
+    const FALLBACK_MENU = [
+      { category: "From the Grill", name: "Choma Platter (Goat 1Kg)", description: "Slow-roasted mbuzi choma served with kachumbari.", price_kes: 1800 },
+      { category: "Main Courses", name: "Kienyeji Chicken Wet Fry", description: "Free-range chicken in rich coriander & ginger gravy.", price_kes: 1400 },
+      { category: "Main Courses", name: "Whole Tilapia Fry", description: "Crispy Lake Victoria tilapia with ugali & greens.", price_kes: 1350 },
+      { category: "Sides & Bites", name: "Masala Chips", description: "Hand-cut fries in tangy masala sauce.", price_kes: 450 },
+      { category: "Sides & Bites", name: "Beef Samosas (Pair)", description: "Crispy spiced beef samosas with fresh lime.", price_kes: 300 },
+      { category: "Drinks & Refreshments", name: "Fresh Dawa", description: "Classic honey, lime, and ginger refreshment.", price_kes: 400 },
+      { category: "Drinks & Refreshments", name: "Fresh Passion Juice", description: "100% cold-pressed yellow passion fruit.", price_kes: 300 }
+    ];
+
+    let menuItems = [...FALLBACK_MENU];
+
+    function getTableNumber() {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('t')) return parseInt(params.get('t'), 10);
+      const pathParts = window.location.pathname.split('/').filter(Boolean);
+      const lastPart = pathParts[pathParts.length - 1];
+      return !isNaN(lastPart) ? parseInt(lastPart, 10) : null;
+    }
+
+    const tableNumber = getTableNumber();
+    const badgeEl = document.getElementById('table-badge');
+    const statusEl = document.getElementById('status');
+    const actionButtons = [document.getElementById('btn-call'), document.getElementById('btn-bill')];
+
+    if (!tableNumber || tableNumber < 1 || tableNumber > 500) {
+      badgeEl.textContent = "⚠️ INVALID TABLE";
+      statusEl.textContent = "Please scan a valid restaurant table QR tag.";
+      statusEl.className = "error";
+      actionButtons.forEach(b => b.disabled = true);
+    } else {
+      badgeEl.textContent = `📍 TABLE ${tableNumber}`;
+      checkCooldown();
+    }
+
+    function toggleBillOptions() {
+      const el = document.getElementById('bill-options');
+      el.classList.toggle('active');
+    }
+
+    function checkCooldown() {
+      const lastSent = localStorage.getItem(`cooldown_t_${tableNumber}`);
+      if (!lastSent) return;
+      const elapsed = Math.floor((Date.now() - parseInt(lastSent, 10)) / 1000);
+      if (elapsed < 45) {
+        startCooldownTimer(45 - elapsed);
+      }
+    }
+
+    function startCooldownTimer(secondsLeft) {
+      actionButtons.forEach(b => b.disabled = true);
+      document.getElementById('bill-options').classList.remove('active');
+      const interval = setInterval(() => {
+        if (secondsLeft <= 0) {
+          clearInterval(interval);
+          actionButtons.forEach(b => b.disabled = false);
+          statusEl.textContent = "";
+        } else {
+          statusEl.textContent = `✅ Alert received at counter! Next request in ${secondsLeft}s.`;
+          statusEl.className = "success";
+          secondsLeft--;
+        }
+      }, 1000);
+    }
+
+    async function sendServiceRequest(requestType, paymentMethod) {
+      actionButtons.forEach(b => b.disabled = true);
+      statusEl.textContent = "Alerting reception...";
+      statusEl.className = "";
+
+      const mpesaPhoneEl = document.getElementById('mpesa-phone');
+      const phoneNote = paymentMethod === 'MPESA' && mpesaPhoneEl && mpesaPhoneEl.value.trim()
+        ? `M-Pesa STK Phone: ${mpesaPhoneEl.value.trim()}`
+        : null;
+
+      const payload = {
+        table_number: tableNumber,
+        request_type: requestType,
+        payment_method: paymentMethod,
+        customer_note: phoneNote
+      };
+
+      const { error } = await supabaseClient
+        .from('service_requests')
+        .insert([payload]);
+
+      if (error) {
+        console.error("Supabase error:", error);
+        statusEl.textContent = "Connection error. Please try again.";
+        statusEl.className = "error";
+        actionButtons.forEach(b => b.disabled = false);
+      } else {
+        if (navigator.vibrate) navigator.vibrate([100, 50, 100]);
+        localStorage.setItem(`cooldown_t_${tableNumber}`, Date.now().toString());
+        startCooldownTimer(45);
+      }
+    }
+
+    async function loadMenuFromCloud() {
+      try {
+        const { data, error } = await supabaseClient
+          .from('public_menu_items')
+          .select('*')
+          .eq('is_available', true)
+          .order('category', { ascending: true });
+        if (!error && data && data.length > 0) {
+          menuItems = data;
+        }
+      } catch (e) {
+        console.warn("Using fallback menu items");
+      }
+      renderMenu();
+    }
+
+    function renderMenu() {
+      const query = (document.getElementById('menu-search').value || '').toLowerCase();
+      const listEl = document.getElementById('menu-list');
+      const filtered = menuItems.filter(i =>
+        i.name.toLowerCase().includes(query) ||
+        (i.description && i.description.toLowerCase().includes(query)) ||
+        i.category.toLowerCase().includes(query)
+      );
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<p style="color:#94a3b8;padding:20px 0;">No matching items found.</p>`;
+        return;
+      }
+
+      const grouped = {};
+      filtered.forEach(item => {
+        if (!grouped[item.category]) grouped[item.category] = [];
+        grouped[item.category].push(item);
+      });
+
+      let html = '';
+      for (const [category, items] of Object.entries(grouped)) {
+        html += `<div class="cat-title">${category}</div>`;
+        items.forEach(item => {
+          html += `
+            <div class="menu-item">
+              <div>
+                <div class="item-name">${item.name}</div>
+                ${item.description ? `<div class="item-desc">${item.description}</div>` : ''}
+              </div>
+              <div class="item-price">KES ${Number(item.price_kes).toLocaleString()}</div>
+            </div>
+          `;
+        });
+      }
+      listEl.innerHTML = html;
+    }
+
+    function openMenuModal() {
+      document.getElementById('menu-modal').classList.add('open');
+      loadMenuFromCloud();
+    }
+
+    function closeMenuModal() {
+      document.getElementById('menu-modal').classList.remove('open');
+    }
+  </script>
+</body>
+</html>

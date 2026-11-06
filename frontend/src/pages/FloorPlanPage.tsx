@@ -1,12 +1,14 @@
 import { useEffect, useState, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, RefreshCw, ArrowRight, Merge, LayoutDashboard, Trash2, CreditCard } from 'lucide-react'
+import { Plus, RefreshCw, ArrowRight, LayoutDashboard, Trash2, CreditCard } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
-import { Layout } from '../components/shared/Layout'
 import { tablesApi, posApi, authApi } from '../lib/api'
 import { Spinner } from '../components/shared/Spinner'
+import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
+import { useTableAlertsStore } from '../hooks/useTableAlertsStore'
+import { matchesTableNumber, TableServiceAlert } from '../lib/tableServiceRealtime'
 import { isWaitstaffOnly } from '../lib/permissions'
 
 interface TableStatus {
@@ -18,6 +20,7 @@ interface TableStatus {
 export default function FloorPlanPage() {
   const navigate = useNavigate()
   const { user } = useAuthStore()
+  const alerts = useTableAlertsStore(s => s.alerts)
   const [tables, setTables] = useState<TableStatus[]>([])
   const [loading, setLoading] = useState(true)
   const [activeArea, setActiveArea] = useState<string>('All')
@@ -62,13 +65,28 @@ export default function FloorPlanPage() {
     setContextMenu({ table, x: e.clientX, y: e.clientY })
   }
 
-  async function openTable(table: TableStatus) {
+  async function openTable(table: TableStatus, alertContext?: TableServiceAlert) {
     if (table.status === 'occupied' && table.order_id) {
-      navigate(`/pos/${table.order_id}`)
+      const params = new URLSearchParams()
+      if (alertContext?.request_type === 'REQUEST_BILL') {
+        params.set('action', alertContext.payment_method === 'MPESA' ? 'checkout_mpesa' : 'checkout')
+      }
+      if (alertContext?.id) params.set('alert_id', alertContext.id)
+      const qs = params.toString()
+      navigate(`/pos/${table.order_id}${qs ? `?${qs}` : ''}`)
       return
     }
     setOpenModal(table)
     setGuestCount(2)
+  }
+
+  function handleOpenTableFromAlert(tableNumber: number, alert: TableServiceAlert) {
+    const matched = tables.find(t => matchesTableNumber(t.table_name, tableNumber))
+    if (matched) {
+      openTable(matched, alert)
+    } else {
+      toast.error(`Table #${tableNumber} was not found on the floor plan`)
+    }
   }
 
   async function createOrder() {
@@ -119,6 +137,7 @@ export default function FloorPlanPage() {
           </div>
         </div>
         <div className="flex items-center gap-2">
+          <TableAlertsWidget onOpenTableOrder={handleOpenTableFromAlert} />
           <button onClick={() => setShowRegisterPicker(true)}
             className="flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white px-3 py-2 rounded-lg text-sm font-medium">
             <CreditCard className="w-4 h-4" /> {registerName ?? 'All Departments'}
@@ -142,42 +161,68 @@ export default function FloorPlanPage() {
         <div className="flex justify-center pt-20"><Spinner size="lg" /></div>
       ) : (
         <div className="p-6 grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-4">
-          {filtered.map(table => (
-            <div key={table.id}
-              className={clsx('rounded-xl p-4 cursor-pointer select-none transition-all duration-200 relative',
-                'border-2 hover:scale-105',
-                table.status === 'occupied'
-                  ? 'bg-red-900 border-red-500 hover:bg-red-800'
-                  : 'bg-emerald-900 border-emerald-500 hover:bg-emerald-800'
-              )}
-              onClick={() => openTable(table)}
-              onContextMenu={e => handleContextMenu(e, table)}>
-              <div className="text-center">
-                <div className="text-white font-bold text-lg">{table.table_name}</div>
-                <div className="text-xs mt-1" style={{ color: table.status === 'occupied' ? '#fca5a5' : '#86efac' }}>
-                  {table.status === 'occupied' ? '● Occupied' : '○ Available'}
-                </div>
-                {table.status === 'occupied' && (
-                  <>
-                    <div className="mt-2 bg-black bg-opacity-30 rounded-lg px-2 py-1">
-                      <div className="text-yellow-300 font-bold text-sm">
-                        KES {(table.order_total ?? 0).toLocaleString()}
+          {filtered.map(table => {
+            const tableAlerts = alerts.filter(a => matchesTableNumber(table.table_name, a.table_number))
+            const billAlert = tableAlerts.find(a => a.request_type === 'REQUEST_BILL')
+            const waiterAlert = tableAlerts.find(a => a.request_type === 'CALL_WAITER')
+            const primaryAlert = billAlert || waiterAlert
+
+            return (
+              <div key={table.id}
+                className={clsx('rounded-xl p-4 cursor-pointer select-none transition-all duration-200 relative',
+                  'border-2 hover:scale-105',
+                  billAlert
+                    ? 'bg-amber-950 border-amber-400 ring-2 ring-amber-400/60 hover:bg-amber-900'
+                    : waiterAlert
+                      ? 'bg-indigo-950 border-indigo-400 ring-2 ring-indigo-400/60 hover:bg-indigo-900'
+                      : table.status === 'occupied'
+                        ? 'bg-red-900 border-red-500 hover:bg-red-800'
+                        : 'bg-emerald-900 border-emerald-500 hover:bg-emerald-800'
+                )}
+                onClick={() => openTable(table, primaryAlert)}
+                onContextMenu={e => handleContextMenu(e, table)}>
+                {billAlert && (
+                  <div className={clsx(
+                    'mb-2 px-2 py-1 rounded-lg text-[11px] font-extrabold text-center shadow animate-pulse',
+                    billAlert.payment_method === 'MPESA'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-amber-400 text-slate-950'
+                  )}>
+                    🧾 Bill Requested ({billAlert.payment_method === 'MPESA' ? 'M-Pesa' : 'Cash/Card'})
+                  </div>
+                )}
+                {!billAlert && waiterAlert && (
+                  <div className="mb-2 px-2 py-1 rounded-lg text-[11px] font-extrabold text-center bg-amber-500 text-slate-950 shadow animate-pulse">
+                    🛎️ Calling Waiter
+                  </div>
+                )}
+                <div className="text-center">
+                  <div className="text-white font-bold text-lg">{table.table_name}</div>
+                  <div className="text-xs mt-1" style={{ color: table.status === 'occupied' ? '#fca5a5' : '#86efac' }}>
+                    {table.status === 'occupied' ? '● Occupied' : '○ Available'}
+                  </div>
+                  {table.status === 'occupied' && (
+                    <>
+                      <div className="mt-2 bg-black bg-opacity-30 rounded-lg px-2 py-1">
+                        <div className="text-yellow-300 font-bold text-sm">
+                          KES {(table.order_total ?? 0).toLocaleString()}
+                        </div>
                       </div>
-                    </div>
-                    {table.waitstaff_name && (
-                      <div className="text-xs text-red-200 mt-1 truncate">{table.waitstaff_name}</div>
-                    )}
-                    {table.guest_count && (
-                      <div className="text-xs text-red-300">👥 {table.guest_count}</div>
-                    )}
-                  </>
-                )}
-                {table.capacity && table.status === 'available' && (
-                  <div className="text-xs text-emerald-300 mt-1">👥 {table.capacity} max</div>
-                )}
+                      {table.waitstaff_name && (
+                        <div className="text-xs text-red-200 mt-1 truncate">{table.waitstaff_name}</div>
+                      )}
+                      {table.guest_count && (
+                        <div className="text-xs text-red-300">👥 {table.guest_count}</div>
+                      )}
+                    </>
+                  )}
+                  {table.capacity && table.status === 'available' && (
+                    <div className="text-xs text-emerald-300 mt-1">👥 {table.capacity} max</div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
 
           {filtered.length === 0 && (
             <div className="col-span-full text-center text-slate-500 py-16">
@@ -195,6 +240,9 @@ export default function FloorPlanPage() {
         </div>
         <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2">
           <div className="w-3 h-3 rounded bg-red-500" /><span className="text-slate-300">Occupied</span>
+        </div>
+        <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2">
+          <div className="w-3 h-3 rounded bg-amber-400 animate-pulse" /><span className="text-slate-300">QR Bill / Waiter Call</span>
         </div>
         <div className="bg-slate-800 rounded-lg px-3 py-2 text-slate-300">
           Right-click for table options

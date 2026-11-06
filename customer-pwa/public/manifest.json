@@ -1,0 +1,8 @@
+{
+  "short_name": "TableService",
+  "name": "SMEazy Restaurant Table Service & Menu",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#10b981"
+}

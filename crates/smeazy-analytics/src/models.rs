@@ -71,3 +71,28 @@ pub struct StaffReport {
     pub staff: Vec<StaffPerformance>,
     pub total_net_sales: f64, pub total_orders: i64,
 }
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TableResponseMetric {
+    pub table_number: i32,
+    pub total_requests: i64,
+    pub call_waiter_count: i64,
+    pub request_bill_count: i64,
+    pub avg_response_seconds: Option<f64>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PeakHourMetric {
+    pub hour: String,
+    pub requests_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceRequestsAnalyticsReport {
+    pub total_requests: i64,
+    pub call_waiter_count: i64,
+    pub request_bill_count: i64,
+    pub avg_response_seconds: Option<f64>,
+    pub per_table: Vec<TableResponseMetric>,
+    pub peak_hours: Vec<PeakHourMetric>,
+}

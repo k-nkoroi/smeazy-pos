@@ -100,3 +100,6 @@ pub async fn get_tab_detail(State(s): State<PosState>, Extension(ctx): Extension
 pub async fn settle_tab(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<SettleTabReq>) -> Result<(StatusCode, Json<ApiResponse<TabSettlementResult>>), ApiError> {
     Ok(ApiResponse::ok(s.settle_tab(&ctx, &id, req).await?))
 }
+pub async fn initiate_mpesa_stk(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<InitiateMpesaStkReq>) -> Result<(StatusCode, Json<ApiResponse<MpesaStkResult>>), ApiError> {
+    Ok(ApiResponse::ok(s.initiate_mpesa_stk(&ctx, &id, req).await?))
+}

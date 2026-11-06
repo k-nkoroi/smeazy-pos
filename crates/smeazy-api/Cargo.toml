@@ -1,7 +1,11 @@
 [package]
 name = "smeazy-api"
-version = "2.7.1"
+version = "3.0.0"
 edition = "2021"
+
+[lib]
+name = "smeazy_api"
+path = "src/lib.rs"
 
 [[bin]]
 name = "smeazy-api"

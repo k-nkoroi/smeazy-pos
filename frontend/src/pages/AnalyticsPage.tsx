@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Download, TrendingUp, BarChart2, ShoppingBag, Tag, Calendar, Users, Printer, TrendingDown } from 'lucide-react'
+import { Download, TrendingUp, BarChart2, ShoppingBag, Tag, Calendar, Users, Printer, Bell, Clock, Receipt } from 'lucide-react'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
@@ -10,7 +10,7 @@ import { can } from '../lib/permissions'
 import { useAuthStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 
-type ReportTab = 'revenue'|'products'|'categories'|'staff'
+type ReportTab = 'revenue'|'products'|'categories'|'staff'|'service_requests'
 type ChartType = 'line'|'bar'
 
 const DATE_PRESETS = [
@@ -20,6 +20,15 @@ const DATE_PRESETS = [
 
 function fmt(n: number) { return n.toLocaleString('en-KE', { maximumFractionDigits: 0 }) }
 
+function fmtSeconds(sec: number | null | undefined) {
+  if (sec == null) return '—'
+  const s = Math.round(sec)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return rem > 0 ? `${m}m ${rem}s` : `${m}m`
+}
+
 function KPICard({ label, value, prefix='KES', icon:Icon, color }: any) {
   return (
     <div className="card p-5">
@@ -27,7 +36,7 @@ function KPICard({ label, value, prefix='KES', icon:Icon, color }: any) {
         <span className="text-sm text-slate-500">{label}</span>
         <div className={clsx('w-9 h-9 rounded-lg flex items-center justify-center', color)}><Icon className="w-4 h-4 text-white"/></div>
       </div>
-      <p className="text-2xl font-bold">{prefix} {typeof value==='number'?fmt(value):value}</p>
+      <p className="text-2xl font-bold">{prefix ? `${prefix} ` : ''}{typeof value==='number'?fmt(value):value}</p>
     </div>
   )
 }
@@ -47,6 +56,7 @@ export default function AnalyticsPage() {
   const [productsData, setProductsData] = useState<any>(null)
   const [categoriesData, setCategoriesData] = useState<any>(null)
   const [staffData, setStaffData] = useState<any>(null)
+  const [serviceReqData, setServiceReqData] = useState<any>(null)
 
   function getDateRange() {
     const end = new Date()
@@ -62,10 +72,11 @@ export default function AnalyticsPage() {
     const params = getDateRange()
     setLoading(true)
     const done = () => setLoading(false)
-    if (tab==='revenue')    analyticsApi.revenue(params).then(r=>setRevenueData(r.data.data)).catch(()=>{}).finally(done)
-    else if (tab==='products')   analyticsApi.products({...params, limit:100}).then(r=>setProductsData(r.data.data)).catch(()=>{}).finally(done)
-    else if (tab==='categories') analyticsApi.categories(params).then(r=>setCategoriesData(r.data.data)).catch(()=>{}).finally(done)
-    else if (tab==='staff')      analyticsApi.staff(params).then(r=>setStaffData(r.data.data)).catch(()=>{}).finally(done)
+    if (tab==='revenue')              analyticsApi.revenue(params).then(r=>setRevenueData(r.data.data)).catch(()=>{}).finally(done)
+    else if (tab==='products')        analyticsApi.products({...params, limit:100}).then(r=>setProductsData(r.data.data)).catch(()=>{}).finally(done)
+    else if (tab==='categories')      analyticsApi.categories(params).then(r=>setCategoriesData(r.data.data)).catch(()=>{}).finally(done)
+    else if (tab==='staff')           analyticsApi.staff(params).then(r=>setStaffData(r.data.data)).catch(()=>{}).finally(done)
+    else if (tab==='service_requests') analyticsApi.serviceRequests(params).then(r=>setServiceReqData(r.data.data)).catch(()=>{}).finally(done)
   }, [tab, preset, startDate, endDate, compare])
 
   async function handleExport() {
@@ -90,11 +101,13 @@ export default function AnalyticsPage() {
       <div className="mb-6 flex items-center justify-between flex-wrap gap-3">
         <div>
           <h1 className="text-2xl font-bold">Analytics</h1>
-          <p className="text-slate-500 text-sm mt-0.5">Sales, product &amp; staff performance</p>
+          <p className="text-slate-500 text-sm mt-0.5">Sales, product, staff &amp; QR table service performance</p>
         </div>
         <div className="flex gap-2">
           <button onClick={()=>window.print()} className="btn-secondary flex items-center gap-2"><Printer className="w-4 h-4"/> Print / PDF</button>
-          <button onClick={handleExport} className="btn-secondary flex items-center gap-2"><Download className="w-4 h-4"/> Export CSV</button>
+          {tab !== 'service_requests' && (
+            <button onClick={handleExport} className="btn-secondary flex items-center gap-2"><Download className="w-4 h-4"/> Export CSV</button>
+          )}
         </div>
       </div>
 
@@ -123,12 +136,13 @@ export default function AnalyticsPage() {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 mb-5">
+      <div className="flex gap-1 mb-5 flex-wrap">
         {[
-          { key:'revenue',    label:'Revenue',    icon:TrendingUp, show:true },
-          { key:'products',   label:'Products',   icon:ShoppingBag, show:true },
-          { key:'categories', label:'Categories', icon:Tag, show:true },
-          { key:'staff',      label:'Staff',      icon:Users, show:canViewStaff },
+          { key:'revenue',          label:'Revenue',          icon:TrendingUp,  show:true },
+          { key:'products',         label:'Products',         icon:ShoppingBag, show:true },
+          { key:'categories',       label:'Categories',       icon:Tag,         show:true },
+          { key:'staff',            label:'Staff',            icon:Users,       show:canViewStaff },
+          { key:'service_requests', label:'Table QR Calls',   icon:Bell,        show:true },
         ].filter(t=>t.show).map(({key,label,icon:Icon})=>(
           <button key={key} onClick={()=>setTab(key as ReportTab)}
             className={clsx('flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium', tab===key?'bg-brand-600 text-white':'text-slate-600 hover:bg-slate-100')}>
@@ -315,6 +329,79 @@ export default function AnalyticsPage() {
                       )
                     })}
                     {(staffData.staff??[]).length===0 && <tr><td colSpan={7} className="px-4 py-12 text-center text-slate-400">No staff sales data for this period</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {/* TABLE QR SERVICE REQUESTS ANALYTICS */}
+          {tab==='service_requests' && serviceReqData && (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                <KPICard label="Total QR Requests" value={serviceReqData.total_requests ?? 0} icon={Bell} color="bg-indigo-600" prefix=""/>
+                <KPICard label="Call Waiter" value={serviceReqData.call_waiter_count ?? 0} icon={Users} color="bg-emerald-500" prefix=""/>
+                <KPICard label="Bill Requests" value={serviceReqData.request_bill_count ?? 0} icon={Receipt} color="bg-amber-500" prefix=""/>
+                <KPICard label="Avg Waiter Response" value={fmtSeconds(serviceReqData.avg_response_seconds)} icon={Clock} color="bg-violet-600" prefix=""/>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 mb-5">
+                <div className="card p-5">
+                  <h2 className="font-semibold mb-1">Peak Service Request Hours</h2>
+                  <p className="text-xs text-slate-500 mb-4">Hourly distribution of QR table calls &amp; bill requests</p>
+                  <ResponsiveContainer width="100%" height={240}>
+                    <BarChart data={(serviceReqData.peak_hours ?? []).map((h: any) => ({ hour: h.hour, Requests: h.requests_count }))}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9"/>
+                      <XAxis dataKey="hour" tick={{fontSize:11}}/>
+                      <YAxis allowDecimals={false} tick={{fontSize:11}}/>
+                      <Tooltip formatter={(v:number)=>[`${v} requests`,'Volume']}/>
+                      <Bar dataKey="Requests" fill="#f59e0b" radius={[4,4,0,0]}/>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+
+                <div className="card p-5">
+                  <h2 className="font-semibold mb-1">Average Response Time by Table (seconds)</h2>
+                  <p className="text-xs text-slate-500 mb-4">Time from guest QR tap to waiter acknowledgement in POS</p>
+                  <ResponsiveContainer width="100%" height={240}>
+                    <BarChart data={(serviceReqData.per_table ?? []).map((t: any) => ({
+                      table: `Table #${t.table_number}`,
+                      Seconds: Math.round(t.avg_response_seconds ?? 0),
+                    }))}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9"/>
+                      <XAxis dataKey="table" tick={{fontSize:11}}/>
+                      <YAxis allowDecimals={false} tick={{fontSize:11}}/>
+                      <Tooltip formatter={(v:number)=>[`${v}s`,'Avg Response']}/>
+                      <Bar dataKey="Seconds" fill="#6366f1" radius={[4,4,0,0]}/>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="card overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead><tr className="border-b border-slate-100 bg-slate-50">
+                    {['Table','Total Requests','Call Waiter','Request Bill','Avg Response Time'].map(h=>(
+                      <th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>
+                    ))}
+                  </tr></thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {(serviceReqData.per_table ?? []).map((t: any) => (
+                      <tr key={t.table_number} className="hover:bg-slate-50">
+                        <td className="px-4 py-3 font-bold">Table #{t.table_number}</td>
+                        <td className="px-4 py-3 font-semibold">{t.total_requests}</td>
+                        <td className="px-4 py-3 text-emerald-700">{t.call_waiter_count}</td>
+                        <td className="px-4 py-3 text-amber-700">{t.request_bill_count}</td>
+                        <td className="px-4 py-3 font-mono font-semibold">{fmtSeconds(t.avg_response_seconds)}</td>
+                      </tr>
+                    ))}
+                    {(serviceReqData.per_table ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-12 text-center text-slate-400">
+                          No QR table service requests recorded in this date range yet. Use &quot;Table Calls → Test Call&quot; in the top bar to test!
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>

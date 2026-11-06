@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { LayoutDashboard, Store, ArrowLeft, Delete } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
-import { authApi } from '../lib/api'
+import { authApi, apiErrorMessage, getServerUrl, setServerUrl } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 
@@ -13,6 +13,7 @@ export default function LoginPage() {
   const navigate = useNavigate()
   const setAuth = useAuthStore(s => s.setAuth)
   const business = useDeviceStore(s => s.business)
+  const clearBusiness = useDeviceStore(s => s.clearBusiness)
   const [mode, setMode] = useState<Mode>('choose')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -28,7 +29,7 @@ export default function LoginPage() {
       setAuth(res.data.data)
       navigate('/dashboard')
     } catch (err: any) {
-      toast.error(err.response?.data?.error?.message ?? 'Login failed')
+      toast.error(apiErrorMessage(err, 'Login failed'))
     } finally { setLoading(false) }
   }
 
@@ -41,9 +42,15 @@ export default function LoginPage() {
       setAuth(res.data.data)
       navigate('/floor')
     } catch (err: any) {
-      toast.error(err.response?.data?.error?.message ?? 'Invalid PIN')
+      toast.error(apiErrorMessage(err, 'Invalid PIN'))
       setPin('')
     } finally { setLoading(false) }
+  }
+
+  function leaveServer() {
+    setServerUrl(null)
+    clearBusiness()
+    navigate('/register')
   }
 
   function pressKey(d: string) {
@@ -92,6 +99,11 @@ export default function LoginPage() {
             {!business && (
               <p className="text-center text-slate-400 text-sm mt-6">
                 No business yet? <Link to="/register" className="text-brand-400 hover:underline font-medium">Register here</Link>
+              </p>
+            )}
+            {getServerUrl() && (
+              <p className="text-center text-slate-500 text-xs mt-6">
+                Server {getServerUrl()} · <button type="button" onClick={leaveServer} className="text-brand-400 hover:underline">Change</button>
               </p>
             )}
           </div>

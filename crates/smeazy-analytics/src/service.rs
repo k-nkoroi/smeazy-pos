@@ -185,4 +185,64 @@ impl AnalyticsService {
         }
         String::from_utf8(wtr.into_inner().unwrap_or_default()).map_err(|e| ApiError::internal(e.to_string()))
     }
+
+    pub async fn service_requests_report(&self, _business_id: &str, q: &AnalyticsQuery) -> Result<ServiceRequestsAnalyticsReport, ApiError> {
+        let (start, end) = Self::date_range(q);
+        let totals: (i64, i64, i64, Option<f64>) = sqlx::query_as(
+            "SELECT
+                COUNT(*) as total_requests,
+                CAST(COALESCE(SUM(CASE WHEN request_type='CALL_WAITER' THEN 1 ELSE 0 END), 0) AS INTEGER) as call_waiter_count,
+                CAST(COALESCE(SUM(CASE WHEN request_type='REQUEST_BILL' THEN 1 ELSE 0 END), 0) AS INTEGER) as request_bill_count,
+                AVG(CAST(response_time_seconds AS REAL)) as avg_response_seconds
+             FROM table_service_requests
+             WHERE SUBSTR(created_at, 1, 10) BETWEEN ? AND ?",
+        )
+        .bind(&start)
+        .bind(&end)
+        .fetch_one(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let per_table = sqlx::query_as::<_, TableResponseMetric>(
+            "SELECT
+                table_number,
+                COUNT(*) as total_requests,
+                CAST(COALESCE(SUM(CASE WHEN request_type='CALL_WAITER' THEN 1 ELSE 0 END), 0) AS INTEGER) as call_waiter_count,
+                CAST(COALESCE(SUM(CASE WHEN request_type='REQUEST_BILL' THEN 1 ELSE 0 END), 0) AS INTEGER) as request_bill_count,
+                AVG(CAST(response_time_seconds AS REAL)) as avg_response_seconds
+             FROM table_service_requests
+             WHERE SUBSTR(created_at, 1, 10) BETWEEN ? AND ?
+             GROUP BY table_number
+             ORDER BY total_requests DESC, table_number ASC",
+        )
+        .bind(&start)
+        .bind(&end)
+        .fetch_all(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let peak_hours = sqlx::query_as::<_, PeakHourMetric>(
+            "SELECT
+                COALESCE(STRFTIME('%H:00', created_at), SUBSTR(created_at, 12, 2) || ':00') as hour,
+                COUNT(*) as requests_count
+             FROM table_service_requests
+             WHERE SUBSTR(created_at, 1, 10) BETWEEN ? AND ?
+             GROUP BY hour
+             ORDER BY hour ASC",
+        )
+        .bind(&start)
+        .bind(&end)
+        .fetch_all(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        Ok(ServiceRequestsAnalyticsReport {
+            total_requests: totals.0,
+            call_waiter_count: totals.1,
+            request_bill_count: totals.2,
+            avg_response_seconds: totals.3,
+            per_table,
+            peak_hours,
+        })
+    }
 }
