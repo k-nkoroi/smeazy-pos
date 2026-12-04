@@ -53,7 +53,7 @@ pub async fn void_order(State(s): State<PosState>, Extension(ctx): Extension<Ten
 }
 pub async fn daily_summary(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Query(params): Query<HashMap<String,String>>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    let date = params.get("date").cloned().unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+    let date = params.get("date").cloned().unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
     Ok(ApiResponse::ok(s.daily_summary(&bid, &date).await?))
 }
 pub async fn attach_customer(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(order_id): Path<String>, Json(req): Json<AttachCustomerReq>) -> Result<(StatusCode, Json<ApiResponse<PosOrder>>), ApiError> {
@@ -102,4 +102,18 @@ pub async fn settle_tab(State(s): State<PosState>, Extension(ctx): Extension<Ten
 }
 pub async fn initiate_mpesa_stk(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<InitiateMpesaStkReq>) -> Result<(StatusCode, Json<ApiResponse<MpesaStkResult>>), ApiError> {
     Ok(ApiResponse::ok(s.initiate_mpesa_stk(&ctx, &id, req).await?))
+}
+
+// ── Refund / Transaction Reversal Requests (v3.1.0) ──────────────────────────
+pub async fn list_refund_requests(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Query(q): Query<ListRefundRequestsQuery>) -> Result<(StatusCode, Json<ApiResponse<RefundRequestsListResponse>>), ApiError> {
+    Ok(ApiResponse::ok(s.list_refund_requests(&ctx, q).await?))
+}
+pub async fn create_refund_request(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateRefundRequestReq>) -> Result<(StatusCode, Json<ApiResponse<RefundRequestView>>), ApiError> {
+    Ok(ApiResponse::created(s.create_refund_request(&ctx, req).await?))
+}
+pub async fn approve_refund_request(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<ReviewRefundRequestReq>) -> Result<(StatusCode, Json<ApiResponse<RefundRequestView>>), ApiError> {
+    Ok(ApiResponse::ok(s.approve_refund_request(&ctx, &id, req).await?))
+}
+pub async fn reject_refund_request(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<ReviewRefundRequestReq>) -> Result<(StatusCode, Json<ApiResponse<RefundRequestView>>), ApiError> {
+    Ok(ApiResponse::ok(s.reject_refund_request(&ctx, &id, req).await?))
 }

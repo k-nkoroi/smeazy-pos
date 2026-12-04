@@ -1,12 +1,12 @@
 import { useState, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Upload, Building2, Wifi, ArrowLeft, CheckCircle2 } from 'lucide-react'
+import { Upload, Building2, Wifi, ArrowLeft, CheckCircle2, Cloud } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { authApi, apiErrorMessage, probeServer, setServerUrl, type ServerInfo } from '../lib/api'
+import { authApi, syncApi, apiErrorMessage, probeServer, setServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 
-type OnboardMode = 'choose' | 'new' | 'network'
+type OnboardMode = 'choose' | 'new' | 'network' | 'supabase'
 
 export default function RegisterPage() {
   const navigate = useNavigate()
@@ -19,6 +19,11 @@ export default function RegisterPage() {
   const [probing, setProbing] = useState(false)
   const [pairError, setPairError] = useState('')
   const [found, setFound] = useState<{ url: string; info: ServerInfo } | null>(null)
+  // Supabase cloud remote join
+  const [supaUrl, setSupaUrl] = useState('')
+  const [supaKey, setSupaKey] = useState('')
+  const [supaBusy, setSupaBusy] = useState(false)
+  const [supaError, setSupaError] = useState('')
   const [mode, setMode] = useState<OnboardMode>('choose')
   const [loading, setLoading] = useState(false)
   const [logoPreview, setLogoPreview] = useState<string>('')
@@ -61,6 +66,37 @@ export default function RegisterPage() {
     })
     toast.success(`Joined ${found.info.business.name}`)
     navigate('/login')
+  }
+
+  async function connectSupabaseCloud(e: React.FormEvent) {
+    e.preventDefault()
+    if (!supaUrl.trim() || !supaKey.trim()) {
+      return setSupaError('Enter both your Supabase Project URL and API Key')
+    }
+    setSupaBusy(true); setSupaError('')
+    try {
+      setServerUrl(null) // use local embedded backend synced with Supabase Cloud
+      const res = await syncApi.bootstrap({
+        supabase_url: supaUrl.trim(),
+        supabase_key: supaKey.trim(),
+        auto_sync: true,
+      })
+      const d = res.data.data
+      setSupabaseCloudConfig({ url: supaUrl.trim(), key: supaKey.trim(), enabled: true })
+      setRegister(null)
+      setBusiness({
+        id: d.business.id,
+        name: d.business.name,
+        industry_package: d.business.industry_package,
+        logo_url: d.business.logo_url ?? undefined,
+      })
+      toast.success(`Synced ${d.business.name} from Supabase Cloud (${d.sync?.total_rows ?? 0} records)`)
+      navigate('/login')
+    } catch (err: any) {
+      setSupaError(apiErrorMessage(err, 'Failed to sync from Supabase Cloud'))
+    } finally {
+      setSupaBusy(false)
+    }
   }
 
   async function submit(e: React.FormEvent) {
@@ -115,6 +151,16 @@ export default function RegisterPage() {
               <div className="text-left">
                 <p className="text-white font-semibold">Join Existing Business</p>
                 <p className="text-slate-400 text-sm">Connect to another device on your network</p>
+              </div>
+            </button>
+            <button onClick={() => setMode('supabase')}
+              className="w-full bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-cyan-500 rounded-2xl p-5 flex items-center gap-4 transition-all">
+              <div className="w-12 h-12 rounded-xl bg-cyan-600 flex items-center justify-center shrink-0">
+                <Cloud className="w-6 h-6 text-white" />
+              </div>
+              <div className="text-left">
+                <p className="text-white font-semibold">Connect via Supabase Cloud</p>
+                <p className="text-slate-400 text-sm">Remote sign-in &amp; full database sync from anywhere</p>
               </div>
             </button>
             <p className="text-center text-slate-400 text-sm mt-6">
@@ -182,6 +228,42 @@ export default function RegisterPage() {
             {!found && (
               <button onClick={() => setMode('new')} className="w-full text-slate-400 hover:text-white text-sm mt-4">Register a new business on this device instead</button>
             )}
+          </div>
+        )}
+
+        {mode === 'supabase' && (
+          <div className="bg-slate-800 rounded-2xl p-6 border border-slate-700">
+            <button type="button" onClick={() => { setMode('choose'); setSupaError('') }} className="flex items-center gap-1 text-slate-400 hover:text-white text-sm mb-4">
+              <ArrowLeft className="w-4 h-4" /> Back
+            </button>
+            <div className="text-center mb-5">
+              <div className="w-16 h-16 rounded-2xl bg-slate-700 flex items-center justify-center mx-auto mb-4">
+                <Cloud className="w-8 h-8 text-cyan-400" />
+              </div>
+              <h2 className="text-white font-semibold text-lg mb-1">Connect via Supabase Cloud</h2>
+              <p className="text-slate-400 text-sm">
+                Sync your business database from Supabase so you can sign in remotely across Windows or Android with automatic cloud sync.
+              </p>
+            </div>
+            <form onSubmit={connectSupabaseCloud} className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-300 mb-1.5">Supabase Project URL</label>
+                <input value={supaUrl} onChange={e => { setSupaUrl(e.target.value); setSupaError('') }}
+                  className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                  placeholder="https://xxxx.supabase.co" inputMode="url" autoCapitalize="none" autoCorrect="off" autoFocus />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-300 mb-1.5">Supabase Anon or Service Key</label>
+                <input type="password" value={supaKey} onChange={e => { setSupaKey(e.target.value); setSupaError('') }}
+                  className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                  placeholder="eyJhbGciOi..." />
+              </div>
+              {supaError && <p className="text-sm text-red-400">{supaError}</p>}
+              <button type="submit" disabled={supaBusy}
+                className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-semibold py-3 rounded-xl transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
+                {supaBusy ? <><Spinner size="sm" /> Syncing Database...</> : 'Connect & Sync Database'}
+              </button>
+            </form>
           </div>
         )}
 

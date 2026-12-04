@@ -1,6 +1,25 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v2.7.1)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v3.1.0)
 
-A modular, production-grade point-of-sale platform built for hospitality businesses (bars, restaurants, pools, accommodation). **Fully offline-first**: the Rust binary embeds SQLite and auto-creates the database on first run — no Docker, no PostgreSQL, no network required. Ships as a native Windows desktop app via Tauri 2, or run the API + web frontend separately for development.
+A modular, production-grade point-of-sale platform built for hospitality businesses (bars, restaurants, pools, accommodation). **Fully offline-first**: the Rust binary embeds SQLite and auto-creates the database on first run — no Docker, no PostgreSQL, no network required. Ships as a native Windows & Android app via Tauri 2, with LAN Network Pairing and full Supabase Cloud database sync.
+
+## What's new in 3.1.0
+
+**POS Clock fix & Settings override.** Fixed the UTC vs local timezone mismatch caused by SQLite timestamps omitting timezone offsets. Added a live ticking POS clock in the header across Dashboard, Floor Plan, POS Order, and Kitchen screens, plus a **POS Clock & Time** card in Settings to match the device system clock, apply a custom POS date/time offset, pick a timezone, or toggle 12h/24h format (all changes audited).
+
+**Delete pending draft stock takes.** Pending (`draft`) stock takes can now be deleted from both the Stock Take history list and an open draft view (completed stock takes remain locked for audit integrity), with every deletion logged under `stock.stocktake_delete`.
+
+**Audit log export & enhanced filtering.** Activity Logs now support date-range filtering, keyword search, and one-click **Export CSV** / **Export JSON** (audited under `logs.export`), using native Tauri save dialogs on desktop and browser downloads on web.
+
+**Refund & transaction reversal approval workflow.** Cashiers and operational managers/admins (excluding Executives) can submit refund, partial refund, transaction reversal, void-paid, and payment adjustment requests from the new **Refunds** view or directly from any order in **Orders**. Admin and Owner users authorize or reject requests; approving atomically records negative payment reconciliation entries, updates order status/refund totals/revenue reports, optionally restocks items, and logs every step (`refund.request`, `refund.approve`, `refund.reject`).
+
+**Refactored roles & Executive Insights Dashboard.**
+- **Executives (`executive_staff`)** now get a dedicated **Executive Insights & Reports** dashboard (`/executive`) with period-over-period KPI growth, gross profit & margin trends, hourly rush-hour and day-of-week demand curves, category profitability, a hospitality Menu Engineering BCG Matrix (Stars / Plowhorses / Puzzles / Dogs), staff productivity leaderboard, operational risk & leakage radar, automated executive takeaways, and CSV/Print brief export — with all unrelated operational screens removed.
+- **Admins (`admin_staff`)** retain all operational & management views plus refund authorization, excluding the Executive-only views.
+- **Owners (`entrepreneur`)** retain full access to both Executive Insights and all Admin/Operational capabilities.
+
+**Full Supabase Cloud database sync & cross-platform remote login.** Run `supabase/full_schema.sql` once in your Supabase SQL Editor to mirror all 34 SMEazy tables. Configure credentials & optional background auto-sync in **Settings → Supabase Cloud Database Sync**, or choose **Connect via Supabase Cloud** on any Windows or Android device to pull the full database and sign in remotely from anywhere (alongside existing LAN Network Pairing).
+
+**Adaptive cross-device responsiveness (Windows & Android).** Added a collapsible mobile drawer, role-aware mobile bottom navigation bar, safe-area inset support, mobile Menu/Bill pane switcher on the POS Order screen, touch-friendly table options menus on Floor Plan, and horizontally scrollable tables across all views.
 
 ## What's new in 2.7.1
 

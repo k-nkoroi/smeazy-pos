@@ -1440,11 +1440,22 @@ impl PosService {
     }
     
     pub async fn daily_summary(&self, business_id: &str, date: &str) -> Result<serde_json::Value, ApiError> {
-        let row = sqlx::query_as::<_, (f64, i64, i64, i64)>(
-            "SELECT COALESCE(SUM(total_amount),0), COUNT(*), COUNT(*) FILTER(WHERE status='paid'), COUNT(*) FILTER(WHERE status='voided')
+        let row = sqlx::query_as::<_, (f64, f64, i64, i64, i64)>(
+            "SELECT COALESCE(SUM(CASE WHEN status IN ('paid','refunded') THEN total_amount - COALESCE(refunded_amount, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(COALESCE(refunded_amount, 0)), 0),
+                    COUNT(*),
+                    COUNT(*) FILTER(WHERE status='paid'),
+                    COUNT(*) FILTER(WHERE status='voided')
              FROM pos_orders WHERE business_id=? AND DATE(opened_at)=?")
             .bind(business_id).bind(date).fetch_one(&self.db).await.map_err(ApiError::from)?;
-        Ok(serde_json::json!({ "date": date, "total_revenue": row.0, "orders_total": row.1, "paid": row.2, "voided": row.3 }))
+        Ok(serde_json::json!({
+            "date": date,
+            "total_revenue": round_money(row.0.max(0.0)),
+            "refunds": round_money(row.1),
+            "orders_total": row.2,
+            "paid": row.3,
+            "voided": row.4
+        }))
     }
 
     /// Initiates an M-Pesa STK Push / C2B prompt for an open or tab order,
@@ -1516,6 +1527,465 @@ impl PosService {
             status: "SENT".to_string(),
             message: format!("STK Push of KES {:.0} prompted on {} (Paybill {})", amount, normalized_phone, shortcode),
         })
+    }
+
+    // ── Refund / Transaction Reversal Request & Admin Authorization (v3.1.0) ──
+    async fn resolve_actor_display_name(&self, user_id: &str) -> String {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT COALESCE(NULLIF(TRIM(sr.full_name), ''), NULLIF(TRIM(u.display_name), ''), u.username)
+             FROM users u LEFT JOIN staff_records sr ON sr.user_id = u.id WHERE u.id=? LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .unwrap_or_else(|| "Staff".to_string())
+    }
+
+    async fn enrich_refund_request(&self, row: RefundRequestRow) -> Result<RefundRequestView, ApiError> {
+        let ord: Option<(Option<String>, Option<String>, f64, String, f64)> = sqlx::query_as(
+            "SELECT table_name, customer_name, total_amount, status, COALESCE(refunded_amount, 0.0)
+             FROM pos_orders WHERE id=?",
+        )
+        .bind(&row.order_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+        let (table_name, customer_name, order_total, order_status, order_refunded_amount) =
+            ord.unwrap_or((None, None, 0.0, "unknown".to_string(), 0.0));
+        let order_number = format!("#{}", Self::short_order_no(&row.order_id));
+        Ok(RefundRequestView {
+            request: row,
+            order_number,
+            table_name,
+            customer_name,
+            order_total: round_money(order_total),
+            order_status,
+            order_refunded_amount: round_money(order_refunded_amount),
+        })
+    }
+
+    /// Cashier and up (EXCEPT Executives) can submit a refund / reversal / adjustment request.
+    pub async fn create_refund_request(
+        &self,
+        ctx: &TenantContext,
+        req: CreateRefundRequestReq,
+    ) -> Result<RefundRequestView, ApiError> {
+        if !smeazy_common::roles::can_request_refund(ctx) {
+            return Err(ApiError::forbidden(
+                "Only Cashiers, Admins, and Owners can submit refund or reversal requests",
+            ));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+
+        let rtype = req.request_type.trim().to_lowercase();
+        if !matches!(rtype.as_str(), "refund" | "partial_refund" | "reversal" | "void_paid" | "adjustment") {
+            return Err(ApiError::bad_request(
+                "request_type must be one of: refund, partial_refund, reversal, void_paid, adjustment",
+            ));
+        }
+        let method = req.refund_method.as_deref().unwrap_or("cash").trim().to_lowercase();
+        if !matches!(method.as_str(), "cash" | "mpesa" | "card" | "tab_credit") {
+            return Err(ApiError::bad_request("refund_method must be cash, mpesa, card, or tab_credit"));
+        }
+        let reason = req.reason.trim();
+        if reason.len() < 3 {
+            return Err(ApiError::bad_request("Please provide a clear reason (at least 3 characters)"));
+        }
+        let amount = round_money(req.amount);
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(ApiError::bad_request("Refund/adjustment amount must be greater than zero"));
+        }
+
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(&req.order_id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order not found"))?;
+
+        if order.status == "open" {
+            return Err(ApiError::bad_request("Open unpaid orders can be voided directly on the POS — no refund request needed"));
+        }
+        if order.status == "voided" || order.status == "cancelled" {
+            return Err(ApiError::bad_request(format!("Order is already '{}' and cannot be refunded", order.status)));
+        }
+
+        let net_paid: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount), 0.0) FROM payment_records WHERE order_id=?",
+        )
+        .bind(&req.order_id)
+        .fetch_one(&self.db)
+        .await
+        .unwrap_or(0.0);
+        let max_cap = if rtype == "adjustment" {
+            round_money(order.total_amount.max(net_paid))
+        } else {
+            round_money(net_paid.max(0.0))
+        };
+        if max_cap <= 0.01 {
+            return Err(ApiError::bad_request("No remaining paid amount on this order to refund or reverse"));
+        }
+        if amount > max_cap + 0.01 {
+            return Err(ApiError::bad_request(format!(
+                "Requested amount KES {:.2} exceeds remaining refundable amount KES {:.2}",
+                amount, max_cap
+            )));
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let actor_name = self.resolve_actor_display_name(&ctx.user_id.to_string()).await;
+        let restock_flag: i64 = if req.restock_items.unwrap_or(false) { 1 } else { 0 };
+
+        sqlx::query(
+            "INSERT INTO refund_requests
+             (id, business_id, order_id, payment_id, request_type, amount, refund_method, reason, restock_items, status, requested_by, requested_by_name)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+        )
+        .bind(&id)
+        .bind(&bid)
+        .bind(&req.order_id)
+        .bind(&req.payment_id)
+        .bind(&rtype)
+        .bind(amount)
+        .bind(&method)
+        .bind(reason)
+        .bind(restock_flag)
+        .bind(ctx.user_id.to_string())
+        .bind(&actor_name)
+        .execute(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let order_no = format!("#{}", Self::short_order_no(&req.order_id));
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "refund.request",
+                "refund_request",
+                format!(
+                    "Requested {} of KES {:.2} ({}) on Order {} — {}",
+                    rtype.replace('_', " "),
+                    amount,
+                    method,
+                    order_no,
+                    reason
+                ),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(&id, order_no)
+            .meta(&serde_json::json!({
+                "order_id": req.order_id,
+                "request_type": rtype,
+                "amount": amount,
+                "refund_method": method,
+                "restock_items": restock_flag != 0,
+                "reason": reason
+            })),
+        )
+        .await;
+
+        let row = sqlx::query_as::<_, RefundRequestRow>("SELECT * FROM refund_requests WHERE id=?")
+            .bind(&id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        self.enrich_refund_request(row).await
+    }
+
+    pub async fn list_refund_requests(
+        &self,
+        ctx: &TenantContext,
+        q: ListRefundRequestsQuery,
+    ) -> Result<RefundRequestsListResponse, ApiError> {
+        if !smeazy_common::roles::can_request_refund(ctx) && !smeazy_common::roles::is_executive(ctx) {
+            return Err(ApiError::forbidden("Insufficient permission to view refund requests"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let status_clean = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all");
+        let order_clean = q.order_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let rows = sqlx::query_as::<_, RefundRequestRow>(
+            "SELECT * FROM refund_requests
+             WHERE business_id = ?
+               AND (? IS NULL OR status = ?)
+               AND (? IS NULL OR order_id = ?)
+             ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, requested_at DESC
+             LIMIT 300",
+        )
+        .bind(&bid)
+        .bind(status_clean).bind(status_clean)
+        .bind(order_clean).bind(order_clean)
+        .fetch_all(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for r in rows {
+            items.push(self.enrich_refund_request(r).await?);
+        }
+        let pending_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM refund_requests WHERE business_id=? AND status='pending'",
+        )
+        .bind(&bid).fetch_one(&self.db).await.unwrap_or(0);
+        let approved_total: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount), 0.0) FROM refund_requests WHERE business_id=? AND status='approved'",
+        )
+        .bind(&bid).fetch_one(&self.db).await.unwrap_or(0.0);
+
+        Ok(RefundRequestsListResponse {
+            items,
+            pending_count,
+            approved_total: round_money(approved_total),
+        })
+    }
+
+    /// Admin / Owner ONLY: approves a pending refund/reversal request and atomically
+    /// reflects the financial & inventory adjustments in the database.
+    pub async fn approve_refund_request(
+        &self,
+        ctx: &TenantContext,
+        id: &str,
+        req: ReviewRefundRequestReq,
+    ) -> Result<RefundRequestView, ApiError> {
+        if !smeazy_common::roles::can_approve_refund(ctx) {
+            return Err(ApiError::forbidden("Only Admin and Owner users can authorize refund or reversal requests"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let reviewer_name = self.resolve_actor_display_name(&ctx.user_id.to_string()).await;
+
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        let rr = sqlx::query_as::<_, RefundRequestRow>(
+            "SELECT * FROM refund_requests WHERE id=? AND business_id=?",
+        )
+        .bind(id).bind(&bid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("Refund request not found"))?;
+
+        if rr.status != "pending" {
+            return Err(ApiError::bad_request(format!("Refund request is already '{}'", rr.status)));
+        }
+
+        let order = sqlx::query_as::<_, PosOrder>(
+            "SELECT * FROM pos_orders WHERE id=? AND business_id=?",
+        )
+        .bind(&rr.order_id).bind(&bid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("Associated order not found"))?;
+
+        let net_paid_before: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount), 0.0) FROM payment_records WHERE order_id=?",
+        )
+        .bind(&rr.order_id).fetch_one(&mut *tx).await.unwrap_or(0.0);
+
+        let refund_amount = round_money(rr.amount);
+
+        // 1. Mark request approved
+        sqlx::query(
+            "UPDATE refund_requests
+             SET status='approved', reviewed_by=?, reviewed_by_name=?, reviewed_at=datetime('now'), review_notes=?
+             WHERE id=?",
+        )
+        .bind(ctx.user_id.to_string())
+        .bind(&reviewer_name)
+        .bind(&req.review_notes)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::from)?;
+
+        // 2. Record negative payment entry for cash/M-Pesa/card reconciliation
+        let neg_payment_id = Uuid::new_v4().to_string();
+        let ref_tag = format!("REFUND-{}", &id[..8].to_uppercase());
+        sqlx::query(
+            "INSERT INTO payment_records (id, order_id, method, amount, reference, confirmed_by, confirmed_at)
+             VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+        )
+        .bind(&neg_payment_id)
+        .bind(&rr.order_id)
+        .bind(&rr.refund_method)
+        .bind(-refund_amount)
+        .bind(&ref_tag)
+        .bind(ctx.user_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::from)?;
+
+        // 3. Update order refunded_amount, status, and balance_due
+        let new_refunded = round_money(order.refunded_amount + refund_amount);
+        let net_paid_after = round_money(net_paid_before - refund_amount);
+        let new_status = match rr.request_type.as_str() {
+            "void_paid" => "voided".to_string(),
+            "reversal" => "refunded".to_string(),
+            "refund" if net_paid_after <= 0.01 => "refunded".to_string(),
+            _ => {
+                if net_paid_after <= 0.01 && order.status == "paid" {
+                    "refunded".to_string()
+                } else {
+                    order.status.clone()
+                }
+            }
+        };
+        let new_balance = if new_status == "voided" || new_status == "refunded" {
+            0.0
+        } else if rr.refund_method == "tab_credit" && order.status == "tab" {
+            round_money((order.balance_due - refund_amount).max(0.0))
+        } else {
+            order.balance_due
+        };
+
+        sqlx::query(
+            "UPDATE pos_orders SET refunded_amount=?, status=?, balance_due=? WHERE id=? AND business_id=?",
+        )
+        .bind(new_refunded)
+        .bind(&new_status)
+        .bind(new_balance)
+        .bind(&rr.order_id)
+        .bind(&bid)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::from)?;
+
+        // 4. Optional inventory restock on approved reversal/refund
+        let mut restocked_count: i64 = 0;
+        if rr.restock_items != 0 {
+            let items = sqlx::query_as::<_, OrderItem>(
+                "SELECT * FROM pos_order_items WHERE order_id=?",
+            )
+            .bind(&rr.order_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
+            for it in &items {
+                if let Some(ref inv_id) = it.item_id {
+                    let qty = it.quantity as f64;
+                    if qty > 0.0 {
+                        sqlx::query(
+                            "UPDATE inventory_items SET quantity_on_hand = quantity_on_hand + ?, updated_at=datetime('now')
+                             WHERE id=? AND business_id=?",
+                        )
+                        .bind(qty)
+                        .bind(inv_id)
+                        .bind(&bid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(ApiError::from)?;
+
+                        sqlx::query(
+                            "INSERT INTO inventory_movements (id, item_id, movement_type, delta_qty, notes)
+                             VALUES (?, ?, 'refund_restock', ?, ?)",
+                        )
+                        .bind(Uuid::new_v4().to_string())
+                        .bind(inv_id)
+                        .bind(qty)
+                        .bind(format!("Restocked from approved {} ({})", rr.request_type, ref_tag))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(ApiError::from)?;
+                        restocked_count += 1;
+                    }
+                }
+            }
+        }
+
+        // 5. Atomic audit trail entry
+        let order_no = format!("#{}", Self::short_order_no(&rr.order_id));
+        smeazy_common::audit::audit_tx(
+            &mut tx,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "refund.approve",
+                "refund_request",
+                format!(
+                    "Authorized {} of KES {:.2} ({}) on Order {} (requested by {}{})",
+                    rr.request_type.replace('_', " "),
+                    refund_amount,
+                    rr.refund_method,
+                    order_no,
+                    rr.requested_by_name.as_deref().unwrap_or("staff"),
+                    if restocked_count > 0 { format!(", restocked {} item(s)", restocked_count) } else { String::new() }
+                ),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(id, order_no)
+            .meta(&serde_json::json!({
+                "order_id": rr.order_id,
+                "payment_id": neg_payment_id,
+                "request_type": rr.request_type,
+                "amount": refund_amount,
+                "refund_method": rr.refund_method,
+                "new_order_status": new_status,
+                "restocked_items": restocked_count,
+                "review_notes": req.review_notes
+            })),
+        )
+        .await
+        .map_err(ApiError::from)?;
+
+        tx.commit().await.map_err(ApiError::from)?;
+
+        let updated = sqlx::query_as::<_, RefundRequestRow>("SELECT * FROM refund_requests WHERE id=?")
+            .bind(id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        self.enrich_refund_request(updated).await
+    }
+
+    /// Admin / Owner ONLY: rejects a pending refund/reversal request.
+    pub async fn reject_refund_request(
+        &self,
+        ctx: &TenantContext,
+        id: &str,
+        req: ReviewRefundRequestReq,
+    ) -> Result<RefundRequestView, ApiError> {
+        if !smeazy_common::roles::can_approve_refund(ctx) {
+            return Err(ApiError::forbidden("Only Admin and Owner users can reject refund or reversal requests"));
+        }
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let reviewer_name = self.resolve_actor_display_name(&ctx.user_id.to_string()).await;
+
+        let rr = sqlx::query_as::<_, RefundRequestRow>(
+            "SELECT * FROM refund_requests WHERE id=? AND business_id=?",
+        )
+        .bind(id).bind(&bid).fetch_optional(&self.db).await.map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("Refund request not found"))?;
+
+        if rr.status != "pending" {
+            return Err(ApiError::bad_request(format!("Refund request is already '{}'", rr.status)));
+        }
+
+        sqlx::query(
+            "UPDATE refund_requests
+             SET status='rejected', reviewed_by=?, reviewed_by_name=?, reviewed_at=datetime('now'), review_notes=?
+             WHERE id=?",
+        )
+        .bind(ctx.user_id.to_string())
+        .bind(&reviewer_name)
+        .bind(&req.review_notes)
+        .bind(id)
+        .execute(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let order_no = format!("#{}", Self::short_order_no(&rr.order_id));
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "refund.reject",
+                "refund_request",
+                format!(
+                    "Rejected {} request of KES {:.2} on Order {}{}",
+                    rr.request_type.replace('_', " "),
+                    rr.amount,
+                    order_no,
+                    req.review_notes.as_deref().filter(|s| !s.trim().is_empty()).map(|n| format!(" — {}", n)).unwrap_or_default()
+                ),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(id, order_no)
+            .meta(&serde_json::json!({
+                "order_id": rr.order_id,
+                "amount": rr.amount,
+                "review_notes": req.review_notes
+            })),
+        )
+        .await;
+
+        let updated = sqlx::query_as::<_, RefundRequestRow>("SELECT * FROM refund_requests WHERE id=?")
+            .bind(id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        self.enrich_refund_request(updated).await
     }
 }
 

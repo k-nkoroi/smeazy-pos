@@ -448,6 +448,25 @@ impl InventoryService {
             .bind(business_id).fetch_all(&self.db).await.map_err(ApiError::from)
     }
 
+    /// Delete a pending ('draft') stock take and its lines. Refuses to delete completed stock takes.
+    pub async fn delete_stock_take(&self, st_id: &str, business_id: &str) -> Result<(StockTake, i64), ApiError> {
+        let take = sqlx::query_as::<_, StockTake>("SELECT * FROM stock_takes WHERE id=? AND business_id=?")
+            .bind(st_id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Stock take not found"))?;
+        if take.status != "draft" {
+            return Err(ApiError::bad_request("Only pending draft stock takes can be deleted. Completed stock takes are preserved for auditing."));
+        }
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+        let line_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stock_take_lines WHERE stock_take_id=?")
+            .bind(st_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        sqlx::query("DELETE FROM stock_take_lines WHERE stock_take_id=?")
+            .bind(st_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        sqlx::query("DELETE FROM stock_takes WHERE id=? AND business_id=?")
+            .bind(st_id).bind(business_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
+        Ok((take, line_count))
+    }
+
     // ── Suppliers ───────────────────────────────────────────────────────────
     pub async fn list_suppliers(&self, business_id: &str) -> Result<Vec<Supplier>, ApiError> {
         sqlx::query_as::<_, Supplier>("SELECT * FROM suppliers WHERE business_id=? AND is_active=1 ORDER BY name")

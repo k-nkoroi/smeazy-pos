@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Printer } from 'lucide-react'
 import { receiptTemplatesApi } from '../../lib/api'
 import { useDeviceStore } from '../../hooks/useAuth'
+import { formatPosDateTime, getPosNow } from '../../lib/clock'
 import clsx from 'clsx'
 
 export interface ReceiptItemRow {
@@ -130,7 +131,7 @@ export function ReceiptModal({
             <p className="font-bold text-xs mt-1">Order {data.order_number} · {data.status.toUpperCase()}</p>
           )}
           <p className="receipt-sub mt-0.5">
-            {data.opened_at ? new Date(data.opened_at).toLocaleString('en-KE') : new Date().toLocaleString('en-KE')}
+            {formatPosDateTime(data.opened_at ?? getPosNow())}
           </p>
           <p className="receipt-sub">
             {data.table_name ?? 'Takeaway'}

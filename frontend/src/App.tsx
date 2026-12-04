@@ -1,10 +1,15 @@
+import { useEffect } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useAuthStore, useDeviceStore } from './hooks/useAuth'
-import { can, isWaitstaffOnly, type Capability } from './lib/permissions'
+import { can, defaultHomeForRoles, type Capability } from './lib/permissions'
+import { authApi } from './lib/api'
+import { useClockStore } from './lib/clock'
 import { PosLockGuard } from './components/shared/PosLockGuard'
 import LoginPage      from './pages/LoginPage'
 import RegisterPage   from './pages/RegisterPage'
 import DashboardPage  from './pages/DashboardPage'
+import ExecutiveDashboardPage from './pages/ExecutiveDashboardPage'
+import RefundsPage    from './pages/RefundsPage'
 import OrdersPage     from './pages/OrdersPage'
 import ProfilePage    from './pages/ProfilePage'
 import StaffPage      from './pages/StaffPage'
@@ -31,8 +36,7 @@ function RequireCap({ cap, children }: { cap: Capability; children: React.ReactN
   const { token, user } = useAuthStore()
   if (!token) return <Navigate to="/login" replace />
   if (!can(user?.roles, cap)) {
-    // POS-only users always land on the floor; others on dashboard.
-    return <Navigate to={isWaitstaffOnly(user?.roles) ? '/floor' : '/dashboard'} replace />
+    return <Navigate to={defaultHomeForRoles(user?.roles)} replace />
   }
   return <>{children}</>
 }
@@ -42,14 +46,15 @@ export default function App() {
   const user = useAuthStore(s => s.user)
   const business = useDeviceStore(s => s.business)
 
-  // Onboarding shows ONLY when no business is registered on this device.
-  // Once registered, /register redirects to login unless actively onboarding.
-  function homeFor(): string {
-    if (!token) return '/login'
-    if (isWaitstaffOnly(user?.roles)) return '/floor'
-    return '/dashboard'
-  }
-  const home = homeFor()
+  // Hydrate POS clock configuration from the backend whenever a user signs in.
+  useEffect(() => {
+    if (!token) return
+    authApi.paymentConfig()
+      .then(r => useClockStore.getState().syncFromSettings(r.data.data))
+      .catch(() => {})
+  }, [token])
+
+  const home = token ? defaultHomeForRoles(user?.roles) : '/login'
 
   return (
     <Routes>
@@ -61,9 +66,13 @@ export default function App() {
       } />
       <Route path="/login" element={token ? <Navigate to={home} replace /> : <LoginPage />} />
 
-      {/* Dashboard-family routes — gated by capability, wrapped in the inactivity lock */}
+      {/* Executive-only Intelligence Dashboard (Executives & Owner — Admin excluded) */}
+      <Route path="/executive" element={<RequireCap cap="executive_dashboard"><ExecutiveDashboardPage /></RequireCap>} />
+
+      {/* Operational Dashboard-family routes — gated by capability */}
       <Route path="/dashboard" element={<RequireCap cap="dashboard"><PosLockGuard><DashboardPage /></PosLockGuard></RequireCap>} />
       <Route path="/orders"    element={<RequireCap cap="orders"><PosLockGuard><OrdersPage /></PosLockGuard></RequireCap>} />
+      <Route path="/refunds"   element={<RequireCap cap="refund_request"><PosLockGuard><RefundsPage /></PosLockGuard></RequireCap>} />
       <Route path="/staff"     element={<RequireCap cap="staff"><PosLockGuard><StaffPage /></PosLockGuard></RequireCap>} />
       <Route path="/registers" element={<RequireCap cap="registers"><PosLockGuard><RegistersPage /></PosLockGuard></RequireCap>} />
       <Route path="/logs"      element={<RequireCap cap="logs"><PosLockGuard><LogsPage /></PosLockGuard></RequireCap>} />
@@ -76,7 +85,7 @@ export default function App() {
       {/* Profile — everyone with a session */}
       <Route path="/profile" element={<RequireAuth><PosLockGuard><ProfilePage /></PosLockGuard></RequireAuth>} />
 
-      {/* POS-family routes — gated by pos capability, wrapped in the inactivity lock */}
+      {/* POS-family routes — gated by pos capability */}
       <Route path="/floor"        element={<RequireCap cap="pos"><PosLockGuard><FloorPlanPage /></PosLockGuard></RequireCap>} />
       <Route path="/pos/:orderId" element={<RequireCap cap="pos"><PosLockGuard><PosOrderPage /></PosLockGuard></RequireCap>} />
       <Route path="/kitchen"      element={<RequireCap cap="kitchen"><PosLockGuard><KitchenPage /></PosLockGuard></RequireCap>} />

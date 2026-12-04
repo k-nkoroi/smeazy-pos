@@ -1,11 +1,13 @@
 import { useEffect, useState, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, RefreshCw, ArrowRight, LayoutDashboard, Trash2, CreditCard } from 'lucide-react'
+import { Plus, RefreshCw, ArrowRight, LayoutDashboard, Trash2, CreditCard, MoreVertical } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { tablesApi, posApi, authApi } from '../lib/api'
 import { Spinner } from '../components/shared/Spinner'
 import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
+import { PosClock } from '../components/shared/PosClock'
+import { useClockStore } from '../lib/clock'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { useTableAlertsStore } from '../hooks/useTableAlertsStore'
 import { matchesTableNumber, TableServiceAlert } from '../lib/tableServiceRealtime'
@@ -54,6 +56,7 @@ export default function FloorPlanPage() {
     // listStaffPos returns UserPublic {id,...} — the id matches users(id) FK on pos_orders.
     authApi.listStaffPos().then(r => setWaitstaff(r.data.data ?? [])).catch(() => {})
     authApi.listRegisters().then(r => setRegisters(r.data.data ?? [])).catch(() => {})
+    authApi.paymentConfig().then(r => useClockStore.getState().syncFromSettings(r.data.data)).catch(() => {})
     intervalRef.current = setInterval(load, 15000) // auto-refresh every 15s
     return () => clearInterval(intervalRef.current)
   }, [])
@@ -123,36 +126,40 @@ export default function FloorPlanPage() {
   return (
     <div className="min-h-screen bg-slate-900">
       {/* Header */}
-      <div className="bg-slate-800 border-b border-slate-700 px-6 py-3 flex items-center justify-between">
-        <div className="flex items-center gap-4">
-          <span className="text-white font-bold text-lg">🍽 Floor Plan</span>
-          <div className="flex gap-1">
+      <div className="bg-slate-800 border-b border-slate-700 px-3 sm:px-6 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 safe-top">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-white font-bold text-base sm:text-lg whitespace-nowrap">🍽 Floor Plan</span>
+            <div className="lg:hidden"><PosClock compact showDate={false} /></div>
+          </div>
+          <div className="flex gap-1 overflow-x-auto pb-0.5">
             {areas.map(area => (
               <button key={area} onClick={() => setActiveArea(area)}
-                className={clsx('px-3 py-1.5 rounded-lg text-xs font-medium transition-colors',
+                className={clsx('px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors',
                   activeArea === area ? 'bg-brand-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-700')}>
                 {area}
               </button>
             ))}
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap justify-between sm:justify-end">
+          <div className="hidden lg:block"><PosClock compact /></div>
           <TableAlertsWidget onOpenTableOrder={handleOpenTableFromAlert} />
           <button onClick={() => setShowRegisterPicker(true)}
-            className="flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white px-3 py-2 rounded-lg text-sm font-medium">
-            <CreditCard className="w-4 h-4" /> {registerName ?? 'All Departments'}
+            className="flex items-center gap-1.5 bg-slate-700 hover:bg-slate-600 text-white px-2.5 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-medium">
+            <CreditCard className="w-4 h-4 shrink-0" /> <span className="truncate max-w-[120px] sm:max-w-none">{registerName ?? 'All Depts'}</span>
           </button>
           {!isWaitstaffOnly(user?.roles) && (
             <button onClick={() => navigate('/dashboard')}
-              className="flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white px-3 py-2 rounded-lg text-sm font-medium">
-              <LayoutDashboard className="w-4 h-4" /> Dashboard
+              className="flex items-center gap-1.5 bg-slate-700 hover:bg-slate-600 text-white px-2.5 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-medium">
+              <LayoutDashboard className="w-4 h-4 shrink-0" /> <span className="hidden sm:inline">Dashboard</span>
             </button>
           )}
-          <button onClick={load} className="text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-700">
+          <button onClick={load} className="text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-700" title="Refresh">
             <RefreshCw className="w-4 h-4" />
           </button>
-          <button onClick={() => setShowAddTable(true)} className="flex items-center gap-2 bg-brand-600 hover:bg-brand-700 text-white px-3 py-2 rounded-lg text-sm font-medium">
-            <Plus className="w-4 h-4" /> Add Table
+          <button onClick={() => setShowAddTable(true)} className="flex items-center gap-1.5 bg-brand-600 hover:bg-brand-700 text-white px-2.5 sm:px-3 py-2 rounded-lg text-xs sm:text-sm font-medium">
+            <Plus className="w-4 h-4 shrink-0" /> <span className="hidden sm:inline">Add Table</span>
           </button>
         </div>
       </div>
@@ -160,7 +167,7 @@ export default function FloorPlanPage() {
       {loading ? (
         <div className="flex justify-center pt-20"><Spinner size="lg" /></div>
       ) : (
-        <div className="p-6 grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-4">
+        <div className="p-3 sm:p-6 pb-24 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-3 sm:gap-4">
           {filtered.map(table => {
             const tableAlerts = alerts.filter(a => matchesTableNumber(table.table_name, a.table_number))
             const billAlert = tableAlerts.find(a => a.request_type === 'REQUEST_BILL')
@@ -181,6 +188,15 @@ export default function FloorPlanPage() {
                 )}
                 onClick={() => openTable(table, primaryAlert)}
                 onContextMenu={e => handleContextMenu(e, table)}>
+                {/* Touch-friendly options button (replaces right-click on Android/tablets) */}
+                <button
+                  type="button"
+                  onClick={(e) => { e.stopPropagation(); setContextMenu({ table, x: Math.min(e.clientX, window.innerWidth - 210), y: Math.min(e.clientY, window.innerHeight - 240) }) }}
+                  className="absolute top-2 right-2 p-1 rounded-lg bg-black/25 hover:bg-black/45 text-white/80 hover:text-white"
+                  title="Table options"
+                >
+                  <MoreVertical className="w-3.5 h-3.5" />
+                </button>
                 {billAlert && (
                   <div className={clsx(
                     'mb-2 px-2 py-1 rounded-lg text-[11px] font-extrabold text-center shadow animate-pulse',
@@ -233,19 +249,19 @@ export default function FloorPlanPage() {
         </div>
       )}
 
-      {/* Legend */}
-      <div className="fixed bottom-4 left-60 flex gap-4 text-xs">
-        <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2">
-          <div className="w-3 h-3 rounded bg-emerald-500" /><span className="text-slate-300">Available</span>
+      {/* Responsive Legend */}
+      <div className="fixed bottom-3 inset-x-3 sm:inset-x-6 flex flex-wrap items-center justify-center sm:justify-start gap-2 text-[11px] sm:text-xs pointer-events-none safe-bottom">
+        <div className="flex items-center gap-1.5 bg-slate-800/95 border border-slate-700 rounded-lg px-2.5 py-1.5 shadow">
+          <div className="w-2.5 h-2.5 rounded bg-emerald-500" /><span className="text-slate-300">Available</span>
         </div>
-        <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2">
-          <div className="w-3 h-3 rounded bg-red-500" /><span className="text-slate-300">Occupied</span>
+        <div className="flex items-center gap-1.5 bg-slate-800/95 border border-slate-700 rounded-lg px-2.5 py-1.5 shadow">
+          <div className="w-2.5 h-2.5 rounded bg-red-500" /><span className="text-slate-300">Occupied</span>
         </div>
-        <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2">
-          <div className="w-3 h-3 rounded bg-amber-400 animate-pulse" /><span className="text-slate-300">QR Bill / Waiter Call</span>
+        <div className="flex items-center gap-1.5 bg-slate-800/95 border border-slate-700 rounded-lg px-2.5 py-1.5 shadow">
+          <div className="w-2.5 h-2.5 rounded bg-amber-400 animate-pulse" /><span className="text-slate-300">QR Call / Bill</span>
         </div>
-        <div className="bg-slate-800 rounded-lg px-3 py-2 text-slate-300">
-          Right-click for table options
+        <div className="hidden md:block bg-slate-800/95 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-300 shadow">
+          Right-click or tap ⋮ for table options
         </div>
       </div>
 

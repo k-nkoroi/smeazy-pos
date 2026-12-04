@@ -12,8 +12,39 @@ export const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(nav
 
 const SERVER_KEY = 'smeazy-server-url'
 const LEGACY_IP_KEY = 'SMEAZY_PAIRED_IP'   // written by the earlier NetworkPairing.tsx
+const SUPA_CLOUD_KEY = 'smeazy-supabase-cloud'
 const LOCAL_BASE = 'http://127.0.0.1:8000'
 const STARTED_AT = Date.now()
+
+export interface SupabaseCloudConfig {
+  url: string
+  key: string
+  enabled: boolean
+}
+
+export function getSupabaseCloudConfig(): SupabaseCloudConfig | null {
+  try {
+    const raw = localStorage.getItem(SUPA_CLOUD_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed?.url && parsed?.key) return parsed
+  } catch { /* storage unavailable */ }
+  return null
+}
+
+export function setSupabaseCloudConfig(cfg: SupabaseCloudConfig | null) {
+  try {
+    if (cfg && cfg.url && cfg.key) {
+      localStorage.setItem(SUPA_CLOUD_KEY, JSON.stringify({
+        url: cfg.url.trim().replace(/\/+$/, ''),
+        key: cfg.key.trim(),
+        enabled: cfg.enabled,
+      }))
+    } else {
+      localStorage.removeItem(SUPA_CLOUD_KEY)
+    }
+  } catch { /* storage unavailable */ }
+}
 
 export function getServerUrl(): string | null {
   try {
@@ -122,6 +153,7 @@ export const authApi = {
   createRegister:  (d: any) => api.post('/registers', d),
   updateRegister:  (id: string, d: any) => api.put(`/registers/${id}`, d),
   auditLogs:       (params?: any) => api.get('/audit-logs', { params }),
+  exportAuditLogs: (params?: any) => api.get('/audit-logs/export', { params, responseType: 'blob' }),
   getSettings:     ()       => api.get('/settings'),
   paymentConfig:   ()       => api.get('/payment-config'),
   updateSettings:  (d: any) => api.put('/settings', { settings: d }),
@@ -190,6 +222,14 @@ export const ordersApi = {
   reprint: (id: string)     => api.post(`/orders/${id}/reprint`),
 }
 
+export const refundsApi = {
+  list:    (params?: { status?: string; order_id?: string }) => api.get('/pos/refund-requests', { params }),
+  create:  (d: { order_id: string; payment_id?: string; request_type: string; amount: number; refund_method?: string; reason: string; restock_items?: boolean }) =>
+    api.post('/pos/refund-requests', d),
+  approve: (id: string, review_notes?: string) => api.post(`/pos/refund-requests/${id}/approve`, { review_notes }),
+  reject:  (id: string, review_notes?: string) => api.post(`/pos/refund-requests/${id}/reject`, { review_notes }),
+}
+
 export const accommodationApi = {
   listRooms: ()               => api.get('/accommodation/rooms'),
   setReady:  (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/ready`, { notes }),
@@ -214,6 +254,7 @@ export const inventoryApi = {
   listStockTakes:    ()            => api.get('/inventory/stocktakes'),
   startStockTake:    (d: any)      => api.post('/inventory/stocktakes', d),
   getStockTake:      (id: string)  => api.get(`/inventory/stocktakes/${id}`),
+  deleteStockTake:   (id: string)  => api.delete(`/inventory/stocktakes/${id}`),
   completeStockTake: (id: string)  => api.post(`/inventory/stocktakes/${id}/complete`),
   countLine:         (lineId: string, d: any) => api.put(`/inventory/stocktake-lines/${lineId}/count`, d),
   listSuppliers:  ()               => api.get('/inventory/suppliers'),
@@ -244,8 +285,20 @@ export const analyticsApi = {
   categories:       (params?: any) => api.get('/analytics/categories', { params }),
   staff:            (params?: any) => api.get('/analytics/staff', { params }),
   serviceRequests:  (params?: any) => api.get('/analytics/service-requests', { params }),
+  executive:        (params?: any) => api.get('/analytics/executive', { params }),
+  exportExecutive:  (params?: any) => api.get('/analytics/executive/export',  { params, responseType: 'blob' }),
   exportRevenue:    (params?: any) => api.get('/analytics/revenue/export',    { params, responseType: 'blob' }),
   exportProducts:   (params?: any) => api.get('/analytics/products/export',   { params, responseType: 'blob' }),
   exportCategories: (params?: any) => api.get('/analytics/categories/export', { params, responseType: 'blob' }),
   exportStaff:      (params?: any) => api.get('/analytics/staff/export',      { params, responseType: 'blob' }),
+}
+
+export const syncApi = {
+  status:    () => api.get('/sync/status'),
+  test:      (d?: { supabase_url?: string; supabase_key?: string }) => api.post('/sync/test', d ?? {}),
+  push:      () => api.post('/sync/push', {}, { timeout: 120000 }),
+  pull:      () => api.post('/sync/pull', {}, { timeout: 120000 }),
+  full:      () => api.post('/sync/full', {}, { timeout: 180000 }),
+  bootstrap: (d: { supabase_url: string; supabase_key: string; auto_sync?: boolean }) =>
+    api.post('/sync/bootstrap', d, { timeout: 180000 }),
 }

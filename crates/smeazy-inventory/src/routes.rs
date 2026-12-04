@@ -18,7 +18,7 @@ pub fn inventory_routes(svc: Arc<InventoryService>, auth: AuthState) -> Router {
         .route("/inventory/import",                    post(import_csv))
         .route("/inventory/export",                    get(export_csv))
         .route("/inventory/stocktakes",                get(list_stock_takes).post(start_stock_take))
-        .route("/inventory/stocktakes/:id",            get(get_stock_take))
+        .route("/inventory/stocktakes/:id",            get(get_stock_take).delete(delete_stock_take))
         .route("/inventory/stocktakes/:id/complete",   post(complete_stock_take))
         .route("/inventory/stocktake-lines/:id/count", put(count_line))
         .route("/inventory/suppliers",                 get(list_suppliers).post(create_supplier))

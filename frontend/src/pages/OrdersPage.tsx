@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react'
 import { Layout } from '../components/shared/Layout'
 import { Spinner } from '../components/shared/Spinner'
 import { ReceiptModal, type ReceiptModalData } from '../components/shared/ReceiptModal'
-import { authApi, ordersApi, tablesApi } from '../lib/api'
+import { authApi, ordersApi, tablesApi, refundsApi } from '../lib/api'
+import { useAuthStore } from '../hooks/useAuth'
+import { can } from '../lib/permissions'
+import { formatPosDateTime } from '../lib/clock'
 import toast from 'react-hot-toast'
 import {
-  Search, Printer, X, ChevronLeft, ChevronRight, FileText, Clock, CreditCard, User, Receipt,
+  Search, Printer, X, ChevronLeft, ChevronRight, FileText, Clock, CreditCard, User, Receipt, RotateCcw,
 } from 'lucide-react'
 import clsx from 'clsx'
 
@@ -88,6 +91,7 @@ interface OrderFullDetail {
 
 const STATUS_BADGE: Record<string, string> = {
   paid: 'bg-emerald-100 text-emerald-700',
+  refunded: 'bg-rose-100 text-rose-700',
   tab: 'bg-amber-100 text-amber-800',
   partially_paid: 'bg-amber-100 text-amber-800',
   open: 'bg-blue-100 text-blue-700',
@@ -104,6 +108,8 @@ const PAY_STATUS_BADGE: Record<string, string> = {
 }
 
 export default function OrdersPage() {
+  const roles = useAuthStore(s => s.user?.roles)
+  const canRequestRefund = can(roles, 'refund_request')
   const [rows, setRows] = useState<OrderSummaryRow[]>([])
   const [loading, setLoading] = useState(true)
   const [page, setPage] = useState(1)
@@ -129,6 +135,13 @@ export default function OrdersPage() {
   const [detailLoading, setDetailLoading] = useState(false)
   const [reprinting, setReprinting] = useState(false)
   const [receiptData, setReceiptData] = useState<ReceiptModalData | null>(null)
+  const [showRefundModal, setShowRefundModal] = useState(false)
+  const [refundType, setRefundType] = useState<'refund' | 'partial_refund' | 'reversal' | 'void_paid' | 'adjustment'>('refund')
+  const [refundMethod, setRefundMethod] = useState<'cash' | 'mpesa' | 'card' | 'tab_credit'>('cash')
+  const [refundAmount, setRefundAmount] = useState('')
+  const [refundReason, setRefundReason] = useState('')
+  const [refundRestock, setRefundRestock] = useState(false)
+  const [submittingRefund, setSubmittingRefund] = useState(false)
 
   useEffect(() => {
     tablesApi.list().then(r => setTables(r.data.data ?? [])).catch(() => {})
@@ -217,6 +230,42 @@ export default function OrdersPage() {
     }
   }
 
+  function openRefundForOrder() {
+    if (!selectedOrder) return
+    setRefundType('refund')
+    setRefundMethod((selectedOrder.payments?.[0]?.method as any) || 'cash')
+    setRefundAmount(String(selectedOrder.amount_paid > 0 ? selectedOrder.amount_paid : selectedOrder.total_amount))
+    setRefundReason('')
+    setRefundRestock(false)
+    setShowRefundModal(true)
+  }
+
+  async function submitRefundRequest(e: React.FormEvent) {
+    e.preventDefault()
+    if (!selectedOrder) return
+    const amt = parseFloat(refundAmount)
+    if (!Number.isFinite(amt) || amt <= 0) return toast.error('Enter a valid amount')
+    if (refundReason.trim().length < 3) return toast.error('Please enter a reason')
+    setSubmittingRefund(true)
+    try {
+      await refundsApi.create({
+        order_id: selectedOrder.id,
+        request_type: refundType,
+        amount: amt,
+        refund_method: refundMethod,
+        reason: refundReason.trim(),
+        restock_items: refundRestock,
+      })
+      toast.success('Refund / reversal request submitted for Admin authorization')
+      setShowRefundModal(false)
+      openOrderDetail(selectedOrder.id)
+    } catch (err: any) {
+      toast.error(err.response?.data?.error?.message ?? 'Failed to submit refund request')
+    } finally {
+      setSubmittingRefund(false)
+    }
+  }
+
   function clearFilters() {
     setSearch('')
     setStartDate('')
@@ -282,6 +331,7 @@ export default function OrdersPage() {
             <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="input">
               <option value="all">All Order Statuses</option>
               <option value="paid">Paid</option>
+              <option value="refunded">Refunded</option>
               <option value="partially_paid">Partially Paid</option>
               <option value="tab">Customer Tab</option>
               <option value="open">Open</option>
@@ -357,7 +407,7 @@ export default function OrdersPage() {
                         {r.order_number}
                       </td>
                       <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
-                        {new Date(r.opened_at).toLocaleString('en-KE')}
+                        {formatPosDateTime(r.opened_at)}
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-900">
@@ -447,11 +497,20 @@ export default function OrdersPage() {
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Opened {new Date(selectedOrder.opened_at).toLocaleString('en-KE')}
-                    {selectedOrder.closed_at ? ` · Closed ${new Date(selectedOrder.closed_at).toLocaleString('en-KE')}` : ''}
+                    Opened {formatPosDateTime(selectedOrder.opened_at)}
+                    {selectedOrder.closed_at ? ` · Closed ${formatPosDateTime(selectedOrder.closed_at)}` : ''}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {canRequestRefund && !['open', 'voided', 'cancelled'].includes(selectedOrder.status) && selectedOrder.amount_paid > 0 && (
+                    <button
+                      onClick={openRefundForOrder}
+                      className="btn-secondary text-rose-600 border-rose-200 hover:bg-rose-50 text-xs py-2"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      Request Refund
+                    </button>
+                  )}
                   <button
                     onClick={handleReprintReceipt}
                     disabled={reprinting}
@@ -601,11 +660,13 @@ export default function OrdersPage() {
                             <span className="font-semibold uppercase text-slate-800">{p.method}</span>
                             {p.reference && <span className="ml-2 text-xs font-mono text-slate-500">Ref: {p.reference}</span>}
                             <div className="text-xs text-slate-400">
-                              {new Date(p.confirmed_at).toLocaleString('en-KE')}
+                              {formatPosDateTime(p.confirmed_at)}
                               {p.confirmed_by_name ? ` · Taken by ${p.confirmed_by_name}` : ''}
                             </div>
                           </div>
-                          <span className="font-bold text-emerald-700">KES {p.amount.toLocaleString()}</span>
+                          <span className={clsx('font-bold', p.amount < 0 ? 'text-rose-600' : 'text-emerald-700')}>
+                            {p.amount < 0 ? `- KES ${Math.abs(p.amount).toLocaleString()}` : `KES ${p.amount.toLocaleString()}`}
+                          </span>
                         </div>
                       ))}
                     </div>
@@ -626,7 +687,7 @@ export default function OrdersPage() {
                           {ev.details && <p className="text-slate-600 mt-0.5">{ev.details}</p>}
                         </div>
                         <span className="text-slate-400 whitespace-nowrap shrink-0">
-                          {new Date(ev.timestamp).toLocaleString('en-KE')}
+                          {formatPosDateTime(ev.timestamp)}
                         </span>
                       </div>
                     ))}
@@ -641,6 +702,63 @@ export default function OrdersPage() {
       {/* Printable COPY receipt modal */}
       {receiptData && (
         <ReceiptModal data={receiptData} onClose={() => setReceiptData(null)} />
+      )}
+
+      {/* Request Refund / Reversal modal */}
+      {showRefundModal && selectedOrder && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4 print:hidden">
+          <div className="bg-white rounded-2xl w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <h2 className="font-bold text-lg">Request Refund / Reversal</h2>
+              <button onClick={() => setShowRefundModal(false)} className="p-1 rounded-lg hover:bg-slate-100"><X className="w-5 h-5" /></button>
+            </div>
+            <form onSubmit={submitRefundRequest} className="p-5 space-y-4">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                <p className="font-mono font-bold text-slate-900 text-sm">Order {selectedOrder.order_number}</p>
+                <p className="text-slate-600 mt-0.5">Paid: KES {selectedOrder.amount_paid.toLocaleString()} · Total: KES {selectedOrder.total_amount.toLocaleString()}</p>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Type</label>
+                  <select className="input" value={refundType} onChange={e => setRefundType(e.target.value as any)}>
+                    <option value="refund">Full Refund</option>
+                    <option value="partial_refund">Partial Refund</option>
+                    <option value="reversal">Transaction Reversal</option>
+                    <option value="void_paid">Void Paid Order</option>
+                    <option value="adjustment">Adjustment</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">Method</label>
+                  <select className="input" value={refundMethod} onChange={e => setRefundMethod(e.target.value as any)}>
+                    <option value="cash">Cash</option>
+                    <option value="mpesa">M-Pesa</option>
+                    <option value="card">Card</option>
+                    <option value="tab_credit">Tab Credit</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="label">Amount (KES) *</label>
+                <input type="number" step="0.01" min="0.01" className="input" value={refundAmount} onChange={e => setRefundAmount(e.target.value)} />
+              </div>
+              <div>
+                <label className="label">Reason *</label>
+                <textarea className="input min-h-[72px] resize-none" value={refundReason} onChange={e => setRefundReason(e.target.value)} placeholder="Explain why this refund or reversal is needed..." />
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer text-xs text-slate-700">
+                <input type="checkbox" checked={refundRestock} onChange={e => setRefundRestock(e.target.checked)} className="w-4 h-4" />
+                Restock items into inventory once Admin approves
+              </label>
+              <div className="flex gap-2">
+                <button type="submit" disabled={submittingRefund} className="btn-primary flex-1">
+                  {submittingRefund ? <Spinner size="sm" /> : 'Submit for Approval'}
+                </button>
+                <button type="button" onClick={() => setShowRefundModal(false)} className="btn-secondary">Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </Layout>
   )

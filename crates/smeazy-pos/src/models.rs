@@ -10,6 +10,8 @@ pub struct PosOrder {
     pub customer_id: Option<String>,
     pub status: String, pub total_amount: f64, pub discount: f64,
     pub balance_due: f64,
+    #[serde(default)]
+    pub refunded_amount: f64,
     pub notes: Option<String>, pub opened_at: String,
     pub closed_at: Option<String>, pub kitchen_sent_at: Option<String>,
 }
@@ -317,4 +319,69 @@ pub struct MpesaStkResult {
     pub shortcode: String,
     pub status: String,
     pub message: String,
+}
+
+// ── Refund / Transaction Reversal Requests (v3.1.0) ──────────────────────────
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct RefundRequestRow {
+    pub id: String,
+    pub business_id: String,
+    pub order_id: String,
+    pub payment_id: Option<String>,
+    pub request_type: String,
+    pub amount: f64,
+    pub refund_method: String,
+    pub reason: String,
+    pub restock_items: i64,
+    pub status: String,
+    pub requested_by: String,
+    pub requested_by_name: Option<String>,
+    pub requested_at: String,
+    pub reviewed_by: Option<String>,
+    pub reviewed_by_name: Option<String>,
+    pub reviewed_at: Option<String>,
+    pub review_notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefundRequestView {
+    #[serde(flatten)]
+    pub request: RefundRequestRow,
+    pub order_number: String,
+    pub table_name: Option<String>,
+    pub customer_name: Option<String>,
+    pub order_total: f64,
+    pub order_status: String,
+    pub order_refunded_amount: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RefundRequestsListResponse {
+    pub items: Vec<RefundRequestView>,
+    pub pending_count: i64,
+    pub approved_total: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListRefundRequestsQuery {
+    pub status: Option<String>,
+    pub order_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRefundRequestReq {
+    pub order_id: String,
+    pub payment_id: Option<String>,
+    /// 'refund' | 'partial_refund' | 'reversal' | 'void_paid' | 'adjustment'
+    pub request_type: String,
+    pub amount: f64,
+    /// 'cash' | 'mpesa' | 'card' | 'tab_credit'
+    pub refund_method: Option<String>,
+    pub reason: String,
+    pub restock_items: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReviewRefundRequestReq {
+    pub review_notes: Option<String>,
 }

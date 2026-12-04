@@ -7,6 +7,8 @@ import { kitchenApi } from '../lib/api'
 import { useAuthStore } from '../hooks/useAuth'
 import { can } from '../lib/permissions'
 import { Spinner } from '../components/shared/Spinner'
+import { PosClock } from '../components/shared/PosClock'
+import { posTimeAgo, elapsedSecondsSince } from '../lib/clock'
 
 interface KitchenItem {
   id: string; name: string; quantity: number;
@@ -20,10 +22,7 @@ interface KitchenOrder {
 }
 
 function timeAgo(dateStr: string) {
-  const diff = Math.floor((Date.now() - new Date(dateStr).getTime()) / 1000)
-  if (diff < 60) return `${diff}s ago`
-  if (diff < 3600) return `${Math.floor(diff/60)}m ago`
-  return `${Math.floor(diff/3600)}h ago`
+  return posTimeAgo(dateStr)
 }
 
 const STATUS_CARD: Record<string, string> = {
@@ -98,7 +97,8 @@ export default function KitchenPage() {
             <p className="text-slate-400 text-xs">{orders.length} active order{orders.length !== 1 ? 's' : ''} · auto-refresh 8s</p>
           </div>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 flex-wrap justify-end">
+          <PosClock compact showDate={false} />
           {hasDashboard && (
             <button onClick={() => navigate('/dashboard')}
               className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors text-sm font-medium">
@@ -174,7 +174,7 @@ function KitchenCard({ order, onAck, onDispatch }: {
   onDispatch: (itemId: string) => void
 }) {
   const allDispatched = order.items.every(i => i.status === 'dispatched')
-  const elapsed = Math.floor((Date.now() - new Date(order.sent_at).getTime()) / 1000)
+  const elapsed = elapsedSecondsSince(order.sent_at)
   const urgent = elapsed > 600 // 10 min
 
   return (

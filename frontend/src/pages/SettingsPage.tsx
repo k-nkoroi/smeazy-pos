@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi } from 'lucide-react'
+import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi, Clock, RotateCcw, Cloud, UploadCloud, DownloadCloud } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
-import { api, authApi, receiptTemplatesApi, getServerUrl, type ServerInfo } from '../lib/api'
+import { api, authApi, receiptTemplatesApi, syncApi, getServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
 import { Spinner } from '../components/shared/Spinner'
 import { checkForUpdate, installUpdate, relaunchApp, isDesktopApp, type UpdateInfo } from '../lib/updater'
+import { useClockStore, COMMON_TIMEZONES, formatPosDateTime, toDateTimeLocalValue } from '../lib/clock'
 
 const EMPTY_TEMPLATE = {
   name: '', template_type: 'receipt' as 'receipt'|'order_note',
@@ -21,6 +22,17 @@ export default function SettingsPage() {
   const [installing, setInstalling] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null)
+  const [nowTick, setNowTick] = useState(() => new Date())
+  const [customDateTimeInput, setCustomDateTimeInput] = useState('')
+  const syncClockFromSettings = useClockStore(st => st.syncFromSettings)
+  // Supabase full-DB cloud sync state
+  const [syncStatus, setSyncStatus] = useState<any | null>(null)
+  const [syncBusy, setSyncBusy] = useState<'test' | 'push' | 'pull' | 'full' | null>(null)
+
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(new Date()), 1000)
+    return () => clearInterval(t)
+  }, [])
 
   // Receipt / Order Note templates
   const [templates, setTemplates] = useState<any[]>([])
@@ -33,7 +45,14 @@ export default function SettingsPage() {
   async function load() {
     setLoading(true)
     const res = await authApi.getSettings().catch(() => null)
-    if (res) setS(res.data.data ?? {})
+    if (res) {
+      const data = res.data.data ?? {}
+      setS(data)
+      syncClockFromSettings(data)
+      const offsetMin = parseInt(data.clock_offset_minutes ?? '0', 10) || 0
+      const posD = new Date(Date.now() + (data.clock_mode === 'custom' ? offsetMin * 60_000 : 0))
+      setCustomDateTimeInput(toDateTimeLocalValue(posD))
+    }
     setLoading(false)
   }
   async function loadTemplates() {
@@ -42,11 +61,16 @@ export default function SettingsPage() {
     if (res) setTemplates(res.data.data ?? [])
     setTemplatesLoading(false)
   }
+  async function loadSyncStatus() {
+    const res = await syncApi.status().catch(() => null)
+    if (res) setSyncStatus(res.data.data)
+  }
+
   useEffect(() => {
     api.get('/discovery').then(r => setServerInfo(r.data)).catch(() => setServerInfo(null))
   }, [])
 
-  useEffect(() => { load(); loadTemplates() }, [])
+  useEffect(() => { load(); loadTemplates(); loadSyncStatus() }, [])
 
   const receiptTemplates = templates.filter(t => t.template_type === 'receipt')
   const orderNoteTemplates = templates.filter(t => t.template_type === 'order_note')
@@ -98,10 +122,80 @@ export default function SettingsPage() {
     setSaving(true)
     try {
       await authApi.updateSettings(s)
+      syncClockFromSettings(s)
+      if (s.supabase_url && (s.supabase_anon_key || s.supabase_service_key)) {
+        setSupabaseCloudConfig({
+          url: s.supabase_url,
+          key: s.supabase_anon_key || s.supabase_service_key,
+          enabled: s.supabase_auto_sync === 'true',
+        })
+      }
+      loadSyncStatus()
       toast.success('Settings saved')
     } catch (e: any) {
       toast.error(e.response?.data?.error?.message ?? 'Failed to save')
     } finally { setSaving(false) }
+  }
+
+  async function handleTestSupabase() {
+    setSyncBusy('test')
+    try {
+      const res = await syncApi.test({
+        supabase_url: s.supabase_url,
+        supabase_key: s.supabase_service_key || s.supabase_anon_key,
+      })
+      const d = res.data.data
+      toast.success(`Connected to Supabase! (${d.remote_businesses} business(es) found)`)
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? 'Supabase connection failed')
+    } finally { setSyncBusy(null) }
+  }
+
+  async function handleRunSync(mode: 'push' | 'pull' | 'full') {
+    setSyncBusy(mode)
+    try {
+      // Persist credentials first so backend uses latest inputs
+      if (s.supabase_url && (s.supabase_anon_key || s.supabase_service_key)) {
+        await authApi.updateSettings(s)
+        setSupabaseCloudConfig({
+          url: s.supabase_url,
+          key: s.supabase_anon_key || s.supabase_service_key,
+          enabled: s.supabase_auto_sync === 'true',
+        })
+      }
+      if (mode === 'push') {
+        const res = await syncApi.push()
+        const d = res.data.data
+        if (d.errors?.length) toast.error(`Push finished with ${d.errors.length} error(s): ${d.errors[0]}`)
+        else toast.success(`Pushed ${d.total_rows.toLocaleString()} rows across ${d.tables_synced} tables to Supabase`)
+      } else if (mode === 'pull') {
+        const res = await syncApi.pull()
+        const d = res.data.data
+        if (d.errors?.length) toast.error(`Pull finished with ${d.errors.length} error(s): ${d.errors[0]}`)
+        else toast.success(`Pulled ${d.total_rows.toLocaleString()} rows across ${d.tables_synced} tables from Supabase`)
+      } else {
+        const res = await syncApi.full()
+        const d = res.data.data
+        toast.success(`Full sync complete · Pushed ${d.push?.total_rows ?? 0} · Pulled ${d.pull?.total_rows ?? 0} rows`)
+      }
+      loadSyncStatus()
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? `Supabase ${mode} failed`)
+    } finally { setSyncBusy(null) }
+  }
+
+  function applyCustomDateTime(val: string) {
+    setCustomDateTimeInput(val)
+    if (!val) return
+    const target = new Date(val)
+    if (Number.isNaN(target.getTime())) return
+    const diffMin = Math.round((target.getTime() - Date.now()) / 60_000)
+    setS(p => ({ ...p, clock_mode: 'custom', clock_offset_minutes: String(diffMin) }))
+  }
+
+  function resetClockToSystem() {
+    setS(p => ({ ...p, clock_mode: 'system', clock_offset_minutes: '0', clock_timezone: 'system' }))
+    setCustomDateTimeInput(toDateTimeLocalValue(new Date()))
   }
 
   async function handleCheckForUpdate() {
@@ -142,13 +236,126 @@ export default function SettingsPage() {
       </div>
 
       <div className="space-y-6 max-w-2xl">
+        {/* POS Clock & Time */}
+        <div id="clock" className="card p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div className="flex items-center gap-2">
+              <Clock className="w-5 h-5 text-brand-600" />
+              <h2 className="font-semibold text-lg">POS Clock &amp; Time</h2>
+            </div>
+            {(s.clock_mode === 'custom' || (s.clock_timezone && s.clock_timezone !== 'system')) && (
+              <button type="button" onClick={resetClockToSystem} className="btn-secondary py-1.5 px-3 text-xs">
+                <RotateCcw className="w-3.5 h-3.5" /> Match System Clock
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+              <p className="text-[11px] uppercase tracking-wide font-semibold text-slate-400">System Clock</p>
+              <p className="font-mono font-bold text-slate-800 text-sm mt-1">
+                {nowTick.toLocaleString('en-KE', { year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: s.clock_24h !== 'true' })}
+              </p>
+            </div>
+            <div className={clsx('rounded-xl border p-3', s.clock_mode === 'custom' ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200')}>
+              <p className="text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+                Active POS Clock {s.clock_mode === 'custom' ? '(Custom)' : '(Synced)'}
+              </p>
+              <p className="font-mono font-bold text-slate-900 text-sm mt-1">
+                {formatPosDateTime(nowTick, { showSeconds: true }, {
+                  mode: s.clock_mode === 'custom' ? 'custom' : 'system',
+                  offsetMinutes: parseInt(s.clock_offset_minutes ?? '0', 10) || 0,
+                  timezone: s.clock_timezone || 'system',
+                  hour24: s.clock_24h === 'true',
+                  setClockConfig: () => {},
+                  syncFromSettings: () => {},
+                  resetToSystem: () => {},
+                })}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="label">Clock Source</label>
+              <select
+                className="input"
+                value={s.clock_mode ?? 'system'}
+                onChange={e => {
+                  const next = e.target.value
+                  set('clock_mode', next)
+                  if (next === 'system') {
+                    set('clock_offset_minutes', '0')
+                    setCustomDateTimeInput(toDateTimeLocalValue(new Date()))
+                  } else if (!customDateTimeInput) {
+                    setCustomDateTimeInput(toDateTimeLocalValue(new Date()))
+                  }
+                }}
+              >
+                <option value="system">Match Device System Clock (Recommended)</option>
+                <option value="custom">Custom POS Date &amp; Time</option>
+              </select>
+            </div>
+            <div>
+              <label className="label">Timezone</label>
+              <select className="input" value={s.clock_timezone ?? 'system'} onChange={e => set('clock_timezone', e.target.value)}>
+                {COMMON_TIMEZONES.map(tz => (
+                  <option key={tz.value} value={tz.value}>{tz.label}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {s.clock_mode === 'custom' && (
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 rounded-xl bg-amber-50/70 border border-amber-200">
+              <div>
+                <label className="label">Set POS Date &amp; Time</label>
+                <input
+                  type="datetime-local"
+                  className="input"
+                  value={customDateTimeInput}
+                  onChange={e => applyCustomDateTime(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="label">Offset from System Clock (minutes)</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={s.clock_offset_minutes ?? '0'}
+                  onChange={e => {
+                    const mins = parseInt(e.target.value || '0', 10) || 0
+                    set('clock_offset_minutes', String(mins))
+                    setCustomDateTimeInput(toDateTimeLocalValue(new Date(Date.now() + mins * 60_000)))
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="mt-4 flex items-center justify-between">
+            <label className="flex items-center gap-2 cursor-pointer text-sm text-slate-700">
+              <input
+                type="checkbox"
+                className="w-4 h-4"
+                checked={s.clock_24h === 'true'}
+                onChange={e => set('clock_24h', e.target.checked ? 'true' : 'false')}
+              />
+              Use 24-hour clock format (e.g. 22:30 instead of 10:30 PM)
+            </label>
+          </div>
+          <p className="text-xs text-slate-400 mt-2">
+            Controls the live POS clock, receipt timestamps, kitchen order timers, and audit log display. Save Settings below to apply across all connected terminals.
+          </p>
+        </div>
+
         {/* VAT */}
         <div className="card p-6">
           <div className="flex items-center gap-2 mb-4">
             <Percent className="w-5 h-5 text-brand-600" />
             <h2 className="font-semibold text-lg">VAT</h2>
           </div>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="label">VAT Rate (%)</label>
               <input type="number" className="input" value={s.vat_rate ?? '16'} onChange={e => set('vat_rate', e.target.value)} min="0" max="100" step="0.1" />
@@ -184,7 +391,7 @@ export default function SettingsPage() {
           <p className="text-xs text-slate-500 mb-4">
             Connect an existing Paybill to accept M-Pesa via STK push at checkout. When disabled, cashiers enter the confirmation code manually (default).
           </p>
-          <div className={clsx('grid grid-cols-2 gap-4', !darajaOn && 'opacity-50 pointer-events-none')}>
+          <div className={clsx('grid grid-cols-1 sm:grid-cols-2 gap-4', !darajaOn && 'opacity-50 pointer-events-none')}>
             <div>
               <label className="label">Paybill / Shortcode</label>
               <input className="input" value={s.daraja_shortcode ?? ''} onChange={e => set('daraja_shortcode', e.target.value)} placeholder="e.g. 174379" />
@@ -263,6 +470,114 @@ export default function SettingsPage() {
           )}
         </div>
 
+        {/* Supabase Cloud Sync (Full Database Mirror + Cross-Platform Remote Login) */}
+        <div className="card p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <Cloud className="w-5 h-5 text-cyan-600" />
+              <h2 className="font-semibold text-lg">Supabase Cloud Database Sync</h2>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <span className="text-xs font-medium text-slate-500">Auto-Sync {s.supabase_auto_sync === 'true' ? 'On' : 'Off'}</span>
+              <button
+                type="button"
+                onClick={() => set('supabase_auto_sync', s.supabase_auto_sync === 'true' ? 'false' : 'true')}
+                className={clsx('w-11 h-6 rounded-full transition-colors relative', s.supabase_auto_sync === 'true' ? 'bg-cyan-600' : 'bg-slate-300')}
+              >
+                <span className="absolute top-0.5 w-5 h-5 bg-white rounded-full transition-all" style={{ left: s.supabase_auto_sync === 'true' ? '22px' : '2px' }} />
+              </button>
+            </label>
+          </div>
+          <p className="text-xs text-slate-500 mb-4">
+            Sync your entire SQLite database ({syncStatus?.tables_count ?? 34} tables: users, roles, orders, payments, refunds, inventory, stock takes, audit logs, and settings) to Supabase PostgreSQL so remote Windows, Android, or Web devices can sign in from anywhere via <strong>Connect via Supabase Cloud</strong> (in addition to local Wi-Fi pairing). Run <code className="bg-slate-100 px-1 py-0.5 rounded">supabase/full_schema.sql</code> in your Supabase SQL Editor first.
+          </p>
+
+          <div className="space-y-3">
+            <div>
+              <label className="label">Supabase Project URL</label>
+              <input
+                className="input"
+                value={s.supabase_url ?? ''}
+                onChange={e => set('supabase_url', e.target.value)}
+                placeholder="https://your-project-ref.supabase.co"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="label">Anon / Publishable Key</label>
+                <input
+                  type="password"
+                  className="input"
+                  value={s.supabase_anon_key ?? ''}
+                  onChange={e => set('supabase_anon_key', e.target.value)}
+                  placeholder="eyJhbGciOi..."
+                />
+              </div>
+              <div>
+                <label className="label">Service Role Key (optional)</label>
+                <input
+                  type="password"
+                  className="input"
+                  value={s.supabase_service_key ?? ''}
+                  onChange={e => set('supabase_service_key', e.target.value)}
+                  placeholder="Optional — bypasses strict RLS"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="label">Auto-Sync Interval (seconds)</label>
+                <input
+                  type="number"
+                  min="15"
+                  max="3600"
+                  className="input"
+                  value={s.supabase_sync_interval_secs ?? '60'}
+                  onChange={e => set('supabase_sync_interval_secs', e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col justify-end">
+                <button
+                  type="button"
+                  onClick={handleTestSupabase}
+                  disabled={syncBusy !== null}
+                  className="btn-secondary w-full"
+                >
+                  {syncBusy === 'test' ? <Spinner size="sm" /> : <CheckCircle2 className="w-4 h-4 text-cyan-600" />}
+                  Test Supabase Connection
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button type="button" onClick={() => handleRunSync('full')} disabled={syncBusy !== null} className="btn-primary bg-cyan-600 hover:bg-cyan-700 text-xs sm:text-sm">
+              {syncBusy === 'full' ? <Spinner size="sm" /> : <RefreshCw className="w-4 h-4" />}
+              Full Bidirectional Sync
+            </button>
+            <button type="button" onClick={() => handleRunSync('push')} disabled={syncBusy !== null} className="btn-secondary text-xs sm:text-sm">
+              {syncBusy === 'push' ? <Spinner size="sm" /> : <UploadCloud className="w-4 h-4" />}
+              Push Local → Cloud
+            </button>
+            <button type="button" onClick={() => handleRunSync('pull')} disabled={syncBusy !== null} className="btn-secondary text-xs sm:text-sm">
+              {syncBusy === 'pull' ? <Spinner size="sm" /> : <DownloadCloud className="w-4 h-4" />}
+              Pull Cloud → Local
+            </button>
+          </div>
+
+          {syncStatus && (
+            <div className="mt-4 rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600 space-y-1">
+              <div className="flex flex-wrap justify-between gap-2">
+                <span>Last Push: <strong>{syncStatus.last_push_at ? formatPosDateTime(syncStatus.last_push_at) : 'Never'}</strong> ({syncStatus.last_push_rows ?? 0} rows)</span>
+                <span>Last Pull: <strong>{syncStatus.last_pull_at ? formatPosDateTime(syncStatus.last_pull_at) : 'Never'}</strong> ({syncStatus.last_pull_rows ?? 0} rows)</span>
+              </div>
+              {syncStatus.last_error && (
+                <p className="text-rose-600 font-medium">Last sync warning: {syncStatus.last_error}</p>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Connect other devices (Network Pairing) */}
         {(
           <div className="card p-6">
@@ -304,7 +619,7 @@ export default function SettingsPage() {
             <p className="text-sm text-slate-500">Updates are only available in the installed desktop app.</p>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-4 mb-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
                 <div>
                   <label className="label">GitHub owner</label>
                   <input className="input" value={s.update_repo_owner ?? 'k-nkoroi'} onChange={e => set('update_repo_owner', e.target.value)} placeholder="e.g. k-nkoroi" />

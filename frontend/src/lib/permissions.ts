@@ -1,19 +1,19 @@
-// Central role → permission mapping for SMEazy POS.
+// Central role → permission mapping for SMEazy POS (v3.1.0).
 // A staff member can hold multiple roles and inherits the union of their permissions.
 
 export type Role =
-  | 'entrepreneur'      // business owner — everything
-  | 'admin_staff'       // full management
-  | 'executive_staff'   // shift manager — POS + reports + discounts, no staff mgmt
-  | 'cashier'           // POS + analytics (Sales & Inventory dept)
-  | 'storekeeper'       // inventory only (Sales & Inventory dept)
-  | 'operational_staff' // Waitstaff — POS floor only
-  | 'guest_contractor'  // profile only
+  | 'entrepreneur'      // Business Owner — EVERYTHING (Executive Insights + all Admin/Operational views)
+  | 'admin_staff'       // Admin — all operational & management views + refund authorization (NO Executive-only views)
+  | 'executive_staff'   // Executive — Executive Insights & Reports dashboard ONLY (no operational clutter)
+  | 'cashier'           // Operational dashboard + POS + can request refunds/reversals (cannot approve)
+  | 'storekeeper'       // Inventory & Accommodation only
+  | 'operational_staff' // Waitstaff — POS floor & Kitchen only
+  | 'guest_contractor'  // Profile only
 
 export const ROLE_LABELS: Record<string, string> = {
   entrepreneur:      'Owner',
   admin_staff:       'Admin Staff',
-  executive_staff:   'Executive Staff',
+  executive_staff:   'Executive',
   cashier:           'Cashier',
   storekeeper:       'Storekeeper',
   operational_staff: 'Waitstaff',
@@ -22,29 +22,46 @@ export const ROLE_LABELS: Record<string, string> = {
 
 // Which capabilities each role grants.
 export type Capability =
-  | 'dashboard'   // can see the dashboard shell + nav to it
-  | 'pos'         // floor plan + order screen
-  | 'kitchen'     // kitchen display
-  | 'inventory'   // inventory management (view; editing gated separately)
-  | 'inventory_edit' // create/edit/import/export/adjust inventory (admin+manager)
-  | 'analytics'   // analytics/reports
-  | 'staff_analytics' // staff performance reports (admin+manager)
-  | 'staff'       // staff management
-  | 'registers'   // register management
-  | 'logs'        // audit log view (admin/owner only)
-  | 'settings'    // business settings
-  | 'accommodation' // Room status board (view for all dashboard roles; manual Ready action gated server-side to Storekeeper+)
-  | 'customers'   // Customer directory + tab (partial-payment) settlement
-  | 'orders'      // Orders history, order detail, and receipt reprint
+  | 'executive_dashboard' // Reserved for Executives & Owner (Admin excluded)
+  | 'dashboard'           // Operational dashboard shell
+  | 'pos'                 // Floor plan + order screen
+  | 'kitchen'             // Kitchen display
+  | 'inventory'           // Inventory management (view; editing gated separately)
+  | 'inventory_edit'      // Create/edit/import/export/adjust inventory
+  | 'analytics'           // Operational analytics/reports
+  | 'staff_analytics'     // Staff performance reports
+  | 'staff'               // Staff management
+  | 'registers'           // Register management
+  | 'logs'                // Audit log view & export
+  | 'settings'            // Business settings (clock, VAT, Supabase, receipts)
+  | 'accommodation'       // Room status board
+  | 'customers'           // Customer directory + tab settlement
+  | 'orders'              // Orders history, detail, receipt reprint
+  | 'refund_request'      // Cashier & up (except Executives): request refunds / reversals
+  | 'refund_approve'      // Admin & Owner only: authorize / reject refund requests
 
 const ROLE_CAPS: Record<string, Capability[]> = {
-  entrepreneur:      ['dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics','staff','registers','logs','settings','accommodation','customers','orders'],
-  admin_staff:       ['dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics','staff','registers','logs','settings','accommodation','customers','orders'],
-  executive_staff:   ['dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit','accommodation','customers','orders'],
-  // Cashiers were given full dashboard access in 2.6.2 (per operator request):
-  // every operation an admin/manager can perform. The matching server-side gate
-  // change (cashier counts as manager) is in smeazy-common roles.
-  cashier:           ['dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit','registers','staff','logs','settings','accommodation','customers','orders'],
+  entrepreneur: [
+    'executive_dashboard',
+    'dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics',
+    'staff','registers','logs','settings','accommodation','customers','orders',
+    'refund_request','refund_approve',
+  ],
+  admin_staff: [
+    // All operational & management views, EXCLUDING executive_dashboard
+    'dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics',
+    'staff','registers','logs','settings','accommodation','customers','orders',
+    'refund_request','refund_approve',
+  ],
+  executive_staff: [
+    // Deep Executive Insights & Reports ONLY — no operational views
+    'executive_dashboard',
+  ],
+  cashier: [
+    'dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit',
+    'registers','staff','logs','settings','accommodation','customers','orders',
+    'refund_request',
+  ],
   storekeeper:       ['dashboard','inventory','inventory_edit','accommodation'],
   operational_staff: ['pos','kitchen'],          // NO dashboard
   guest_contractor:  [],                         // profile only
@@ -69,9 +86,25 @@ export function isWaitstaffOnly(roles: string[] | undefined): boolean {
   return r.length > 0 && r.every(x => x === 'operational_staff')
 }
 
+/** True if the user's ONLY role is Executive (executive_staff). */
+export function isExecutiveOnly(roles: string[] | undefined): boolean {
+  const r = (roles ?? []).filter(Boolean)
+  return r.length > 0 && r.every(x => x === 'executive_staff')
+}
+
+/** Default landing route after login for a user's roles. */
+export function defaultHomeForRoles(roles: string[] | undefined): string {
+  if (isExecutiveOnly(roles)) return '/executive'
+  if (isWaitstaffOnly(roles)) return '/floor'
+  if (can(roles, 'dashboard')) return '/dashboard'
+  if (can(roles, 'executive_dashboard')) return '/executive'
+  if (can(roles, 'pos')) return '/floor'
+  return '/profile'
+}
+
 /** True if the user has any dashboard-capable role (so a "Go to Dashboard" button should show). */
 export function hasDashboardAccess(roles: string[] | undefined): boolean {
-  return can(roles, 'dashboard')
+  return can(roles, 'dashboard') || can(roles, 'executive_dashboard')
 }
 
 /** Departments used to tag inventory categories and scope registers. */

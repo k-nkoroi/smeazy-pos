@@ -7,6 +7,8 @@ import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi } from
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
+import { PosClock } from '../components/shared/PosClock'
+import { useClockStore, getPosNow, formatPosDateTime, formatPosTime } from '../lib/clock'
 
 interface OrderItem {
   id: string; name: string; quantity: number; unit_price: number; discount: number; status: string; item_id?: string
@@ -42,6 +44,7 @@ export default function PosOrderPage() {
   const [activeCategory, setActiveCategory] = useState('All')
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<'order' | 'checkout'>('order')
+  const [mobilePane, setMobilePane] = useState<'menu' | 'bill'>('menu')
   const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([{ method: 'cash', amount: '', confirmed: false, reference: '' }])
   const [cartDiscount, setCartDiscount] = useState('')
   const [processingPayment, setProcessingPayment] = useState(false)
@@ -74,7 +77,7 @@ export default function PosOrderPage() {
   const [stkPhoneInput, setStkPhoneInput] = useState('')
   const [sendingStk, setSendingStk] = useState(false)
   const handledActionRef = useRef<string | null>(null)
-  const canAuthorizeDirector = (user?.roles ?? []).some(r => ['entrepreneur', 'admin_staff', 'executive_staff', 'cashier'].includes(r))
+  const canAuthorizeDirector = (user?.roles ?? []).some(r => ['entrepreneur', 'admin_staff', 'cashier'].includes(r))
 
   const reload = useCallback(async () => {
     if (!orderId) return
@@ -87,7 +90,12 @@ export default function PosOrderPage() {
     inventoryApi.listCategories().then(r => setCategories([{ id: 'All', name: 'All' }, ...(r.data.data ?? [])]))
     inventoryApi.listItems(undefined, 'product').then(r => setProducts(r.data.data ?? []))
     authApi.listStaffPos().then(r => setStaffList(r.data.data ?? [])).catch(() => { })
-    authApi.paymentConfig().then(r => { const d = r.data.data; setDarajaEnabled(!!d.daraja_enabled); setDarajaShortcode(d.daraja_shortcode || '') }).catch(() => { })
+    authApi.paymentConfig().then(r => {
+      const d = r.data.data
+      setDarajaEnabled(!!d.daraja_enabled)
+      setDarajaShortcode(d.daraja_shortcode || '')
+      useClockStore.getState().syncFromSettings(d)
+    }).catch(() => { })
     receiptTemplatesApi.list('receipt').then(r => { const list = r.data.data ?? []; setReceiptTemplate(list.find((t: any) => t.is_default) ?? list[0] ?? null) }).catch(() => { })
     receiptTemplatesApi.list('order_note').then(r => { const list = r.data.data ?? []; setOrderNoteTemplate(list.find((t: any) => t.is_default) ?? list[0] ?? null) }).catch(() => { })
   }, [reload])
@@ -117,7 +125,7 @@ export default function PosOrderPage() {
           table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name,
           payments: [], change_due: 0, balance_due: 0, status: 'unpaid',
           total_discount: Math.max(0, grossList - total),
-          paid_at: new Date(),
+          paid_at: getPosNow(),
         })
       }
     } else if (action === 'checkout_mpesa') {
@@ -260,7 +268,7 @@ export default function PosOrderPage() {
         allow_partial: canOpenTab ? true : undefined,
       })
       setReceipt({
-        ...res.data.data, items: [...items], table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name, paid_at: new Date(), directorRate,
+        ...res.data.data, items: [...items], table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name, paid_at: getPosNow(), directorRate,
         total_discount: Math.max(0, items.reduce((s, it) => s + it.unit_price * it.quantity, 0) - (res.data.data.total ?? 0))
       })
     } catch (err: any) { toast.error(err.response?.data?.error?.message ?? 'Payment failed') }
@@ -302,7 +310,7 @@ export default function PosOrderPage() {
       table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name,
       payments: [], change_due: 0, balance_due: 0, status: 'unpaid',
       total_discount: Math.max(0, grossList - t),
-      paid_at: new Date(),
+      paid_at: getPosNow(),
     })
   }
 
@@ -311,40 +319,57 @@ export default function PosOrderPage() {
 
   return (
     <div className="h-screen bg-slate-900 flex flex-col overflow-hidden">
-      <div className="bg-slate-800 border-b border-slate-700 px-4 py-3 flex items-center gap-4 shrink-0 print:hidden">
-        <button onClick={() => navigate('/floor')} className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-700"><ArrowLeft className="w-5 h-5" /></button>
-        <div className="flex items-center gap-3 text-sm flex-1 min-w-0">
-          <span className="font-bold text-white text-lg">{order.table_name ?? 'Takeaway'}</span>
-          <span className="text-slate-400">|</span>
-          <span className="text-slate-300">👥 {order.guest_count}</span>
-          <span className="text-slate-400">|</span>
-          <button onClick={() => setShowWaitstaffModal(true)} className="flex items-center gap-1.5 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors">
-            <Users className="w-3.5 h-3.5 text-slate-400" /><span>{order.waitstaff_name ?? 'Assign staff'}</span>
+      <div className="bg-slate-800 border-b border-slate-700 px-3 sm:px-4 py-2.5 flex flex-wrap items-center gap-2 sm:gap-3 shrink-0 safe-top print:hidden">
+        <button onClick={() => navigate('/floor')} className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-700 shrink-0"><ArrowLeft className="w-5 h-5" /></button>
+        <div className="flex items-center gap-1.5 sm:gap-2.5 text-xs sm:text-sm flex-1 min-w-0 overflow-x-auto">
+          <span className="font-bold text-white text-base sm:text-lg whitespace-nowrap">{order.table_name ?? 'Takeaway'}</span>
+          <span className="text-slate-600 hidden sm:inline">|</span>
+          <span className="text-slate-300 whitespace-nowrap">👥 {order.guest_count}</span>
+          <button onClick={() => setShowWaitstaffModal(true)} className="flex items-center gap-1 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors whitespace-nowrap">
+            <Users className="w-3.5 h-3.5 text-slate-400 shrink-0" /><span>{order.waitstaff_name ?? 'Staff'}</span>
           </button>
-          <span className="text-slate-400">|</span>
-          <button onClick={() => { setShowCustomerModal(true); setCustomerQuery(order.customer_name ?? ''); setCustomerPhone(order.customer_phone ?? '') }} className="flex items-center gap-1.5 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors">
-            <UserPlus className="w-3.5 h-3.5 text-slate-400" /><span>{order.customer_name ?? 'Add customer'}</span>
+          <button onClick={() => { setShowCustomerModal(true); setCustomerQuery(order.customer_name ?? ''); setCustomerPhone(order.customer_phone ?? '') }} className="flex items-center gap-1 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors whitespace-nowrap">
+            <UserPlus className="w-3.5 h-3.5 text-slate-400 shrink-0" /><span>{order.customer_name ?? 'Customer'}</span>
           </button>
-          <span className="text-slate-400">|</span>
-          <button onClick={() => setShowOrderNote(true)} className="flex items-center gap-1.5 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors" title="Print an internal kitchen/floor tracking ticket">
-            <ClipboardList className="w-3.5 h-3.5 text-slate-400" /><span>Order Note</span>
+          <button onClick={() => setShowOrderNote(true)} className="flex items-center gap-1 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors whitespace-nowrap" title="Print an internal kitchen/floor tracking ticket">
+            <ClipboardList className="w-3.5 h-3.5 text-slate-400 shrink-0" /><span className="hidden md:inline">Order Note</span>
           </button>
-          <span className="text-slate-400">|</span>
-          <button onClick={openBill} className="flex items-center gap-1.5 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors" title="Print a pre-payment bill for the customer (order stays open)">
-            <Printer className="w-3.5 h-3.5 text-slate-400" /><span>Print Bill</span>
+          <button onClick={openBill} className="flex items-center gap-1 text-slate-300 hover:text-white hover:bg-slate-700 px-2 py-1 rounded-lg transition-colors whitespace-nowrap" title="Print a pre-payment bill for the customer (order stays open)">
+            <Printer className="w-3.5 h-3.5 text-slate-400 shrink-0" /><span className="hidden md:inline">Print Bill</span>
           </button>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end w-full sm:w-auto">
+          <PosClock compact showDate={false} />
           <TableAlertsWidget />
-          <button onClick={() => setTab('order')} className={clsx('px-4 py-2 rounded-lg text-sm font-medium', tab === 'order' ? 'bg-brand-600 text-white' : 'text-slate-400 hover:bg-slate-700 hover:text-white')}>Order</button>
-          <button onClick={() => setTab('checkout')} className={clsx('px-4 py-2 rounded-lg text-sm font-medium', tab === 'checkout' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:bg-slate-700 hover:text-white')}>Checkout · KES {total.toLocaleString()}</button>
+          <button onClick={() => setTab('order')} className={clsx('px-3 py-1.5 sm:px-4 sm:py-2 rounded-lg text-xs sm:text-sm font-medium', tab === 'order' ? 'bg-brand-600 text-white' : 'text-slate-400 hover:bg-slate-700 hover:text-white')}>Order</button>
+          <button onClick={() => setTab('checkout')} className={clsx('px-3 py-1.5 sm:px-4 sm:py-2 rounded-lg text-xs sm:text-sm font-medium', tab === 'checkout' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:bg-slate-700 hover:text-white')}>Checkout · KES {total.toLocaleString()}</button>
         </div>
       </div>
+
+      {/* Mobile Menu / Bill pane switcher (visible on phones & small tablets < lg) */}
+      {tab === 'order' && (
+        <div className="lg:hidden bg-slate-800/90 border-b border-slate-700 px-3 py-2 flex gap-2 shrink-0 print:hidden">
+          <button
+            type="button"
+            onClick={() => setMobilePane('menu')}
+            className={clsx('flex-1 py-2 rounded-lg text-xs font-bold transition-colors', mobilePane === 'menu' ? 'bg-brand-600 text-white' : 'bg-slate-700 text-slate-300')}
+          >
+            Menu ({filteredProducts.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobilePane('bill')}
+            className={clsx('flex-1 py-2 rounded-lg text-xs font-bold transition-colors', mobilePane === 'bill' ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-slate-300')}
+          >
+            Bill ({items.length}) · KES {total.toLocaleString()}
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-1 overflow-hidden print:hidden">
         {tab === 'order' ? (
           <>
-            <div className="flex flex-col w-3/5 border-r border-slate-700 overflow-hidden">
+            <div className={clsx('flex-col w-full lg:w-3/5 lg:border-r border-slate-700 overflow-hidden', mobilePane === 'menu' ? 'flex' : 'hidden lg:flex')}>
               <div className="p-3 border-b border-slate-700">
                 <div className="relative">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
@@ -360,7 +385,7 @@ export default function PosOrderPage() {
                       activeCategory === (cat.id === 'All' ? 'All' : cat.name) ? 'bg-brand-600 text-white' : 'text-slate-400 hover:bg-slate-700 hover:text-white')}>{cat.name}</button>
                 ))}
               </div>
-              <div className="flex-1 overflow-y-auto p-3 grid grid-cols-3 sm:grid-cols-4 gap-2 content-start">
+              <div className="flex-1 overflow-y-auto p-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 content-start">
                 {filteredProducts.map((product: any) => (
                   <button key={product.id} onClick={() => addProduct(product)}
                     className="bg-slate-800 border border-slate-600 rounded-xl p-3 hover:border-brand-500 hover:bg-slate-700 transition-all text-left active:scale-95">
@@ -372,11 +397,11 @@ export default function PosOrderPage() {
                     {product.quantity_on_hand > 0 && <p className="text-slate-500 text-xs">{product.quantity_on_hand} in stock</p>}
                   </button>
                 ))}
-                {filteredProducts.length === 0 && <div className="col-span-4 text-center py-12 text-slate-500">No products found</div>}
+                {filteredProducts.length === 0 && <div className="col-span-full text-center py-12 text-slate-500">No products found</div>}
               </div>
             </div>
 
-            <div className="w-2/5 flex flex-col bg-slate-800 overflow-hidden">
+            <div className={clsx('w-full lg:w-2/5 flex-col bg-slate-800 overflow-hidden', mobilePane === 'bill' ? 'flex' : 'hidden lg:flex')}>
               <div className="p-3 border-b border-slate-700 shrink-0">
                 <p className="text-slate-400 text-xs font-medium uppercase tracking-wide">Active Order · {items.length} item{items.length !== 1 ? 's' : ''}</p>
               </div>
@@ -455,7 +480,7 @@ export default function PosOrderPage() {
             </div>
           </>
         ) : (
-          <div className="flex-1 flex overflow-auto p-6 gap-6">
+          <div className="flex-1 flex flex-col lg:flex-row overflow-auto p-3 sm:p-6 gap-4 sm:gap-6 safe-bottom">
             <div className="flex-1 min-w-0">
               <h2 className="text-white font-bold text-xl mb-1">Checkout</h2>
               <p className="text-slate-400 text-sm mb-6">Confirm payment for {order.table_name ?? 'Takeaway'}</p>
@@ -578,7 +603,7 @@ export default function PosOrderPage() {
                 )
               )}
             </div>
-            <div className="w-72 shrink-0 flex flex-col">
+            <div className="w-full lg:w-80 shrink-0 flex flex-col">
               <h3 className="text-white font-semibold mb-3">Order summary</h3>
               <div className="bg-slate-800 rounded-xl divide-y divide-slate-700 mb-4 max-h-64 overflow-y-auto">
                 {items.map(item => (
@@ -670,7 +695,7 @@ export default function PosOrderPage() {
               {(receiptTemplate?.show_logo ?? true) && business?.logo_url && <img src={business.logo_url} alt="" className="w-16 h-16 object-contain mx-auto mb-2" />}
               <h2 className="font-black text-lg">{business?.name ?? 'SMEazy POS'}</h2>
               {receiptTemplate?.header_text && <p className="receipt-sub mt-1 whitespace-pre-wrap">{receiptTemplate.header_text}</p>}
-              <p className="receipt-sub mt-1">{receipt.paid_at.toLocaleString('en-KE')}</p>
+              <p className="receipt-sub mt-1">{formatPosDateTime(receipt.paid_at)}</p>
               <p className="receipt-sub">{receipt.table_name ?? 'Takeaway'}{receipt.waitstaff_name ? ` · Served by ${receipt.waitstaff_name}` : ''}</p>
             </div>
             <div className={clsx('p-6 space-y-1.5 border-b border-dashed border-slate-300', templateClasses(receiptTemplate))}>
@@ -735,7 +760,7 @@ export default function PosOrderPage() {
               <p className="receipt-sub uppercase tracking-wide font-sans">{orderNoteTemplate?.header_text || 'Internal — Not a Receipt'}</p>
               <h2 className="font-black">Order #{(order.id ?? '').slice(-6).toUpperCase()}</h2>
               <p className="receipt-sub mt-0.5">{order.table_name ?? 'Takeaway'}{order.waitstaff_name ? ` · ${order.waitstaff_name}` : ''}</p>
-              <p className="receipt-sub">{new Date(order.opened_at).toLocaleString('en-KE')}</p>
+              <p className="receipt-sub">{formatPosDateTime(order.opened_at)}</p>
             </div>
             <div className={clsx('p-4 space-y-1.5', templateClasses(orderNoteTemplate))}>
               {items.map(item => (
@@ -744,7 +769,7 @@ export default function PosOrderPage() {
                     {item.quantity}× {item.name}
                     {item.status === 'new' && <span className="ml-1 text-amber-600 font-bold">●NEW</span>}
                   </span>
-                  <span className="shrink-0 receipt-sub">{item.added_at ? new Date(item.added_at).toLocaleTimeString('en-KE', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
+                  <span className="shrink-0 receipt-sub">{item.added_at ? formatPosTime(item.added_at) : ''}</span>
                 </div>
               ))}
               {items.length === 0 && <p className="receipt-sub text-center py-2">No items on this order yet</p>}

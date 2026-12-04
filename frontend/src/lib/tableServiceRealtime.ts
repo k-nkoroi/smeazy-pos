@@ -27,20 +27,39 @@ export interface PublicMenuItemPayload {
   updated_at?: string;
 }
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const ENV_SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
+const ENV_SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const RUNTIME_SUPA_KEY = 'smeazy-supabase-cloud';
+
+function readRuntimeSupabase(): { url: string; key: string } {
+  try {
+    const raw = localStorage.getItem(RUNTIME_SUPA_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.url && parsed?.key) {
+        return { url: String(parsed.url).trim().replace(/\/+$/, ''), key: String(parsed.key).trim() };
+      }
+    }
+  } catch { /* ignore storage errors */ }
+  return { url: ENV_SUPABASE_URL, key: ENV_SUPABASE_ANON_KEY };
+}
 
 let sharedSupabaseClient: SupabaseClient | null = null;
+let sharedSupabaseSig = '';
 export function getSupabaseClient(): SupabaseClient | null {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
-  if (!sharedSupabaseClient) {
-    sharedSupabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  const { url, key } = readRuntimeSupabase();
+  if (!url || !key) return null;
+  const sig = `${url}|${key}`;
+  if (!sharedSupabaseClient || sharedSupabaseSig !== sig) {
+    sharedSupabaseClient = createClient(url, key);
+    sharedSupabaseSig = sig;
   }
   return sharedSupabaseClient;
 }
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+  const { url, key } = readRuntimeSupabase();
+  return Boolean(url && key);
 }
 
 /**

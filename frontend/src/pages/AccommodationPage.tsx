@@ -6,6 +6,7 @@ import { Layout } from '../components/shared/Layout'
 import { accommodationApi } from '../lib/api'
 import { Spinner } from '../components/shared/Spinner'
 import { useAuthStore } from '../hooks/useAuth'
+import { formatPosDateTime } from '../lib/clock'
 
 interface Room {
   item_id: string; room_name: string; sku?: string; status: string;
@@ -20,13 +21,12 @@ const STATUS_INFO: Record<string, { label: string; icon: any; card: string; badg
 
 function fmtTime(iso?: string) {
   if (!iso) return null
-  const d = new Date(iso.includes('T') ? iso : iso.replace(' ', 'T') + 'Z')
-  return d.toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' })
+  return formatPosDateTime(iso)
 }
 
 export default function AccommodationPage() {
   const roles = useAuthStore(s => s.user?.roles)
-  const canSetReady = (roles ?? []).some(r => ['entrepreneur','admin_staff','executive_staff','cashier','storekeeper'].includes(r))
+  const canSetReady = (roles ?? []).some(r => ['entrepreneur','admin_staff','cashier','storekeeper'].includes(r))
   const [rooms, setRooms] = useState<Room[]>([])
   const [loading, setLoading] = useState(true)
   const [busyId, setBusyId] = useState<string|null>(null)
@@ -66,7 +66,7 @@ export default function AccommodationPage() {
       </div>
 
       {loading ? <div className="flex justify-center pt-12"><Spinner size="lg" /></div> : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
           {rooms.map(room => {
             const info = STATUS_INFO[room.status] ?? STATUS_INFO.ready
             const Icon = info.icon

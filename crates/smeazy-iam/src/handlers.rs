@@ -1,4 +1,4 @@
-use axum::{extract::{Path, State}, Extension, Json, http::StatusCode};
+use axum::{extract::{Path, State}, Extension, Json, http::{header, StatusCode}, response::Response};
 use std::sync::Arc;
 use smeazy_common::{ApiError, ApiResponse};
 use smeazy_domain::TenantContext;
@@ -31,8 +31,11 @@ pub async fn me(Extension(ctx): Extension<TenantContext>) -> Json<serde_json::Va
     Json(serde_json::json!({ "user_id": ctx.user_id, "tenant_id": ctx.tenant_id, "business_id": ctx.business_id, "role": ctx.role }))
 }
 pub async fn update_business(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<UpdateBusinessRequest>) -> Result<(StatusCode, Json<ApiResponse<BusinessPublic>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Insufficient permission to update business details")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::ok(s.update_business(&bid, req).await?))
+    let biz = s.update_business(&bid, req).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "business.update", "business", format!("Updated business details ({})", biz.name)).actor(ctx.user_id.to_string()).entity(&biz.id, biz.name.clone())).await;
+    Ok(ApiResponse::ok(biz))
 }
 
 // ── Staff ──────────────────────────────────────────────────────────────────
@@ -83,23 +86,71 @@ pub async fn create_register(State(s): State<IamState>, Extension(ctx): Extensio
     Ok(ApiResponse::created(reg))
 }
 pub async fn update_register(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateRegisterRequest>) -> Result<(StatusCode, Json<ApiResponse<RegisterPublic>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Insufficient permission to update registers")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::ok(s.update_register(&id, &bid, req).await?))
+    let reg = s.update_register(&id, &bid, req).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "register.update", "register", format!("Updated register {} ({})", reg.name, reg.departments.join(", "))).actor(ctx.user_id.to_string()).entity(&reg.id, reg.name.clone())).await;
+    Ok(ApiResponse::ok(reg))
 }
 
-// ── Audit logs (admin-only) ──────────────────────────────────────────────────
+// ── Audit logs (admin/manager) ───────────────────────────────────────────────
 #[derive(serde::Deserialize)]
 pub struct AuditQuery {
     pub action: Option<String>, pub entity: Option<String>, pub actor: Option<String>,
+    pub start_date: Option<String>, pub end_date: Option<String>, pub search: Option<String>,
+    pub format: Option<String>,
     pub limit: Option<i64>, pub offset: Option<i64>,
 }
 pub async fn list_audit(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, axum::extract::Query(q): axum::extract::Query<AuditQuery>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
-    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only managers and admins can view logs")); }
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only operational managers and admins can view logs")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    let logs = s.list_audit_logs(&bid, q.action.as_deref(), q.entity.as_deref(), q.actor.as_deref(), q.limit.unwrap_or(100), q.offset.unwrap_or(0)).await?;
+    let logs = s.list_audit_logs(
+        &bid,
+        q.action.as_deref(), q.entity.as_deref(), q.actor.as_deref(),
+        q.start_date.as_deref(), q.end_date.as_deref(), q.search.as_deref(),
+        q.limit.unwrap_or(200), q.offset.unwrap_or(0),
+    ).await?;
     let total = s.count_audit_logs(&bid).await?;
     let (actions, entities) = s.audit_facets(&bid).await?;
     Ok(ApiResponse::ok(serde_json::json!({ "logs": logs, "total": total, "actions": actions, "entities": entities })))
+}
+pub async fn export_audit(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, axum::extract::Query(q): axum::extract::Query<AuditQuery>) -> Result<Response, ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only operational managers and admins can export logs")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let fmt = q.format.as_deref().unwrap_or("csv").to_lowercase();
+    let date_tag = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+    if fmt == "json" {
+        let logs = s.list_audit_logs(
+            &bid,
+            q.action.as_deref(), q.entity.as_deref(), q.actor.as_deref(),
+            q.start_date.as_deref(), q.end_date.as_deref(), q.search.as_deref(),
+            10000, 0,
+        ).await?;
+        let count = logs.len();
+        let body = serde_json::to_string_pretty(&serde_json::json!({
+            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "count": count,
+            "filters": { "action": q.action, "entity": q.entity, "start_date": q.start_date, "end_date": q.end_date, "search": q.search },
+            "logs": logs,
+        })).map_err(|e| ApiError::internal(e.to_string()))?;
+        smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "logs.export", "audit_log", format!("Exported {} audit log entries as JSON", count)).actor(ctx.user_id.to_string())).await;
+        return Ok(Response::builder().status(200)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"smeazy_audit_logs_{}.json\"", date_tag))
+            .body(axum::body::Body::from(body)).unwrap());
+    }
+
+    let (csv, count) = s.export_audit_logs_csv(
+        &bid,
+        q.action.as_deref(), q.entity.as_deref(), q.actor.as_deref(),
+        q.start_date.as_deref(), q.end_date.as_deref(), q.search.as_deref(),
+    ).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "logs.export", "audit_log", format!("Exported {} audit log entries as CSV", count)).actor(ctx.user_id.to_string())).await;
+    Ok(Response::builder().status(200)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"smeazy_audit_logs_{}.csv\"", date_tag))
+        .body(axum::body::Body::from(csv)).unwrap())
 }
 
 // ── Business settings ────────────────────────────────────────────────────────
@@ -117,8 +168,22 @@ pub struct SettingUpdate { pub settings: std::collections::HashMap<String, Strin
 pub async fn update_settings(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<SettingUpdate>) -> Result<(StatusCode, Json<ApiResponse<std::collections::HashMap<String,String>>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only managers and admins can change settings")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let prev = s.get_settings(&bid).await.unwrap_or_default();
     for (k, v) in &req.settings { s.set_setting(&bid, k, v).await?; }
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "settings.update", "settings", "Updated business settings").actor(ctx.user_id.to_string()).meta(&req.settings)).await;
+    // Mask secret values before writing to audit log metadata
+    let safe_meta: std::collections::HashMap<String, String> = req.settings.iter().map(|(k, v)| {
+        let is_secret = k.contains("secret") || k.contains("passkey") || k.contains("service_key") || k.contains("anon_key");
+        (k.clone(), if is_secret && !v.is_empty() { "***redacted***".to_string() } else { v.clone() })
+    }).collect();
+    let clock_changed = ["clock_mode", "clock_offset_minutes", "clock_timezone", "clock_24h"]
+        .iter().any(|k| req.settings.get(*k) != prev.get(*k) && req.settings.contains_key(*k));
+    if clock_changed {
+        let mode = req.settings.get("clock_mode").map(|v| v.as_str()).unwrap_or("system");
+        let offset = req.settings.get("clock_offset_minutes").map(|v| v.as_str()).unwrap_or("0");
+        let tz = req.settings.get("clock_timezone").map(|v| v.as_str()).unwrap_or("system");
+        smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "settings.clock_update", "settings", format!("Updated POS clock (mode: {}, offset: {}m, tz: {})", mode, offset, tz)).actor(ctx.user_id.to_string())).await;
+    }
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "settings.update", "settings", "Updated business settings").actor(ctx.user_id.to_string()).meta(&safe_meta)).await;
     Ok(ApiResponse::ok(s.get_settings(&bid).await?))
 }
 

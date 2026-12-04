@@ -1,6 +1,6 @@
 [package]
 name = "smeazy-pos-app"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 description = "SMEazy POS — Offline-first hospitality point of sale"
 

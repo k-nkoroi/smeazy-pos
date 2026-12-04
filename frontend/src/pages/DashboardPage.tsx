@@ -5,16 +5,18 @@ import { Layout } from '../components/shared/Layout'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { posApi, inventoryApi } from '../lib/api'
 import { can } from '../lib/permissions'
+import { getPosNow, formatPosDate, getPosTodayIso } from '../lib/clock'
 
 export default function DashboardPage() {
   const user = useAuthStore(s => s.user)
   const business = useDeviceStore(s => s.business)
   const roles = user?.roles
   const [stats, setStats] = useState({ revenue: 0, orders: 0, items: 0, alerts: 0 })
-  const today = new Date().toLocaleDateString('en-KE', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
+  const posNow = getPosNow()
+  const today = formatPosDate(posNow, 'long')
 
   useEffect(() => {
-    Promise.allSettled([posApi.summary(), inventoryApi.listItems(), inventoryApi.alerts()]).then(([s, items, alerts]) => {
+    Promise.allSettled([posApi.summary(getPosTodayIso()), inventoryApi.listItems(), inventoryApi.alerts()]).then(([s, items, alerts]) => {
       setStats({
         revenue: s.status === 'fulfilled' ? s.value.data.data?.total_revenue ?? 0 : 0,
         orders:  s.status === 'fulfilled' ? s.value.data.data?.paid ?? 0 : 0,
@@ -24,7 +26,7 @@ export default function DashboardPage() {
     })
   }, [])
 
-  const hr = new Date().getHours()
+  const hr = posNow.getHours()
   const greeting = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening'
 
   // Only show KPI cards and quick-access tiles the user can actually open.
@@ -52,7 +54,7 @@ export default function DashboardPage() {
         <p className="text-slate-500 text-sm mt-1">{today}</p>
       </div>
       {kpis.length > 0 && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6 sm:mb-8">
           {kpis.map(({ label, value, icon: Icon, color, href }) => (
             <Link key={href+label} to={href} className="card p-5 hover:shadow-md transition-shadow block">
               <div className="flex items-start justify-between">
@@ -64,7 +66,7 @@ export default function DashboardPage() {
         </div>
       )}
       <h2 className="text-lg font-semibold mb-4">Quick access</h2>
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         {tiles.map(({ href, icon: Icon, label, sub, color }) => (
           <Link key={href} to={href} className="card p-5 hover:shadow-md transition-shadow flex items-center gap-4">
             <div className={`w-12 h-12 rounded-xl ${color} flex items-center justify-center shrink-0`}><Icon className="w-6 h-6" /></div>

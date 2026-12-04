@@ -17,5 +17,6 @@ jsonwebtoken = { workspace = true }
 argon2 = { workspace = true }
 rand   = { workspace = true }
 ring   = { workspace = true }
+csv    = { workspace = true }
 smeazy-domain = { workspace = true }
 smeazy-common = { workspace = true }

@@ -9,6 +9,7 @@ import { DEPARTMENTS, can } from '../lib/permissions'
 import { useAuthStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 import { syncPublicMenuItemsToSupabase } from '../lib/tableServiceRealtime'
+import { formatPosDateTime } from '../lib/clock'
 
 type Tab = 'items' | 'ingredients' | 'categories' | 'processing' | 'expiry' | 'stocktake' | 'orders' | 'suppliers' | 'alerts'
 
@@ -454,6 +455,18 @@ export default function InventoryPage() {
     if (!res) return toast.error('Failed to complete')
     toast.success('Stock take completed — inventory updated')
     setActiveStockTake(res.data.data); load()
+  }
+  async function deleteDraftStockTake(stId: string, e?: React.MouseEvent) {
+    e?.stopPropagation()
+    if (!confirm('Delete this pending draft stock take? Any unfinalised counts in this draft will be discarded.')) return
+    try {
+      await inventoryApi.deleteStockTake(stId)
+      toast.success('Draft stock take deleted')
+      if (activeStockTake?.id === stId) setActiveStockTake(null)
+      load()
+    } catch (err: any) {
+      toast.error(err.response?.data?.error?.message ?? 'Failed to delete draft stock take')
+    }
   }
 
   // ── PO handlers ──────────────────────────────────────────────────────────
@@ -905,23 +918,39 @@ export default function InventoryPage() {
                 <button onClick={startStockTake} className="btn-primary flex items-center gap-2"><ClipboardList className="w-4 h-4" /> Start New Stock Take</button>
               </div>
               <div className="card overflow-hidden">
-                <table className="w-full text-sm">
+                <div className="overflow-x-auto">
+                <table className="w-full text-sm min-w-[540px]">
                   <thead><tr className="border-b border-slate-100 bg-slate-50">
-                    {['Started', 'Performed By', 'Status', 'Completed', ''].map(h => (<th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>))}
+                    {['Started', 'Performed By', 'Status', 'Completed', 'Actions'].map(h => (<th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>))}
                   </tr></thead>
                   <tbody className="divide-y divide-slate-50">
                     {stockTakes.map(st => (
                       <tr key={st.id} className="hover:bg-slate-50 cursor-pointer" onClick={() => openStockTake(st.id)}>
-                        <td className="px-4 py-3">{st.started_at}</td>
+                        <td className="px-4 py-3 whitespace-nowrap">{formatPosDateTime(st.started_at)}</td>
                         <td className="px-4 py-3">{st.performer_name ?? '—'}</td>
                         <td className="px-4 py-3"><span className={clsx('px-2 py-0.5 rounded-full text-xs font-medium', st.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700')}>{st.status}</span></td>
-                        <td className="px-4 py-3 text-slate-500">{st.completed_at ?? '—'}</td>
-                        <td className="px-4 py-3 text-brand-600 text-xs font-medium">Open →</td>
+                        <td className="px-4 py-3 text-slate-500 whitespace-nowrap">{st.completed_at ? formatPosDateTime(st.completed_at) : '—'}</td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="flex items-center gap-3">
+                            <span className="text-brand-600 text-xs font-medium">Open →</span>
+                            {st.status === 'draft' && (
+                              <button
+                                type="button"
+                                onClick={(e) => deleteDraftStockTake(st.id, e)}
+                                title="Delete pending draft stock take"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Delete
+                              </button>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     ))}
                     {stockTakes.length === 0 && <tr><td colSpan={5} className="px-4 py-12 text-center text-slate-400">No stock takes yet</td></tr>}
                   </tbody>
                 </table>
+                </div>
               </div>
             </>
           )}
@@ -931,12 +960,15 @@ export default function InventoryPage() {
               <div className="flex justify-between items-center mb-4 flex-wrap gap-2">
                 <div>
                   <button onClick={() => setActiveStockTake(null)} className="text-brand-600 text-sm hover:underline">← All stock takes</button>
-                  <h2 className="font-bold text-lg mt-1">Stock Take · {activeStockTake.started_at}
+                  <h2 className="font-bold text-lg mt-1">Stock Take · {formatPosDateTime(activeStockTake.started_at)}
                     <span className={clsx('ml-3 px-2 py-0.5 rounded-full text-xs font-medium align-middle', activeStockTake.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700')}>{activeStockTake.status}</span>
                   </h2>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button onClick={() => window.print()} className="btn-secondary flex items-center gap-2"><Printer className="w-4 h-4" /> Print / PDF</button>
+                  {activeStockTake.status === 'draft' && (
+                    <button onClick={() => deleteDraftStockTake(activeStockTake.id)} className="btn-danger flex items-center gap-2"><Trash2 className="w-4 h-4" /> Delete Draft</button>
+                  )}
                   {activeStockTake.status !== 'completed' && (
                     <button onClick={completeStockTake} className="btn-primary flex items-center gap-2"><CheckCircle2 className="w-4 h-4" /> Complete Stock Take</button>
                   )}

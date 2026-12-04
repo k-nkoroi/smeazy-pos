@@ -79,31 +79,66 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
-/// Role-tier helpers for authorization. The JWT primary role is seniority-ordered,
-/// so checking the primary role is sufficient to gate admin/manager features.
+/// Role-tier helpers for authorization.
+/// v3.1.0 Role Model:
+/// - Owner (`entrepreneur` / `solopreneur`): Full access to BOTH Executive Insights AND all Admin/Operational views & refund approvals.
+/// - Admin (`admin_staff`): All operational, management, logs, settings, and refund approval views — EXCLUDING Executive-only views.
+/// - Executive (`executive_staff`): Executive Insights & Analytics dashboard ONLY — NO operational POS/inventory/staff/refund actions.
+/// - Cashier (`cashier`): Operational dashboard & POS + can submit refund/reversal requests (cannot approve refunds, no Executive views).
+/// - Storekeeper (`storekeeper`): Inventory & Accommodation only.
+/// - Waitstaff (`operational_staff`): POS Floor & Kitchen only.
 pub mod roles {
     use smeazy_domain::{TenantContext, UserRoleType};
 
-    /// Owner or admin staff — full administrative control (Logs, settings, etc.)
+    /// Business owner — has everything including Executive views and Admin powers.
+    pub fn is_owner(ctx: &TenantContext) -> bool {
+        matches!(ctx.role, UserRoleType::Entrepreneur | UserRoleType::Solopreneur)
+    }
+
+    /// Owner or Admin staff — full operational administrative control (authorizing refunds, etc.)
     pub fn is_admin(ctx: &TenantContext) -> bool {
-        matches!(ctx.role, UserRoleType::Entrepreneur | UserRoleType::AdminStaff | UserRoleType::Solopreneur)
+        is_owner(ctx) || matches!(ctx.role, UserRoleType::AdminStaff)
     }
-    /// Admin OR executive/manager OR cashier — can edit inventory, change
-    /// settings, view logs and staff analytics. Cashiers were granted this
-    /// manager-level tier in 2.6.2 so they have full access to every dashboard
-    /// operation (per operator request); Waitstaff/storekeeper/contractor stay
-    /// scoped by their own capabilities.
+
+    /// Executive staff role.
+    pub fn is_executive(ctx: &TenantContext) -> bool {
+        matches!(ctx.role, UserRoleType::ExecutiveStaff)
+    }
+
+    /// Reserved Executive Insights Dashboard — Owner and Executives ONLY (AdminStaff excluded).
+    pub fn can_view_executive_dashboard(ctx: &TenantContext) -> bool {
+        is_owner(ctx) || is_executive(ctx)
+    }
+
+    /// Operational management tier: Owner, Admin, Cashier (Executives EXCLUDED).
     pub fn is_manager_or_admin(ctx: &TenantContext) -> bool {
-        is_admin(ctx) || matches!(ctx.role, UserRoleType::ExecutiveStaff | UserRoleType::Cashier)
+        is_admin(ctx) || matches!(ctx.role, UserRoleType::Cashier)
     }
-    /// Storekeeper and every role senior to it (cashier, executive, admin, owner) —
-    /// excludes Waitstaff (operational_staff) and contractors. Used for actions like
-    /// confirming a room's key is back at reception (Accommodation "Ready" override).
+
+    /// Analytics & reporting read access — Operational managers/admins AND Executives.
+    pub fn can_view_analytics(ctx: &TenantContext) -> bool {
+        is_manager_or_admin(ctx) || is_executive(ctx)
+    }
+
+    /// Who can submit refund / transaction reversal / adjustment requests:
+    /// Cashier and up, EXCEPT Executives (Cashier, Admin, Owner).
+    pub fn can_request_refund(ctx: &TenantContext) -> bool {
+        is_manager_or_admin(ctx)
+    }
+
+    /// Who can authorize (approve / reject) refund / reversal requests:
+    /// Admin & Owner ONLY (excludes Cashier and Executive).
+    pub fn can_approve_refund(ctx: &TenantContext) -> bool {
+        is_admin(ctx)
+    }
+
+    /// Storekeeper and operational tiers senior to it (excludes Waitstaff, Contractor, Executive).
     pub fn is_storekeeper_or_above(ctx: &TenantContext) -> bool {
-        is_manager_or_admin(ctx) || matches!(ctx.role, UserRoleType::Cashier | UserRoleType::Storekeeper)
+        is_manager_or_admin(ctx) || matches!(ctx.role, UserRoleType::Storekeeper)
     }
+
     /// Anyone who can operate POS / view orders / reprint / settle tabs:
-    /// Manager/Admin/Cashier/Waitstaff.
+    /// Owner, Admin, Cashier, Waitstaff (excludes Executive).
     pub fn is_pos_staff_or_above(ctx: &TenantContext) -> bool {
         is_manager_or_admin(ctx) || matches!(ctx.role, UserRoleType::OperationalStaff)
     }

@@ -156,7 +156,7 @@ export default function AnalyticsPage() {
           {/* REVENUE */}
           {tab==='revenue' && revenueData && (
             <>
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
                 <KPICard label="Gross Sales" value={totals?.gross_sales??0} icon={TrendingUp} color="bg-emerald-500"/>
                 <KPICard label="Net Sales" value={totals?.net_sales??0} icon={TrendingUp} color="bg-brand-600"/>
                 <KPICard label="Orders" value={totals?.total_orders??0} icon={BarChart2} color="bg-violet-500" prefix=""/>
@@ -219,7 +219,7 @@ export default function AnalyticsPage() {
           {/* PRODUCTS */}
           {tab==='products' && productsData && (
             <>
-              <div className="grid grid-cols-3 gap-4 mb-5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 mb-5">
                 <KPICard label="Items Sold" value={productsData.total_items_sold} icon={ShoppingBag} color="bg-brand-600" prefix=""/>
                 <KPICard label="Net Sales" value={productsData.total_net_sales} icon={TrendingUp} color="bg-emerald-500"/>
                 <KPICard label="Orders" value={productsData.total_orders} icon={BarChart2} color="bg-violet-500" prefix=""/>
@@ -250,7 +250,7 @@ export default function AnalyticsPage() {
           {/* CATEGORIES */}
           {tab==='categories' && categoriesData && (
             <>
-              <div className="grid grid-cols-2 gap-4 mb-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mb-5">
                 <KPICard label="Total Net Sales" value={categoriesData.total_net_sales} icon={TrendingUp} color="bg-emerald-500"/>
                 <KPICard label="Items Sold" value={categoriesData.total_items_sold} icon={ShoppingBag} color="bg-brand-600" prefix=""/>
               </div>
@@ -287,7 +287,7 @@ export default function AnalyticsPage() {
           {/* STAFF PERFORMANCE */}
           {tab==='staff' && staffData && (
             <>
-              <div className="grid grid-cols-2 gap-4 mb-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mb-5">
                 <KPICard label="Total Attributed Sales" value={staffData.total_net_sales} icon={TrendingUp} color="bg-emerald-500"/>
                 <KPICard label="Total Orders" value={staffData.total_orders} icon={BarChart2} color="bg-brand-600" prefix=""/>
               </div>
@@ -338,7 +338,7 @@ export default function AnalyticsPage() {
           {/* TABLE QR SERVICE REQUESTS ANALYTICS */}
           {tab==='service_requests' && serviceReqData && (
             <>
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
                 <KPICard label="Total QR Requests" value={serviceReqData.total_requests ?? 0} icon={Bell} color="bg-indigo-600" prefix=""/>
                 <KPICard label="Call Waiter" value={serviceReqData.call_waiter_count ?? 0} icon={Users} color="bg-emerald-500" prefix=""/>
                 <KPICard label="Bill Requests" value={serviceReqData.request_bill_count ?? 0} icon={Receipt} color="bg-amber-500" prefix=""/>

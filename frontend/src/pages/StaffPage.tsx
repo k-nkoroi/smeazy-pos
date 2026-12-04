@@ -15,12 +15,12 @@ interface StaffMember {
 }
 
 const ROLE_INFO: Record<string, { label: string; desc: string; icon: any; color: string; dept: string }> = {
-  admin_staff:       { label: 'Admin Staff',     desc: 'Full management — reports, staff, settings', icon: Shield,     color: 'bg-purple-100 text-purple-700', dept: 'Management' },
-  executive_staff:   { label: 'Executive Staff', desc: 'Shift manager — POS, discounts, reports',   icon: UserCog,    color: 'bg-blue-100 text-blue-700',     dept: 'Management' },
-  cashier:           { label: 'Cashier',         desc: 'POS + analytics access',                     icon: CreditCard, color: 'bg-teal-100 text-teal-700',     dept: 'Sales & Inventory' },
-  storekeeper:       { label: 'Storekeeper',     desc: 'Inventory management only',                  icon: Package,    color: 'bg-orange-100 text-orange-700', dept: 'Sales & Inventory' },
-  operational_staff: { label: 'Waitstaff',       desc: 'POS floor only. Gets a 4-digit PIN.',        icon: ChefHat,    color: 'bg-emerald-100 text-emerald-700', dept: 'Front of House' },
-  guest_contractor:  { label: 'Contractor',      desc: 'Limited temporary access',                   icon: Wrench,     color: 'bg-amber-100 text-amber-700',   dept: 'Other' },
+  admin_staff:       { label: 'Admin Staff',     desc: 'All operational & management views + authorize refunds (excludes Executive dashboard)', icon: Shield,     color: 'bg-purple-100 text-purple-700', dept: 'Management' },
+  executive_staff:   { label: 'Executive',       desc: 'Executive Insights & deep reports dashboard ONLY (no operational clutter)',             icon: UserCog,    color: 'bg-indigo-100 text-indigo-700', dept: 'Executive' },
+  cashier:           { label: 'Cashier',         desc: 'POS, dashboard, inventory & submit refund requests (requires Admin approval)',          icon: CreditCard, color: 'bg-teal-100 text-teal-700',     dept: 'Sales & Inventory' },
+  storekeeper:       { label: 'Storekeeper',     desc: 'Inventory & accommodation management only',                                            icon: Package,    color: 'bg-orange-100 text-orange-700', dept: 'Sales & Inventory' },
+  operational_staff: { label: 'Waitstaff',       desc: 'POS floor & kitchen only. Gets a 4-digit PIN.',                                        icon: ChefHat,    color: 'bg-emerald-100 text-emerald-700', dept: 'Front of House' },
+  guest_contractor:  { label: 'Contractor',      desc: 'Limited temporary profile access',                                                     icon: Wrench,     color: 'bg-amber-100 text-amber-700',   dept: 'Other' },
 }
 const ALL_ROLES = Object.keys(ROLE_INFO)
 const DEPTS = ['Front of House','Kitchen','Bar','Sales & Inventory','Pool & Recreation','Accommodation','Administration','Finance','Maintenance']

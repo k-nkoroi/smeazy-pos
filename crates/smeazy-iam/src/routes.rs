@@ -21,6 +21,7 @@ pub fn iam_routes(svc: Arc<IamService>, auth: AuthState) -> Router {
         .route("/registers",            get(list_registers).post(create_register))
         .route("/registers/:id",        put(update_register))
         .route("/audit-logs",           get(list_audit))
+        .route("/audit-logs/export",    get(export_audit))
         .route("/settings",             get(get_settings).put(update_settings))
         .route("/payment-config",       get(payment_config))
         .route("/settings/receipt-templates",     get(list_receipt_templates).post(create_receipt_template))

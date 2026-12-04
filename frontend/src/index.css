@@ -3,9 +3,13 @@
 @tailwind utilities;
 
 @layer base {
-  body { @apply bg-slate-100 text-slate-900 font-sans antialiased; }
+  html, body { @apply bg-slate-100 text-slate-900 font-sans antialiased overflow-x-hidden; }
   *, *::before, *::after { box-sizing: border-box; }
+  button, a, select, input { touch-action: manipulation; }
 }
+
+.safe-top { padding-top: env(safe-area-inset-top, 0px); }
+.safe-bottom { padding-bottom: env(safe-area-inset-bottom, 0px); }
 
 @layer components {
   .btn-primary {
@@ -33,6 +37,7 @@
            transition-colors duration-150 disabled:opacity-60 disabled:bg-slate-50;
   }
   .card { @apply bg-white rounded-xl border border-slate-200 shadow-sm; }
+  .card.overflow-hidden { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .label { @apply block text-sm font-medium text-slate-700 mb-1.5; }
 }
 

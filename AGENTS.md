@@ -1,6 +1,6 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as a Windows desktop app via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 2.7.1.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.1.0.
 
 If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
 
@@ -30,6 +30,12 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.1.0)
+- **Migration numbering (`1000_v3_1_0_refunds_and_sync.sql`)**: Numbered `1000` because v3.0.0 already shipped `999_create_table_service_requests.sql`; numbering below `999` would trigger sqlx ordering failures on existing v3.0.0 databases.
+- **Role separation**: `executive_staff` is scoped exclusively to `/executive` (`can_view_executive_dashboard`) and read-only analytics (`can_view_analytics`), and excluded from operational endpoints (`is_manager_or_admin`, `is_storekeeper_or_above`, `is_pos_staff_or_above`, `can_request_refund`). `admin_staff` has full operational & refund approval access (`can_approve_refund`) and is excluded from `can_view_executive_dashboard`. `entrepreneur` (Owner) retains access to both.
+- **Refund & reversal workflow**: Cashiers, Admins, and Owners (`can_request_refund`) submit requests; only Admins & Owners (`can_approve_refund`) can authorize or reject them. Approval executes atomically in a SQLite transaction (negative `payment_records` entry, `pos_orders.refunded_amount`/status/balance update, optional restock + `inventory_movements`, and `audit_tx`).
+- **Full Supabase Cloud sync**: Implemented dynamically over PostgREST (`crates/smeazy-api/src/sync.rs`) mirroring all 34 SQLite tables defined in `supabase/full_schema.sql`. Remote Windows/Android devices bootstrap via `POST /sync/bootstrap` into local embedded SQLite with background auto-sync enabled, preserving 100% offline resilience and API parity alongside LAN Network Pairing.
 
 ## Engineering Decisions (v2.7.1)
 - **Roles for Orders View, Receipt Reprint, and Customer Tabs Settlement**: Gated to `is_manager_or_admin` on the backend (`entrepreneur`, `admin_staff`, `executive_staff`, `cashier`) and `'orders'` / `'customers'` capabilities in `frontend/src/lib/permissions.ts`. This matches existing dashboard access where Cashiers have manager-level dashboard privileges while Storekeepers (inventory-only) and Waitstaff (POS floor-only, no dashboard) are excluded.

@@ -9,6 +9,8 @@ pub fn analytics_routes(svc: Arc<AnalyticsService>, auth: AuthState) -> Router {
         .route("/analytics/categories",         get(categories))
         .route("/analytics/staff",              get(staff))
         .route("/analytics/service-requests",   get(service_requests))
+        .route("/analytics/executive",          get(executive_insights))
+        .route("/analytics/executive/export",   get(export_executive))
         .route("/analytics/revenue/export",     get(export_revenue))
         .route("/analytics/products/export",    get(export_products))
         .route("/analytics/categories/export",  get(export_categories))

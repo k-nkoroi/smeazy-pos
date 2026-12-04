@@ -8,6 +8,7 @@ import { Layout } from '../components/shared/Layout'
 import { ReceiptModal, type ReceiptModalData } from '../components/shared/ReceiptModal'
 import { customersApi, posApi } from '../lib/api'
 import { Spinner } from '../components/shared/Spinner'
+import { formatPosDateTime } from '../lib/clock'
 
 const METHOD_COLORS: Record<string, string> = {
   cash: 'bg-emerald-600 hover:bg-emerald-700',
@@ -414,7 +415,7 @@ export default function CustomersPage() {
                     ` (${activeTab.customer?.phone ?? activeTab.customer_phone})`}
                 </p>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Opened {new Date(activeTab.opened_at).toLocaleString('en-KE')} ·{' '}
+                  Opened {formatPosDateTime(activeTab.opened_at)} ·{' '}
                   {activeTab.table_name ?? 'Takeaway'}
                   {activeTab.cashier_name ? ` · Cashier: ${activeTab.cashier_name}` : ''}
                 </p>
@@ -579,7 +580,7 @@ export default function CustomersPage() {
                               <span className="ml-2 text-xs font-mono text-slate-500">Ref: {p.reference}</span>
                             )}
                             <p className="text-xs text-slate-400">
-                              {new Date(p.confirmed_at).toLocaleString('en-KE')}
+                              {formatPosDateTime(p.confirmed_at)}
                               {p.confirmed_by_name ? ` · Recorded by ${p.confirmed_by_name}` : ''}
                             </p>
                           </div>
@@ -824,7 +825,7 @@ export default function CustomersPage() {
                             #{o.id.slice(-6).toUpperCase()}
                           </td>
                           <td className="px-4 py-3 text-slate-500">
-                            {new Date(o.opened_at).toLocaleString('en-KE')}
+                            {formatPosDateTime(o.opened_at)}
                           </td>
                           <td className="px-4 py-3">{o.table_name ?? 'Takeaway'}</td>
                           <td className="px-4 py-3 font-semibold">KES {o.total_amount.toLocaleString()}</td>
@@ -880,7 +881,7 @@ export default function CustomersPage() {
                             #{o.id.slice(-6).toUpperCase()}
                           </td>
                           <td className="px-4 py-3 text-slate-500">
-                            {new Date(o.opened_at).toLocaleString('en-KE')}
+                            {formatPosDateTime(o.opened_at)}
                           </td>
                           <td className="px-4 py-3">{o.table_name ?? 'Takeaway'}</td>
                           <td className="px-4 py-3 font-semibold">KES {o.total_amount.toLocaleString()}</td>

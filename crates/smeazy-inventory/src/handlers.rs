@@ -12,7 +12,9 @@ pub async fn list_categories(State(s): State<InvState>, Extension(ctx): Extensio
 pub async fn create_category(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateCategoryReq>) -> Result<(StatusCode, Json<ApiResponse<Category>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can manage categories")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::created(s.create_category(&bid, req).await?))
+    let cat = s.create_category(&bid, req).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.category_create", "category", format!("Created category {}", cat.name)).actor(ctx.user_id.to_string()).entity(&cat.id, cat.name.clone())).await;
+    Ok(ApiResponse::created(cat))
 }
 pub async fn update_category(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateCategoryReq>) -> Result<(StatusCode, Json<ApiResponse<Category>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can manage categories")); }
@@ -78,8 +80,14 @@ pub async fn export_csv(State(s): State<InvState>, Extension(ctx): Extension<Ten
 
 // ── Stock takes ───────────────────────────────────────────────────────────────
 pub async fn start_stock_take(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<StartStockTakeReq>) -> Result<(StatusCode, Json<ApiResponse<StockTakeWithLines>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Only storekeepers and operational managers can start stock takes")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::created(s.start_stock_take(&bid, &ctx.user_id.to_string(), "Staff", req.notes).await?))
+    let performer: String = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT COALESCE(sr.full_name, u.display_name, u.username) FROM users u LEFT JOIN staff_records sr ON sr.user_id=u.id WHERE u.id=? LIMIT 1"
+    ).bind(ctx.user_id.to_string()).fetch_optional(&s.db).await.ok().flatten().flatten().unwrap_or_else(|| "Staff".into());
+    let result = s.start_stock_take(&bid, &ctx.user_id.to_string(), &performer, req.notes).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_start", "stock_take", format!("Started draft stock take with {} items", result.lines.len())).actor(ctx.user_id.to_string()).entity(&result.take.id, "Stock take")).await;
+    Ok(ApiResponse::created(result))
 }
 pub async fn list_stock_takes(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<Vec<StockTake>>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
@@ -87,6 +95,13 @@ pub async fn list_stock_takes(State(s): State<InvState>, Extension(ctx): Extensi
 }
 pub async fn get_stock_take(State(s): State<InvState>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<StockTakeWithLines>>), ApiError> {
     Ok(ApiResponse::ok(s.get_stock_take(&id).await?))
+}
+pub async fn delete_stock_take(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Only storekeepers and operational managers can delete draft stock takes")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let (take, line_count) = s.delete_stock_take(&id, &bid).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_delete", "stock_take", format!("Deleted pending draft stock take from {} ({} lines)", take.started_at, line_count)).actor(ctx.user_id.to_string()).entity(&id, "Draft stock take").meta(&serde_json::json!({ "started_at": take.started_at, "performer_name": take.performer_name, "line_count": line_count }))).await;
+    Ok(ApiResponse::ok(serde_json::json!({ "deleted": true, "id": id })))
 }
 pub async fn count_line(State(s): State<InvState>, Path(line_id): Path<String>, Json(req): Json<CountLineReq>) -> Result<(StatusCode, Json<ApiResponse<StockTakeLine>>), ApiError> {
     Ok(ApiResponse::ok(s.update_count_line(&line_id, req.counted_qty).await?))
@@ -105,18 +120,27 @@ pub async fn list_suppliers(State(s): State<InvState>, Extension(ctx): Extension
     Ok(ApiResponse::ok(s.list_suppliers(&bid).await?))
 }
 pub async fn create_supplier(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateSupplierReq>) -> Result<(StatusCode, Json<ApiResponse<Supplier>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Insufficient permission to create suppliers")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::created(s.create_supplier(&bid, req).await?))
+    let sup = s.create_supplier(&bid, req).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.supplier_create", "supplier", format!("Added supplier {}", sup.name)).actor(ctx.user_id.to_string()).entity(&sup.id, sup.name.clone())).await;
+    Ok(ApiResponse::created(sup))
 }
 pub async fn update_supplier(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateSupplierReq>) -> Result<(StatusCode, Json<ApiResponse<Supplier>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Insufficient permission to update suppliers")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::ok(s.update_supplier(&id, &bid, req).await?))
+    let sup = s.update_supplier(&id, &bid, req).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.supplier_update", "supplier", format!("Updated supplier {}", sup.name)).actor(ctx.user_id.to_string()).entity(&sup.id, sup.name.clone())).await;
+    Ok(ApiResponse::ok(sup))
 }
 
 // ── Requisitions ──────────────────────────────────────────────────────────────
 pub async fn create_requisition(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateRequisitionReq>) -> Result<(StatusCode, Json<ApiResponse<RequisitionWithLines>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Insufficient permission to create purchase orders")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::created(s.create_requisition(&bid, &ctx.user_id.to_string(), "Staff", req).await?))
+    let po = s.create_requisition(&bid, &ctx.user_id.to_string(), "Staff", req).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.po_create", "requisition", format!("Created purchase order {} ({} lines)", po.requisition.ref_number, po.lines.len())).actor(ctx.user_id.to_string()).entity(&po.requisition.id, po.requisition.ref_number.clone())).await;
+    Ok(ApiResponse::created(po))
 }
 pub async fn list_requisitions(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<Vec<Requisition>>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
@@ -125,8 +149,12 @@ pub async fn list_requisitions(State(s): State<InvState>, Extension(ctx): Extens
 pub async fn get_requisition(State(s): State<InvState>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<RequisitionWithLines>>), ApiError> {
     Ok(ApiResponse::ok(s.get_requisition(&id).await?))
 }
-pub async fn submit_requisition(State(s): State<InvState>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<Requisition>>), ApiError> {
-    Ok(ApiResponse::ok(s.submit_requisition(&id).await?))
+pub async fn submit_requisition(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<Requisition>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Insufficient permission to submit purchase orders")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let po = s.submit_requisition(&id).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.po_submit", "requisition", format!("Submitted purchase order {}", po.ref_number)).actor(ctx.user_id.to_string()).entity(&po.id, po.ref_number.clone())).await;
+    Ok(ApiResponse::ok(po))
 }
 pub async fn receive_line(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(line_id): Path<String>, Json(req): Json<ReceiveLineReq>) -> Result<(StatusCode, Json<ApiResponse<RequisitionLine>>), ApiError> {
     Ok(ApiResponse::ok(s.receive_line(&ctx, &line_id, req.received_qty, req.expiry_date.as_deref()).await?))

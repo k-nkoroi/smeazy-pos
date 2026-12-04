@@ -433,10 +433,26 @@ impl IamService {
 }
 
 impl IamService {
-    // ── Audit logs (admin-only) ───────────────────────────────────────────────
-    pub async fn list_audit_logs(&self, business_id: &str, action_filter: Option<&str>, entity_filter: Option<&str>, actor_filter: Option<&str>, limit: i64, offset: i64) -> Result<Vec<AuditLogRow>, ApiError> {
-        let lim = limit.clamp(1, 500);
-        let action_like = action_filter.map(|a| format!("{}%", a));
+    // ── Audit logs (admin/manager) ────────────────────────────────────────────
+    pub async fn list_audit_logs(
+        &self,
+        business_id: &str,
+        action_filter: Option<&str>,
+        entity_filter: Option<&str>,
+        actor_filter: Option<&str>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AuditLogRow>, ApiError> {
+        let lim = limit.clamp(1, 10000);
+        let action_like = action_filter.filter(|s| !s.trim().is_empty()).map(|a| format!("{}%", a.trim()));
+        let entity_clean = entity_filter.filter(|s| !s.trim().is_empty());
+        let actor_clean = actor_filter.filter(|s| !s.trim().is_empty());
+        let start_clean = start_date.filter(|s| !s.trim().is_empty());
+        let end_clean = end_date.filter(|s| !s.trim().is_empty());
+        let search_like = search.filter(|s| !s.trim().is_empty()).map(|s| format!("%{}%", s.trim().to_lowercase()));
         let rows = sqlx::query_as::<_, AuditLogRow>(
             "SELECT id, actor_id, actor_name, actor_role, action, entity_type, entity_id, entity_label, summary, metadata, created_at
              FROM audit_logs
@@ -444,15 +460,56 @@ impl IamService {
                AND (? IS NULL OR action LIKE ?)
                AND (? IS NULL OR entity_type = ?)
                AND (? IS NULL OR actor_id = ?)
+               AND (? IS NULL OR DATE(created_at) >= ?)
+               AND (? IS NULL OR DATE(created_at) <= ?)
+               AND (? IS NULL OR LOWER(COALESCE(summary,'') || ' ' || COALESCE(actor_name,'') || ' ' || COALESCE(entity_label,'') || ' ' || COALESCE(action,'')) LIKE ?)
              ORDER BY created_at DESC
              LIMIT ? OFFSET ?")
             .bind(business_id)
             .bind(&action_like).bind(&action_like)
-            .bind(entity_filter).bind(entity_filter)
-            .bind(actor_filter).bind(actor_filter)
+            .bind(entity_clean).bind(entity_clean)
+            .bind(actor_clean).bind(actor_clean)
+            .bind(start_clean).bind(start_clean)
+            .bind(end_clean).bind(end_clean)
+            .bind(&search_like).bind(&search_like)
             .bind(lim).bind(offset.max(0))
             .fetch_all(&self.db).await.map_err(ApiError::from)?;
         Ok(rows)
+    }
+
+    pub async fn export_audit_logs_csv(
+        &self,
+        business_id: &str,
+        action_filter: Option<&str>,
+        entity_filter: Option<&str>,
+        actor_filter: Option<&str>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<(String, usize), ApiError> {
+        let logs = self.list_audit_logs(business_id, action_filter, entity_filter, actor_filter, start_date, end_date, search, 10000, 0).await?;
+        let count = logs.len();
+        let mut wtr = csv::Writer::from_writer(Vec::new());
+        wtr.write_record(&[
+            "timestamp_utc", "actor_name", "actor_role", "action",
+            "entity_type", "entity_id", "entity_label", "summary", "metadata",
+        ]).map_err(|e| ApiError::internal(format!("CSV header error: {e}")))?;
+        for l in &logs {
+            wtr.write_record(&[
+                l.created_at.as_str(),
+                l.actor_name.as_deref().unwrap_or("System"),
+                l.actor_role.as_deref().unwrap_or("system"),
+                l.action.as_str(),
+                l.entity_type.as_str(),
+                l.entity_id.as_deref().unwrap_or(""),
+                l.entity_label.as_deref().unwrap_or(""),
+                l.summary.as_str(),
+                l.metadata.as_deref().unwrap_or(""),
+            ]).map_err(|e| ApiError::internal(format!("CSV row error: {e}")))?;
+        }
+        let bytes = wtr.into_inner().map_err(|e| ApiError::internal(format!("CSV finalize error: {e}")))?;
+        let text = String::from_utf8(bytes).map_err(|e| ApiError::internal(format!("UTF-8 error: {e}")))?;
+        Ok((text, count))
     }
 
     pub async fn count_audit_logs(&self, business_id: &str) -> Result<i64, ApiError> {
@@ -485,8 +542,8 @@ impl IamService {
         Ok(())
     }
 
-    /// Non-secret payment config for the POS checkout screen — safe for any staff.
-    /// Returns whether Daraja STK push is enabled and the VAT rate; never exposes keys.
+    /// Non-secret payment & POS clock config — safe for any authenticated staff.
+    /// Returns Daraja flag, VAT rate, and POS clock preferences; never exposes keys.
     pub async fn payment_config(&self, business_id: &str) -> Result<serde_json::Value, ApiError> {
         let settings = self.get_settings(business_id).await?;
         Ok(serde_json::json!({
@@ -494,6 +551,11 @@ impl IamService {
             "daraja_shortcode": settings.get("daraja_shortcode").cloned().unwrap_or_default(),
             "vat_rate": settings.get("vat_rate").and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0),
             "vat_inclusive": settings.get("vat_inclusive").map(|v| v == "true").unwrap_or(true),
+            "clock_mode": settings.get("clock_mode").cloned().unwrap_or_else(|| "system".to_string()),
+            "clock_offset_minutes": settings.get("clock_offset_minutes").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+            "clock_timezone": settings.get("clock_timezone").cloned().unwrap_or_else(|| "system".to_string()),
+            "clock_24h": settings.get("clock_24h").map(|v| v == "true").unwrap_or(false),
+            "server_time_utc": chrono::Utc::now().to_rfc3339(),
         }))
     }
 
