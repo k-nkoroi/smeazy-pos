@@ -201,8 +201,8 @@ fn sqlite_row_to_json(row: &sqlx::sqlite::SqliteRow) -> Map<String, Value> {
         let val = match row.try_get_raw(idx) {
             Ok(raw) if raw.is_null() => Value::Null,
             Ok(raw) => {
-                let tname = raw.type_info().name();
-                match tname {
+                let ti = raw.type_info();
+                match ti.name() {
                     "INTEGER" => row
                         .try_get::<i64, _>(idx)
                         .map(Value::from)

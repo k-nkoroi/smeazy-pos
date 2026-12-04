@@ -139,7 +139,7 @@ pub async fn create_requisition(State(s): State<InvState>, Extension(ctx): Exten
     if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Insufficient permission to create purchase orders")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     let po = s.create_requisition(&bid, &ctx.user_id.to_string(), "Staff", req).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.po_create", "requisition", format!("Created purchase order {} ({} lines)", po.requisition.ref_number, po.lines.len())).actor(ctx.user_id.to_string()).entity(&po.requisition.id, po.requisition.ref_number.clone())).await;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.po_create", "requisition", format!("Created purchase order {} ({} lines)", po.req.ref_number, po.lines.len())).actor(ctx.user_id.to_string()).entity(&po.req.id, po.req.ref_number.clone())).await;
     Ok(ApiResponse::created(po))
 }
 pub async fn list_requisitions(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<Vec<Requisition>>>), ApiError> {
