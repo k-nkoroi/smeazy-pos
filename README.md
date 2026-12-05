@@ -1,6 +1,17 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v3.1.0)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v3.1.2)
 
 A modular, production-grade point-of-sale platform built for hospitality businesses (bars, restaurants, pools, accommodation). **Fully offline-first**: the Rust binary embeds SQLite and auto-creates the database on first run — no Docker, no PostgreSQL, no network required. Ships as a native Windows & Android app via Tauri 2, with LAN Network Pairing and full Supabase Cloud database sync.
+
+## What's new in 3.1.2
+
+**Rename / Edit Floor Tables.** Floor tables can now be renamed (and their area or max guest capacity edited) directly from the Floor Plan context menu (`⋮` or right-click) on both available and occupied tables. Renaming an occupied table atomically updates its open POS order and active Kitchen Display tickets and records an audit trail entry (`table.renamed`).
+
+**Remote Executive Portal (Read-Only Pull-Only JSON Storage).** Remote devices connecting via Supabase (especially Android phones/tablets that do not host a local POS server) now operate as a dedicated **Remote Executive Portal**:
+- Pulls read-only (`GET` only — never pushes or modifies cloud data) from Supabase and saves synced records locally as a JSON file (`remote_exec_data.json`).
+- After entering the Supabase Project URL and Anon Key, users are redirected directly to the **Remote Executive Login**, restricted exclusively to Executive / Owner accounts.
+- The Executive Insights dashboard reads directly from the local JSON snapshot (instant date-range switching & offline resilience), pulls fresh data from Supabase via the **Sync Now / Refresh** button, auto-syncs every **2 minutes** while active, and displays a live **Online / Offline** status indicator and offline banner so executives always know whether syncs are live or paused.
+
+**Android App Icon Parity.** Updated Android launcher, round, and adaptive icons (`mdpi` through `xxxhdpi` + `mipmap-anydpi-v26`) to match the Windows blue **S** (`#4F46E5`) icon.
 
 ## What's new in 3.1.0
 

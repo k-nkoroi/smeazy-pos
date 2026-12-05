@@ -2,9 +2,10 @@ import { useState, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Upload, Building2, Wifi, ArrowLeft, CheckCircle2, Cloud } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { authApi, syncApi, apiErrorMessage, probeServer, setServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
+import { authApi, apiErrorMessage, probeServer, setServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
+import { pullRemoteExecSnapshot } from '../lib/remoteExecStore'
 
 type OnboardMode = 'choose' | 'new' | 'network' | 'supabase'
 
@@ -71,29 +72,24 @@ export default function RegisterPage() {
   async function connectSupabaseCloud(e: React.FormEvent) {
     e.preventDefault()
     if (!supaUrl.trim() || !supaKey.trim()) {
-      return setSupaError('Enter both your Supabase Project URL and API Key')
+      return setSupaError('Enter both your Supabase Project URL and Anon Key')
     }
     setSupaBusy(true); setSupaError('')
     try {
-      setServerUrl(null) // use local embedded backend synced with Supabase Cloud
-      const res = await syncApi.bootstrap({
-        supabase_url: supaUrl.trim(),
-        supabase_key: supaKey.trim(),
-        auto_sync: true,
-      })
-      const d = res.data.data
+      setServerUrl(null) // pull-only remote JSON mode — no local backend server required
+      const res = await pullRemoteExecSnapshot(supaUrl.trim(), supaKey.trim())
       setSupabaseCloudConfig({ url: supaUrl.trim(), key: supaKey.trim(), enabled: true })
       setRegister(null)
       setBusiness({
-        id: d.business.id,
-        name: d.business.name,
-        industry_package: d.business.industry_package,
-        logo_url: d.business.logo_url ?? undefined,
+        id: res.snapshot.business.id,
+        name: res.snapshot.business.name,
+        industry_package: res.snapshot.business.industry_package,
+        logo_url: res.snapshot.business.logo_url ?? undefined,
       })
-      toast.success(`Synced ${d.business.name} from Supabase Cloud (${d.sync?.total_rows ?? 0} records)`)
-      navigate('/login')
+      toast.success(`Synced ${res.snapshot.business.name} (${res.totalRows.toLocaleString()} records). Sign in with your Executive account.`)
+      navigate('/login?mode=remote_exec')
     } catch (err: any) {
-      setSupaError(apiErrorMessage(err, 'Failed to sync from Supabase Cloud'))
+      setSupaError(err?.message ?? 'Failed to pull data from Supabase')
     } finally {
       setSupaBusy(false)
     }
@@ -159,8 +155,8 @@ export default function RegisterPage() {
                 <Cloud className="w-6 h-6 text-white" />
               </div>
               <div className="text-left">
-                <p className="text-white font-semibold">Connect via Supabase Cloud</p>
-                <p className="text-slate-400 text-sm">Remote sign-in &amp; full database sync from anywhere</p>
+                <p className="text-white font-semibold">Remote Executive Portal</p>
+                <p className="text-slate-400 text-sm">Read-only Supabase cloud access for Executives</p>
               </div>
             </button>
             <p className="text-center text-slate-400 text-sm mt-6">
@@ -240,9 +236,9 @@ export default function RegisterPage() {
               <div className="w-16 h-16 rounded-2xl bg-slate-700 flex items-center justify-center mx-auto mb-4">
                 <Cloud className="w-8 h-8 text-cyan-400" />
               </div>
-              <h2 className="text-white font-semibold text-lg mb-1">Connect via Supabase Cloud</h2>
+              <h2 className="text-white font-semibold text-lg mb-1">Remote Executive Portal</h2>
               <p className="text-slate-400 text-sm">
-                Sync your business database from Supabase so you can sign in remotely across Windows or Android with automatic cloud sync.
+                Pulls a read-only JSON snapshot from Supabase so Executives can view live analytics remotely on Android or Windows without a local server.
               </p>
             </div>
             <form onSubmit={connectSupabaseCloud} className="space-y-4">
@@ -253,7 +249,7 @@ export default function RegisterPage() {
                   placeholder="https://xxxx.supabase.co" inputMode="url" autoCapitalize="none" autoCorrect="off" autoFocus />
               </div>
               <div>
-                <label className="block text-sm font-medium text-slate-300 mb-1.5">Supabase Anon or Service Key</label>
+                <label className="block text-sm font-medium text-slate-300 mb-1.5">Supabase Anon Key</label>
                 <input type="password" value={supaKey} onChange={e => { setSupaKey(e.target.value); setSupaError('') }}
                   className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
                   placeholder="eyJhbGciOi..." />
@@ -261,7 +257,7 @@ export default function RegisterPage() {
               {supaError && <p className="text-sm text-red-400">{supaError}</p>}
               <button type="submit" disabled={supaBusy}
                 className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-semibold py-3 rounded-xl transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
-                {supaBusy ? <><Spinner size="sm" /> Syncing Database...</> : 'Connect & Sync Database'}
+                {supaBusy ? <><Spinner size="sm" /> Pulling Snapshot...</> : 'Connect & Continue to Exec Login'}
               </button>
             </form>
           </div>

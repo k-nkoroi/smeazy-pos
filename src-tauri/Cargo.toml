@@ -1,6 +1,6 @@
 [package]
 name = "smeazy-pos-app"
-version = "3.1.0"
+version = "3.1.2"
 edition = "2021"
 description = "SMEazy POS — Offline-first hospitality point of sale"
 
@@ -28,6 +28,7 @@ tauri-plugin-process = "2"
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
 url                = "2"
+argon2             = "0.5.3"
 
 [[bin]]
 name = "smeazy-pos-app"

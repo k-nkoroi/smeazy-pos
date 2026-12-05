@@ -24,16 +24,39 @@ pub async fn list_tables(State(s): State<TablesState>, Extension(ctx): Extension
     Ok(ApiResponse::ok(s.list_tables_with_status(&bid).await?))
 }
 pub async fn create_table(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateTableReq>) -> Result<(StatusCode, Json<ApiResponse<FloorTable>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to create tables"));
+    }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::created(s.create_table(&bid, req).await?))
+    let created = s.create_table(&bid, req).await?;
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(&bid, "table.created", "table", format!("Created table '{}' in {}", created.table_name, created.area_name))
+            .actor(ctx.user_id.to_string())
+            .entity(&created.id, &created.table_name),
+    ).await;
+    Ok(ApiResponse::created(created))
 }
 pub async fn update_table(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateTableReq>) -> Result<(StatusCode, Json<ApiResponse<FloorTable>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to update tables"));
+    }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::ok(s.update_table(&id, &bid, req).await?))
+    let actor = ctx.user_id.to_string();
+    Ok(ApiResponse::ok(s.update_table(&id, &bid, Some(&actor), req).await?))
 }
 pub async fn delete_table(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to delete tables"));
+    }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     s.delete_table(&id, &bid).await?;
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(&bid, "table.deleted", "table", format!("Removed table {}", id))
+            .actor(ctx.user_id.to_string())
+            .entity(&id, &id),
+    ).await;
     Ok(ApiResponse::ok(serde_json::json!({"deleted": true})))
 }
 pub async fn transfer_table(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<TransferTableReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {

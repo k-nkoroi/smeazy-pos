@@ -11,10 +11,12 @@ interface AuthState {
   user: UserPublic | null
   tenant: TenantPublic | null
   onboarding_complete: boolean
+  // True when signed in via Remote Executive Portal (pull-only Supabase JSON mode — no local backend)
+  isRemoteExec: boolean
   // POS lock state
   posLocked: boolean
 
-  setAuth: (data: { token: string; user: UserPublic; business?: BusinessPublic | null; tenant?: TenantPublic; onboarding_complete?: boolean }) => void
+  setAuth: (data: { token: string; user: UserPublic; business?: BusinessPublic | null; tenant?: TenantPublic; onboarding_complete?: boolean; isRemoteExec?: boolean }) => void
   setUser: (u: UserPublic) => void
   logout: () => void
   lockPos: () => void
@@ -39,17 +41,19 @@ interface DeviceState {
  * registration lives in a separate persisted store below.
  */
 export const useAuthStore = create<AuthState>()((set) => ({
-  token: null, user: null, tenant: null, onboarding_complete: false, posLocked: false,
+  token: null, user: null, tenant: null, onboarding_complete: false, isRemoteExec: false, posLocked: false,
   setAuth: (data) => {
     // Persist the business into the device store so onboarding is skipped next launch.
     if (data.business) useDeviceStore.getState().setBusiness(data.business)
     set({
       token: data.token, user: data.user, tenant: data.tenant ?? null,
-      onboarding_complete: data.onboarding_complete ?? true, posLocked: false,
+      onboarding_complete: data.onboarding_complete ?? true,
+      isRemoteExec: data.isRemoteExec ?? false,
+      posLocked: false,
     })
   },
   setUser: (u) => set({ user: u }),
-  logout: () => set({ token: null, user: null, tenant: null, onboarding_complete: false, posLocked: false }),
+  logout: () => set({ token: null, user: null, tenant: null, onboarding_complete: false, isRemoteExec: false, posLocked: false }),
   lockPos: () => set({ posLocked: true }),
   unlockPos: () => set({ posLocked: false }),
 }))

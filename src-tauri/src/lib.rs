@@ -121,6 +121,59 @@ async fn install_update(
     }
 }
 
+/// Remote Executive Portal: save pulled Supabase data as a local JSON file in app_data_dir.
+/// Works identically on Windows and Android without requiring any local backend server or SQLite DB.
+#[tauri::command]
+async fn save_remote_exec_json(app: tauri::AppHandle, json: String) -> Result<String, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    let target = data_dir.join("remote_exec_data.json");
+    let tmp = data_dir.join("remote_exec_data.json.tmp");
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
+    if std::fs::rename(&tmp, &target).is_err() {
+        std::fs::write(&target, json.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Remote Executive Portal: load previously synced JSON snapshot from app_data_dir.
+#[tauri::command]
+async fn load_remote_exec_json(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let target = data_dir.join("remote_exec_data.json");
+    if !target.exists() {
+        return Ok(None);
+    }
+    std::fs::read_to_string(&target)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Remote Executive Portal: clear cached local JSON snapshot on disconnect.
+#[tauri::command]
+async fn delete_remote_exec_json(app: tauri::AppHandle) -> Result<(), String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let target = data_dir.join("remote_exec_data.json");
+    if target.exists() {
+        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Verify an Argon2 PHC password hash locally on the device (Windows & Android)
+/// so Remote Executive login works directly against the pulled JSON snapshot.
+#[tauri::command]
+async fn verify_argon2_password(password: String, password_hash: String) -> Result<bool, String> {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    let Ok(parsed) = PasswordHash::new(&password_hash) else {
+        return Ok(false);
+    };
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -133,7 +186,14 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
-        .invoke_handler(tauri::generate_handler![check_for_update, install_update])
+        .invoke_handler(tauri::generate_handler![
+            check_for_update,
+            install_update,
+            save_remote_exec_json,
+            load_remote_exec_json,
+            delete_remote_exec_json,
+            verify_argon2_password
+        ])
         .setup(|app| {
             // Database lives in the OS app-data dir so it survives updates
             let data_dir = app.path().app_data_dir().expect("no app data dir");

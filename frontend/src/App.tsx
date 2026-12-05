@@ -4,6 +4,7 @@ import { useAuthStore, useDeviceStore } from './hooks/useAuth'
 import { can, defaultHomeForRoles, type Capability } from './lib/permissions'
 import { authApi } from './lib/api'
 import { useClockStore } from './lib/clock'
+import { loadRemoteExecSnapshot, getClockSettingsFromSnapshot } from './lib/remoteExecStore'
 import { PosLockGuard } from './components/shared/PosLockGuard'
 import LoginPage      from './pages/LoginPage'
 import RegisterPage   from './pages/RegisterPage'
@@ -33,8 +34,12 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 
 /** Requires a specific capability; falls back to the user's home if they lack it. */
 function RequireCap({ cap, children }: { cap: Capability; children: React.ReactNode }) {
-  const { token, user } = useAuthStore()
+  const { token, user, isRemoteExec } = useAuthStore()
   if (!token) return <Navigate to="/login" replace />
+  // Remote Executive Portal sessions are strictly scoped to the Executive Dashboard
+  if (isRemoteExec && cap !== 'executive_dashboard') {
+    return <Navigate to="/executive" replace />
+  }
   if (!can(user?.roles, cap)) {
     return <Navigate to={defaultHomeForRoles(user?.roles)} replace />
   }
@@ -44,17 +49,30 @@ function RequireCap({ cap, children }: { cap: Capability; children: React.ReactN
 export default function App() {
   const token = useAuthStore(s => s.token)
   const user = useAuthStore(s => s.user)
+  const isRemoteExec = useAuthStore(s => s.isRemoteExec)
   const business = useDeviceStore(s => s.business)
 
-  // Hydrate POS clock configuration from the backend whenever a user signs in.
+  // Hydrate POS clock configuration whenever a user signs in.
+  // In Remote Exec mode, read from the local JSON snapshot instead of calling 127.0.0.1:8000.
   useEffect(() => {
     if (!token) return
+    if (isRemoteExec) {
+      loadRemoteExecSnapshot()
+        .then(snap => {
+          if (snap) {
+            const bid = business?.id || snap.business.id
+            useClockStore.getState().syncFromSettings(getClockSettingsFromSnapshot(snap, bid))
+          }
+        })
+        .catch(() => {})
+      return
+    }
     authApi.paymentConfig()
       .then(r => useClockStore.getState().syncFromSettings(r.data.data))
       .catch(() => {})
-  }, [token])
+  }, [token, isRemoteExec, business?.id])
 
-  const home = token ? defaultHomeForRoles(user?.roles) : '/login'
+  const home = token ? (isRemoteExec ? '/executive' : defaultHomeForRoles(user?.roles)) : '/login'
 
   return (
     <Routes>

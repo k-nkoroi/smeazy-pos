@@ -489,7 +489,7 @@ export default function SettingsPage() {
             </label>
           </div>
           <p className="text-xs text-slate-500 mb-4">
-            Sync your entire SQLite database ({syncStatus?.tables_count ?? 34} tables: users, roles, orders, payments, refunds, inventory, stock takes, audit logs, and settings) to Supabase PostgreSQL so remote Windows, Android, or Web devices can sign in from anywhere via <strong>Connect via Supabase Cloud</strong> (in addition to local Wi-Fi pairing). Run <code className="bg-slate-100 px-1 py-0.5 rounded">supabase/full_schema.sql</code> in your Supabase SQL Editor first.
+            Sync your entire SQLite database ({syncStatus?.tables_count ?? 34} tables: users, roles, orders, payments, refunds, inventory, stock takes, audit logs, and settings) to Supabase PostgreSQL so Executives on remote Windows or Android devices can sign in via the read-only <strong>Remote Executive Portal</strong> (in addition to local Wi-Fi pairing). Run <code className="bg-slate-100 px-1 py-0.5 rounded">supabase/full_schema.sql</code> in your Supabase SQL Editor first.
           </p>
 
           <div className="space-y-3">

@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import {
   TrendingUp, TrendingDown, Sparkles, Download, Printer, RefreshCw,
   DollarSign, Users, Layers, ShieldAlert, Clock, Award, AlertTriangle, PieChart as PieIcon, BarChart3,
+  Wifi, WifiOff, Cloud,
 } from 'lucide-react'
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
@@ -11,9 +12,21 @@ import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
 import { Spinner } from '../components/shared/Spinner'
-import { analyticsApi } from '../lib/api'
-import { saveBlob } from '../lib/download'
-import { getPosTodayIso, getPosNow } from '../lib/clock'
+import { analyticsApi, getSupabaseCloudConfig } from '../lib/api'
+import { saveBlob, saveTextFile } from '../lib/download'
+import { getPosTodayIso, getPosNow, posTimeAgo, formatPosDateTime, useClockStore } from '../lib/clock'
+import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
+import {
+  REMOTE_EXEC_AUTO_SYNC_INTERVAL_MS,
+  loadRemoteExecSnapshot,
+  pullRemoteExecSnapshot,
+  getClockSettingsFromSnapshot,
+  type RemoteExecSnapshot,
+} from '../lib/remoteExecStore'
+import {
+  computeExecutiveInsightsFromSnapshot,
+  exportExecutiveBriefCsv,
+} from '../lib/remoteExecAnalytics'
 
 type Lens = 'overview' | 'demand' | 'menu' | 'staff' | 'risk'
 type Preset = 'today' | '7d' | '30d' | '90d' | 'custom'
@@ -55,6 +68,9 @@ function GrowthBadge({ value }: { value?: number | null }) {
 }
 
 export default function ExecutiveDashboardPage() {
+  const isRemoteExec = useAuthStore(s => s.isRemoteExec)
+  const business = useDeviceStore(s => s.business)
+
   const [lens, setLens] = useState<Lens>('overview')
   const [preset, setPreset] = useState<Preset>('30d')
   const [startDate, setStartDate] = useState(() => daysAgoIso(30))
@@ -63,6 +79,17 @@ export default function ExecutiveDashboardPage() {
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [menuClassFilter, setMenuClassFilter] = useState<string>('all')
+
+  // Remote JSON snapshot + Online/Offline & auto-sync state
+  const [snapshot, setSnapshot] = useState<RemoteExecSnapshot | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  )
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null)
+  const [, setTimeTick] = useState(0)
+  const syncingRef = useRef(false)
+  const lastSyncMsRef = useRef<number>(0)
 
   function applyPreset(p: Preset) {
     setPreset(p)
@@ -73,26 +100,157 @@ export default function ExecutiveDashboardPage() {
     else if (p === '90d') { setStartDate(daysAgoIso(90)); setEndDate(today) }
   }
 
-  async function load() {
+  /** Pull fresh read-only JSON snapshot from Supabase (Remote Exec mode only). */
+  const syncFromSupabase = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!isRemoteExec || syncingRef.current) return
+    const cfg = getSupabaseCloudConfig()
+    if (!cfg?.url || !cfg?.key) return
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsOnline(false)
+      if (!opts?.silent) {
+        toast.error('You are offline — showing last synced local snapshot')
+      }
+      return
+    }
+
+    syncingRef.current = true
+    setSyncing(true)
+    try {
+      const res = await pullRemoteExecSnapshot(cfg.url, cfg.key)
+      setSnapshot(res.snapshot)
+      setLastSyncedAt(res.snapshot.syncedAt)
+      lastSyncMsRef.current = Date.now()
+      setIsOnline(true)
+      const bid = business?.id || res.snapshot.business.id
+      useClockStore.getState().syncFromSettings(getClockSettingsFromSnapshot(res.snapshot, bid))
+      if (!opts?.silent) {
+        toast.success(`Synced ${res.totalRows.toLocaleString()} records from Supabase`)
+      }
+    } catch (err: any) {
+      setIsOnline(false)
+      if (!opts?.silent) {
+        toast.error(err?.message ?? 'Sync failed — showing cached local snapshot')
+      }
+    } finally {
+      syncingRef.current = false
+      setSyncing(false)
+    }
+  }, [isRemoteExec, business?.id])
+
+  // Track browser/OS online & offline events (and auto-sync when connection returns)
+  useEffect(() => {
+    function handleOnline() {
+      setIsOnline(true)
+      if (isRemoteExec) {
+        syncFromSupabase({ silent: true })
+      }
+    }
+    function handleOffline() {
+      setIsOnline(false)
+    }
+    window.addEventListener('online', handleOnline)
+    window.addEventListener('offline', handleOffline)
+    return () => {
+      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleOffline)
+    }
+  }, [isRemoteExec, syncFromSupabase])
+
+  // Remote Exec mode: hydrate immediately from saved local JSON file, then auto-sync every 2 minutes
+  useEffect(() => {
+    if (!isRemoteExec) return
+    let cancelled = false
+
+    loadRemoteExecSnapshot().then(snap => {
+      if (cancelled) return
+      if (snap) {
+        setSnapshot(snap)
+        setLastSyncedAt(snap.syncedAt)
+        const ts = Date.parse(snap.syncedAt)
+        if (!Number.isNaN(ts)) lastSyncMsRef.current = ts
+        setLoading(false)
+      }
+      // Run an initial silent background pull so fresh numbers arrive automatically
+      syncFromSupabase({ silent: true }).finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    })
+
+    const syncTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncFromSupabase({ silent: true })
+      }
+    }, REMOTE_EXEC_AUTO_SYNC_INTERVAL_MS)
+
+    function handleVisibility() {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastSyncMsRef.current >= REMOTE_EXEC_AUTO_SYNC_INTERVAL_MS
+      ) {
+        syncFromSupabase({ silent: true })
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    // Keep "Synced Xm ago" relative label fresh
+    const labelTimer = setInterval(() => setTimeTick(t => t + 1), 30_000)
+
+    return () => {
+      cancelled = true
+      clearInterval(syncTimer)
+      clearInterval(labelTimer)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
+  }, [isRemoteExec, syncFromSupabase])
+
+  // Recompute Executive Insights whenever date range or JSON snapshot changes
+  const load = useCallback(async () => {
+    if (isRemoteExec) {
+      if (!snapshot) return
+      const bid = business?.id || snapshot.business.id
+      const report = computeExecutiveInsightsFromSnapshot(snapshot, bid, startDate, endDate)
+      setData(report)
+      setLoading(false)
+      return
+    }
     setLoading(true)
     try {
       const res = await analyticsApi.executive({ start_date: startDate, end_date: endDate })
       setData(res.data.data)
+      setLastSyncedAt(new Date().toISOString())
+      setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine !== false : true)
     } catch (e: any) {
+      if (!e?.response) setIsOnline(false)
       toast.error(e.response?.data?.error?.message ?? 'Failed to load Executive Insights')
     } finally {
       setLoading(false)
     }
-  }
+  }, [isRemoteExec, snapshot, business?.id, startDate, endDate])
 
-  useEffect(() => { load() }, [startDate, endDate])
+  useEffect(() => { load() }, [load])
+
+  async function handleRefresh() {
+    if (isRemoteExec) {
+      await syncFromSupabase({ silent: false })
+    } else {
+      await load()
+    }
+  }
 
   async function handleExport() {
     setExporting(true)
     try {
-      const res = await analyticsApi.exportExecutive({ start_date: startDate, end_date: endDate })
-      const ok = await saveBlob(`smeazy_executive_brief_${startDate}_${endDate}.csv`, res.data)
-      if (ok) toast.success('Executive brief exported (CSV)')
+      if (isRemoteExec) {
+        if (!data) return
+        const csv = exportExecutiveBriefCsv(data)
+        const ok = await saveTextFile(`smeazy_executive_brief_${startDate}_${endDate}.csv`, csv, 'text/csv')
+        if (ok) toast.success('Executive brief exported (CSV)')
+      } else {
+        const res = await analyticsApi.exportExecutive({ start_date: startDate, end_date: endDate })
+        const ok = await saveBlob(`smeazy_executive_brief_${startDate}_${endDate}.csv`, res.data)
+        if (ok) toast.success('Executive brief exported (CSV)')
+      }
     } catch (e: any) {
       toast.error(e.response?.data?.error?.message ?? 'Export failed')
     } finally {
@@ -118,10 +276,59 @@ export default function ExecutiveDashboardPage() {
   return (
     <Layout>
       {/* Header & Controls */}
-      <div className="mb-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="mb-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[11px] font-bold uppercase tracking-wider mb-1.5">
-            <Sparkles className="w-3 h-3" /> Executive Intelligence
+          <div className="flex flex-wrap items-center gap-2 mb-1.5">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[11px] font-bold uppercase tracking-wider">
+              <Sparkles className="w-3 h-3" /> Executive Intelligence
+            </div>
+            {/* Online / Offline & Sync Status Indicator */}
+            <div
+              className={clsx(
+                'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border',
+                syncing
+                  ? 'bg-cyan-50 text-cyan-700 border-cyan-200'
+                  : isOnline
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-rose-50 text-rose-700 border-rose-200'
+              )}
+              title={
+                lastSyncedAt
+                  ? `Last synced: ${formatPosDateTime(lastSyncedAt)}`
+                  : 'Connection status'
+              }
+            >
+              {syncing ? (
+                <>
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <span>Syncing Cloud...</span>
+                </>
+              ) : isOnline ? (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  <Wifi className="w-3 h-3" />
+                  <span>Online</span>
+                  {isRemoteExec && lastSyncedAt && (
+                    <span className="font-normal text-emerald-700/80">· Synced {posTimeAgo(lastSyncedAt)}</span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-rose-500" />
+                  <WifiOff className="w-3 h-3" />
+                  <span>Offline</span>
+                  {isRemoteExec && lastSyncedAt && (
+                    <span className="font-normal text-rose-700/80">· Cached {posTimeAgo(lastSyncedAt)}</span>
+                  )}
+                </>
+              )}
+            </div>
+            {isRemoteExec && (
+              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-600 text-[11px] font-medium">
+                <Cloud className="w-3 h-3 text-cyan-600" />
+                <span>Pull-Only JSON · Auto-sync 2m</span>
+              </div>
+            )}
           </div>
           <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">Executive Insights &amp; Reports</h1>
           <p className="text-slate-500 text-xs sm:text-sm mt-0.5">
@@ -136,11 +343,39 @@ export default function ExecutiveDashboardPage() {
           <button onClick={() => window.print()} className="btn-secondary text-xs sm:text-sm py-2 px-3">
             <Printer className="w-4 h-4" /> Print / PDF
           </button>
-          <button onClick={load} className="btn-secondary p-2.5" title="Refresh">
-            <RefreshCw className={clsx('w-4 h-4', loading && 'animate-spin')} />
+          <button
+            onClick={handleRefresh}
+            disabled={syncing || loading}
+            className="btn-secondary p-2.5 flex items-center gap-1.5 text-xs sm:text-sm"
+            title={isRemoteExec ? 'Pull latest records from Supabase Cloud' : 'Refresh'}
+          >
+            <RefreshCw className={clsx('w-4 h-4', (loading || syncing) && 'animate-spin')} />
+            {isRemoteExec && <span className="hidden sm:inline font-semibold">{syncing ? 'Syncing...' : 'Sync Now'}</span>}
           </button>
         </div>
       </div>
+
+      {/* Offline warning banner so Exec immediately sees syncs are paused */}
+      {!isOnline && (
+        <div className="mb-4 rounded-xl bg-amber-50 border border-amber-300 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-amber-900 print:hidden">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>
+              <strong>Connection lost — live sync paused.</strong>{' '}
+              {isRemoteExec
+                ? `Showing locally saved JSON records${lastSyncedAt ? ` from ${formatPosDateTime(lastSyncedAt)}` : ''}. Auto-sync will resume automatically once back online.`
+                : 'Your device is offline. Reconnect to load updated figures.'}
+            </span>
+          </div>
+          <button
+            onClick={handleRefresh}
+            disabled={syncing}
+            className="px-3 py-1 rounded-lg bg-amber-200/80 hover:bg-amber-300 text-amber-950 font-semibold text-xs shrink-0"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
 
       {/* Date Range & Lens Bar */}
       <div className="card p-3 sm:p-4 mb-5 flex flex-col xl:flex-row xl:items-center justify-between gap-3 print:hidden">

@@ -17,13 +17,13 @@ interface SidebarProps {
 export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { user, logout } = useAuthStore()
+  const { user, logout, isRemoteExec } = useAuthStore()
   const business = useDeviceStore(s => s.business)
   const roles = user?.roles
-  const execOnly = isExecutiveOnly(roles)
+  const execOnly = isExecutiveOnly(roles) || isRemoteExec
   const [pendingRefunds, setPendingRefunds] = useState(0)
 
-  const canApproveRefunds = can(roles, 'refund_approve')
+  const canApproveRefunds = can(roles, 'refund_approve') && !isRemoteExec
   useEffect(() => {
     if (!canApproveRefunds) return
     refundsApi.list({ status: 'pending' })
@@ -33,22 +33,22 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
 
   const nav: { href: string; label: string; icon: any; show: boolean; badge?: number; accent?: boolean }[] = [
     { href: '/executive',     label: 'Executive Insights', icon: Sparkles,        show: can(roles, 'executive_dashboard'), accent: true },
-    { href: '/dashboard',     label: 'Dashboard',          icon: LayoutDashboard, show: can(roles, 'dashboard') },
-    { href: '/orders',        label: 'Orders',             icon: FileText,        show: can(roles, 'orders') },
-    { href: '/refunds',       label: 'Refunds',            icon: RotateCcw,       show: can(roles, 'refund_request'), badge: pendingRefunds },
-    { href: '/floor',         label: 'Floor Plan',         icon: Grid3X3,         show: can(roles, 'pos') },
-    { href: '/kitchen',       label: 'Kitchen',            icon: UtensilsCrossed, show: can(roles, 'kitchen') },
-    { href: '/inventory',     label: 'Inventory',          icon: Package,         show: can(roles, 'inventory') },
-    { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: can(roles, 'accommodation') },
-    { href: '/customers',     label: 'Customers',          icon: Wallet,          show: can(roles, 'customers') },
-    { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: can(roles, 'analytics') },
-    { href: '/registers',     label: 'Registers',          icon: CreditCard,      show: can(roles, 'registers') },
-    { href: '/staff',         label: 'Staff',              icon: Users,           show: can(roles, 'staff') },
-    { href: '/logs',          label: 'Logs',               icon: ScrollText,      show: can(roles, 'logs') },
-    { href: '/settings',      label: 'Settings',           icon: Settings,        show: can(roles, 'settings') },
+    { href: '/dashboard',     label: 'Dashboard',          icon: LayoutDashboard, show: !isRemoteExec && can(roles, 'dashboard') },
+    { href: '/orders',        label: 'Orders',             icon: FileText,        show: !isRemoteExec && can(roles, 'orders') },
+    { href: '/refunds',       label: 'Refunds',            icon: RotateCcw,       show: !isRemoteExec && can(roles, 'refund_request'), badge: pendingRefunds },
+    { href: '/floor',         label: 'Floor Plan',         icon: Grid3X3,         show: !isRemoteExec && can(roles, 'pos') },
+    { href: '/kitchen',       label: 'Kitchen',            icon: UtensilsCrossed, show: !isRemoteExec && can(roles, 'kitchen') },
+    { href: '/inventory',     label: 'Inventory',          icon: Package,         show: !isRemoteExec && can(roles, 'inventory') },
+    { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: !isRemoteExec && can(roles, 'accommodation') },
+    { href: '/customers',     label: 'Customers',          icon: Wallet,          show: !isRemoteExec && can(roles, 'customers') },
+    { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: !isRemoteExec && can(roles, 'analytics') },
+    { href: '/registers',     label: 'Registers',          icon: CreditCard,      show: !isRemoteExec && can(roles, 'registers') },
+    { href: '/staff',         label: 'Staff',              icon: Users,           show: !isRemoteExec && can(roles, 'staff') },
+    { href: '/logs',          label: 'Logs',               icon: ScrollText,      show: !isRemoteExec && can(roles, 'logs') },
+    { href: '/settings',      label: 'Settings',           icon: Settings,        show: !isRemoteExec && can(roles, 'settings') },
   ].filter(n => n.show)
 
-  const hasPos = can(roles, 'pos')
+  const hasPos = !isRemoteExec && can(roles, 'pos')
 
   const sidebarContent = (
     <div className="flex flex-col h-full">
@@ -62,7 +62,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {execOnly ? 'Executive Suite · v3.1' : 'SMEazy POS · v3.1'}
+              {isRemoteExec ? 'Remote Exec · v3.1.2' : execOnly ? 'Executive Suite · v3.1.2' : 'SMEazy POS · v3.1.2'}
             </p>
           </div>
         </div>

@@ -13,7 +13,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const location = useLocation()
   const roles = useAuthStore(s => s.user?.roles)
-  const execOnly = isExecutiveOnly(roles)
+  const isRemoteExec = useAuthStore(s => s.isRemoteExec)
+  const execOnly = isExecutiveOnly(roles) || isRemoteExec
   const pairedLan = getServerUrl()
   const cloudCfg = getSupabaseCloudConfig()
 
@@ -46,13 +47,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <Menu className="w-5 h-5" />
             </button>
             <div className="text-xs text-slate-300 font-medium truncate hidden sm:flex items-center gap-2">
-              <span>{execOnly ? 'SMEazy Executive Suite' : 'SMEazy POS'}</span>
-              {cloudCfg?.enabled && (
+              <span>{isRemoteExec ? 'SMEazy Remote Executive Portal' : execOnly ? 'SMEazy Executive Suite' : 'SMEazy POS'}</span>
+              {isRemoteExec && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-950 border border-cyan-800 text-cyan-300 text-[10px] font-semibold">
+                  <Cloud className="w-3 h-3" /> Read-Only JSON
+                </span>
+              )}
+              {!isRemoteExec && cloudCfg?.enabled && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-950 border border-cyan-800 text-cyan-300 text-[10px] font-semibold">
                   <Cloud className="w-3 h-3" /> Cloud
                 </span>
               )}
-              {pairedLan && (
+              {!isRemoteExec && pairedLan && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-800 text-emerald-300 text-[10px] font-semibold">
                   <Wifi className="w-3 h-3" /> LAN
                 </span>

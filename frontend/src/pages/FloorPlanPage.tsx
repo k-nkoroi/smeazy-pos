@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, RefreshCw, ArrowRight, LayoutDashboard, Trash2, CreditCard, MoreVertical } from 'lucide-react'
+import { Plus, RefreshCw, ArrowRight, LayoutDashboard, Trash2, CreditCard, MoreVertical, Pencil } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { tablesApi, posApi, authApi } from '../lib/api'
@@ -36,6 +36,11 @@ export default function FloorPlanPage() {
   const [newTableArea, setNewTableArea] = useState('Main Hall')
   const [newTableCapacity, setNewTableCapacity] = useState('')
   const [showAddTable, setShowAddTable] = useState(false)
+  const [editTableModal, setEditTableModal] = useState<TableStatus | null>(null)
+  const [editTableName, setEditTableName] = useState('')
+  const [editTableArea, setEditTableArea] = useState('')
+  const [editTableCapacity, setEditTableCapacity] = useState('')
+  const [savingTable, setSavingTable] = useState(false)
   const [opening, setOpening] = useState(false)
   const intervalRef = useRef<any>(null)
   const [assignWaitstaffOrder, setAssignWaitstaffOrder] = useState<string|null>(null)
@@ -115,12 +120,49 @@ export default function FloorPlanPage() {
   }
 
   async function addTable() {
-    if (!newTableName) return toast.error('Table name required')
+    if (!newTableName.trim()) return toast.error('Table name required')
     try {
-      await tablesApi.create({ table_name: newTableName, area_name: newTableArea, capacity: newTableCapacity ? parseInt(newTableCapacity) : undefined })
+      await tablesApi.create({ table_name: newTableName.trim(), area_name: newTableArea.trim() || 'Main Hall', capacity: newTableCapacity ? parseInt(newTableCapacity) : undefined })
       toast.success('Table added')
       setShowAddTable(false); setNewTableName(''); setNewTableCapacity(''); load()
-    } catch { toast.error('Failed to add table') }
+    } catch (err: any) { toast.error(err.response?.data?.error?.message ?? 'Failed to add table') }
+  }
+
+  function openRenameModal(table: TableStatus) {
+    setContextMenu(null)
+    setEditTableModal(table)
+    setEditTableName(table.table_name)
+    setEditTableArea(table.area_name)
+    setEditTableCapacity(table.capacity ? String(table.capacity) : '4')
+  }
+
+  async function saveTableChanges(e?: React.FormEvent) {
+    e?.preventDefault()
+    if (!editTableModal) return
+    const trimmedName = editTableName.trim()
+    if (!trimmedName) return toast.error('Table name is required')
+    const trimmedArea = editTableArea.trim() || editTableModal.area_name
+    const parsedCap = editTableCapacity ? parseInt(editTableCapacity, 10) : editTableModal.capacity
+    if (!Number.isFinite(parsedCap) || parsedCap < 1) return toast.error('Max guests must be at least 1')
+    setSavingTable(true)
+    try {
+      await tablesApi.update(editTableModal.id, {
+        table_name: trimmedName,
+        area_name: trimmedArea,
+        capacity: parsedCap,
+      })
+      toast.success(
+        trimmedName !== editTableModal.table_name
+          ? `Table renamed to "${trimmedName}"`
+          : `Updated table "${trimmedName}"`
+      )
+      setEditTableModal(null)
+      load()
+    } catch (err: any) {
+      toast.error(err.response?.data?.error?.message ?? 'Failed to update table')
+    } finally {
+      setSavingTable(false)
+    }
   }
 
   return (
@@ -274,6 +316,10 @@ export default function FloorPlanPage() {
             <div className="px-4 py-2 text-xs font-semibold text-slate-400 border-b border-slate-700">
               Table {contextMenu.table.table_name}
             </div>
+            <button className="w-full text-left px-4 py-2.5 text-sm text-white hover:bg-slate-700 flex items-center gap-2"
+              onClick={() => openRenameModal(contextMenu.table)}>
+              <Pencil className="w-4 h-4 text-brand-400" /> Rename / Edit Table
+            </button>
             {contextMenu.table.status === 'occupied' && (
               <>
                 <button className="w-full text-left px-4 py-2.5 text-sm text-white hover:bg-slate-700 flex items-center gap-2"
@@ -436,6 +482,56 @@ export default function FloorPlanPage() {
               <button className="btn-secondary" onClick={() => setShowAddTable(false)}>Cancel</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Rename / Edit table modal */}
+      {editTableModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-70 flex items-center justify-center z-50 p-4">
+          <form onSubmit={saveTableChanges} className="bg-slate-800 rounded-2xl p-6 w-full max-w-sm border border-slate-600">
+            <h2 className="text-white font-bold text-lg mb-1">Rename / Edit Table</h2>
+            <p className="text-slate-400 text-xs mb-4">
+              {editTableModal.status === 'occupied'
+                ? 'Active open order and kitchen tickets will automatically update to the new name.'
+                : 'Update the display name, floor area, or guest capacity.'}
+            </p>
+            <div className="mb-4">
+              <label className="block text-sm font-medium text-slate-300 mb-2">Table name / number</label>
+              <input
+                className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-brand-500"
+                placeholder="e.g. T9, VIP Lounge, Terrace 1"
+                value={editTableName}
+                onChange={e => setEditTableName(e.target.value)}
+                autoFocus
+                onFocus={e => e.currentTarget.select()}
+              />
+            </div>
+            <div className="mb-4">
+              <label className="block text-sm font-medium text-slate-300 mb-2">Area</label>
+              <input
+                className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3 py-2.5 text-white text-sm focus:outline-none focus:border-brand-500"
+                placeholder="Main Hall"
+                value={editTableArea}
+                onChange={e => setEditTableArea(e.target.value)}
+              />
+            </div>
+            <div className="mb-5">
+              <label className="block text-sm font-medium text-slate-300 mb-2">Max guests</label>
+              <input
+                type="number"
+                min="1"
+                className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3 py-2.5 text-white text-sm focus:outline-none focus:border-brand-500"
+                value={editTableCapacity}
+                onChange={e => setEditTableCapacity(e.target.value)}
+              />
+            </div>
+            <div className="flex gap-3">
+              <button type="submit" disabled={savingTable} className="flex-1 btn-primary flex items-center justify-center">
+                {savingTable ? <Spinner size="sm" /> : 'Save Changes'}
+              </button>
+              <button type="button" className="btn-secondary" onClick={() => setEditTableModal(null)}>Cancel</button>
+            </div>
+          </form>
         </div>
       )}
     </div>

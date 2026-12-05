@@ -1,36 +1,64 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { LayoutDashboard, Store, ArrowLeft, Delete, Cloud, RefreshCw } from 'lucide-react'
+import { useState, useEffect } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { LayoutDashboard, Store, ArrowLeft, Delete, Cloud, RefreshCw, Sparkles, Settings2 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import {
-  authApi, syncApi, apiErrorMessage,
+  authApi, apiErrorMessage,
   getServerUrl, setServerUrl,
   getSupabaseCloudConfig, setSupabaseCloudConfig,
 } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { defaultHomeForRoles } from '../lib/permissions'
 import { Spinner } from '../components/shared/Spinner'
+import { useClockStore, posTimeAgo } from '../lib/clock'
+import {
+  pullRemoteExecSnapshot,
+  loadRemoteExecSnapshot,
+  clearRemoteExecSnapshot,
+  authenticateRemoteExec,
+  getClockSettingsFromSnapshot,
+  getRemoteExecMeta,
+} from '../lib/remoteExecStore'
 
-type Mode = 'choose' | 'admin' | 'pos' | 'cloud'
+type Mode = 'choose' | 'admin' | 'pos' | 'cloud' | 'remote_exec'
 
 export default function LoginPage() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const setAuth = useAuthStore(s => s.setAuth)
   const business = useDeviceStore(s => s.business)
   const setBusiness = useDeviceStore(s => s.setBusiness)
   const clearBusiness = useDeviceStore(s => s.clearBusiness)
-  const [mode, setMode] = useState<Mode>('choose')
+
+  const existingCloud = getSupabaseCloudConfig()
+  const remoteMeta = getRemoteExecMeta()
+
+  // If redirected from onboarding (?mode=remote_exec), jump directly to Remote Executive Login
+  const [mode, setMode] = useState<Mode>(() => {
+    const m = searchParams.get('mode')
+    if (m === 'remote_exec' && existingCloud?.enabled) return 'remote_exec'
+    if (m === 'cloud') return 'cloud'
+    return 'choose'
+  })
+
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [pin, setPin] = useState('')
   const [loading, setLoading] = useState(false)
 
-  // Supabase Cloud Connect state
-  const existingCloud = getSupabaseCloudConfig()
+  // Remote Executive Portal (Supabase pull-only JSON) state
   const [supaUrl, setSupaUrl] = useState(existingCloud?.url ?? '')
   const [supaKey, setSupaKey] = useState(existingCloud?.key ?? '')
   const [syncingCloud, setSyncingCloud] = useState(false)
+
+  useEffect(() => {
+    const m = searchParams.get('mode')
+    if (m === 'remote_exec' || m === 'cloud') {
+      setMode(m)
+      setSearchParams({}, { replace: true })
+    }
+  }, [searchParams, setSearchParams])
 
   async function adminLogin(e: React.FormEvent) {
     e.preventDefault()
@@ -59,39 +87,70 @@ export default function LoginPage() {
     } finally { setLoading(false) }
   }
 
-  async function syncSupabaseCloud(e?: React.FormEvent) {
+  /**
+   * Pull read-only JSON snapshot directly from Supabase (no local server required),
+   * save locally, and redirect immediately to the Remote Executive Login screen.
+   */
+  async function connectRemoteExecPortal(e?: React.FormEvent) {
     e?.preventDefault()
-    if (!supaUrl.trim() || !supaKey.trim()) return toast.error('Enter Supabase URL and Key')
+    if (!supaUrl.trim() || !supaKey.trim()) return toast.error('Enter Supabase Project URL and Anon Key')
     setSyncingCloud(true)
     try {
       setServerUrl(null)
-      const res = await syncApi.bootstrap({
-        supabase_url: supaUrl.trim(),
-        supabase_key: supaKey.trim(),
-        auto_sync: true,
-      })
-      const d = res.data.data
+      const res = await pullRemoteExecSnapshot(supaUrl.trim(), supaKey.trim())
       setSupabaseCloudConfig({ url: supaUrl.trim(), key: supaKey.trim(), enabled: true })
-      if (d?.business) {
-        setBusiness({
-          id: d.business.id,
-          name: d.business.name,
-          industry_package: d.business.industry_package,
-          logo_url: d.business.logo_url ?? undefined,
-        })
-      }
-      toast.success(`Synced ${d?.business?.name ?? 'database'} from Supabase Cloud (${d?.sync?.total_rows ?? 0} rows)`)
-      setMode('choose')
+      setBusiness({
+        id: res.snapshot.business.id,
+        name: res.snapshot.business.name,
+        industry_package: res.snapshot.business.industry_package,
+        logo_url: res.snapshot.business.logo_url ?? undefined,
+      })
+      toast.success(`Synced ${res.snapshot.business.name} (${res.totalRows.toLocaleString()} records). Sign in with your Executive account.`)
+      setMode('remote_exec')
     } catch (err: any) {
-      toast.error(apiErrorMessage(err, 'Supabase Cloud sync failed'))
+      toast.error(err?.message ?? 'Failed to pull data from Supabase')
     } finally {
       setSyncingCloud(false)
     }
   }
 
-  function leaveServer() {
+  /**
+   * Authenticate an Executive account locally against the pulled JSON snapshot.
+   * Non-executive operational accounts are denied remote access.
+   */
+  async function remoteExecLogin(e: React.FormEvent) {
+    e.preventDefault()
+    if (!email.trim() || !password) return toast.error('Enter your Executive email and password')
+    setLoading(true)
+    try {
+      let snapshot = await loadRemoteExecSnapshot()
+      if (!snapshot) {
+        const cfg = getSupabaseCloudConfig()
+        if (!cfg?.url || !cfg?.key) {
+          toast.error('Enter your Supabase URL and Anon Key first')
+          setMode('cloud')
+          return
+        }
+        const pulled = await pullRemoteExecSnapshot(cfg.url, cfg.key)
+        snapshot = pulled.snapshot
+      }
+
+      const authData = await authenticateRemoteExec(snapshot, email, password)
+      useClockStore.getState().syncFromSettings(
+        getClockSettingsFromSnapshot(snapshot, authData.business.id)
+      )
+      setAuth(authData)
+      navigate('/executive')
+    } catch (err: any) {
+      toast.error(err?.message ?? 'Executive sign-in failed')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function leaveServer() {
     setServerUrl(null)
-    setSupabaseCloudConfig(null)
+    await clearRemoteExecSnapshot()
     clearBusiness()
     navigate('/register')
   }
@@ -103,6 +162,14 @@ export default function LoginPage() {
     if (next.length === 4) posLogin(next)
   }
 
+  function openRemotePortal() {
+    if (existingCloud?.enabled) {
+      setMode('remote_exec')
+    } else {
+      setMode('cloud')
+    }
+  }
+
   const Logo = () => (
     <div className="text-center mb-8">
       {business?.logo_url
@@ -111,7 +178,7 @@ export default function LoginPage() {
       <h1 className="text-2xl font-bold text-white">{business?.name ?? 'SMEazy POS'}</h1>
       {existingCloud?.enabled && (
         <span className="inline-flex items-center gap-1.5 mt-2 px-2.5 py-0.5 rounded-full bg-cyan-950 border border-cyan-700 text-cyan-300 text-xs font-medium">
-          <Cloud className="w-3 h-3" /> Supabase Cloud Synced
+          <Sparkles className="w-3 h-3" /> Remote Executive Portal Ready
         </span>
       )}
     </div>
@@ -131,7 +198,7 @@ export default function LoginPage() {
               </div>
               <div className="text-left">
                 <p className="text-white font-semibold">Dashboard &amp; Executive</p>
-                <p className="text-slate-400 text-sm">Sign in with email &amp; password</p>
+                <p className="text-slate-400 text-sm">Local / LAN sign in with email &amp; password</p>
               </div>
             </button>
             <button onClick={() => setMode('pos')}
@@ -144,16 +211,21 @@ export default function LoginPage() {
                 <p className="text-slate-400 text-sm">Staff sign in with 4-digit PIN</p>
               </div>
             </button>
-            <button onClick={() => setMode('cloud')}
-              className="w-full bg-slate-800/70 hover:bg-slate-700 border border-slate-700 hover:border-cyan-500 rounded-2xl p-4 flex items-center gap-4 transition-all">
-              <div className="w-10 h-10 rounded-xl bg-cyan-600/90 flex items-center justify-center shrink-0">
+            <button onClick={openRemotePortal}
+              className="w-full bg-gradient-to-r from-slate-800 to-indigo-950/80 hover:from-slate-700 hover:to-indigo-900/80 border border-cyan-700/60 hover:border-cyan-400 rounded-2xl p-4 flex items-center gap-4 transition-all">
+              <div className="w-11 h-11 rounded-xl bg-cyan-600 flex items-center justify-center shrink-0">
                 <Cloud className="w-5 h-5 text-white" />
               </div>
               <div className="text-left flex-1 min-w-0">
-                <p className="text-white font-semibold text-sm">
-                  {existingCloud?.enabled ? 'Sync / Switch Supabase Cloud' : 'Connect via Supabase Cloud'}
+                <p className="text-white font-semibold text-sm flex items-center gap-1.5">
+                  <span>Remote Executive Portal</span>
+                  <span className="px-1.5 py-0.5 rounded bg-cyan-950 border border-cyan-700 text-cyan-300 text-[10px] font-bold uppercase">Exec</span>
                 </p>
-                <p className="text-slate-400 text-xs">Remote database sync across Windows &amp; Android</p>
+                <p className="text-slate-400 text-xs mt-0.5">
+                  {existingCloud?.enabled
+                    ? 'Sign in with Executive account (read-only Supabase)'
+                    : 'Connect via Supabase for read-only Executive insights'}
+                </p>
               </div>
             </button>
 
@@ -164,7 +236,7 @@ export default function LoginPage() {
             )}
             {(getServerUrl() || existingCloud?.enabled) && (
               <p className="text-center text-slate-500 text-xs mt-5">
-                {getServerUrl() ? `LAN Server ${getServerUrl()}` : 'Supabase Cloud'} ·{' '}
+                {getServerUrl() ? `LAN Server ${getServerUrl()}` : 'Remote Executive Portal (Supabase)'} ·{' '}
                 <button type="button" onClick={leaveServer} className="text-brand-400 hover:underline">Change</button>
               </p>
             )}
@@ -227,16 +299,16 @@ export default function LoginPage() {
         )}
 
         {mode === 'cloud' && (
-          <form onSubmit={syncSupabaseCloud} className="bg-slate-800 rounded-2xl p-6 space-y-4 border border-slate-700">
-            <button type="button" onClick={() => setMode('choose')} className="flex items-center gap-1 text-slate-400 hover:text-white text-sm">
+          <form onSubmit={connectRemoteExecPortal} className="bg-slate-800 rounded-2xl p-6 space-y-4 border border-cyan-800/70">
+            <button type="button" onClick={() => setMode(existingCloud?.enabled ? 'remote_exec' : 'choose')} className="flex items-center gap-1 text-slate-400 hover:text-white text-sm">
               <ArrowLeft className="w-4 h-4" /> Back
             </button>
             <div>
               <h2 className="text-white font-semibold flex items-center gap-2">
-                <Cloud className="w-4 h-4 text-cyan-400" /> Supabase Cloud Sync
+                <Cloud className="w-4 h-4 text-cyan-400" /> Remote Executive Portal Setup
               </h2>
               <p className="text-slate-400 text-xs mt-1">
-                Pulls the latest synced database from Supabase so you can sign in remotely with your staff account.
+                Enter your Supabase URL and Anon Key to pull a read-only JSON snapshot for Executive sign-in. Never pushes or writes to the cloud.
               </p>
             </div>
             <div>
@@ -246,14 +318,63 @@ export default function LoginPage() {
                 placeholder="https://xxxx.supabase.co" inputMode="url" autoCapitalize="none" autoCorrect="off" autoFocus />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-300 mb-1.5">Supabase Anon or Service Key</label>
+              <label className="block text-sm font-medium text-slate-300 mb-1.5">Supabase Anon Key</label>
               <input type="password" value={supaKey} onChange={e => setSupaKey(e.target.value)}
                 className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
                 placeholder="eyJhbGciOi..." />
             </div>
             <button type="submit" disabled={syncingCloud}
               className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-semibold py-3 rounded-xl transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
-              {syncingCloud ? <><Spinner size="sm" /> Syncing Database...</> : <><RefreshCw className="w-4 h-4" /> Sync &amp; Connect</>}
+              {syncingCloud ? <><Spinner size="sm" /> Pulling Snapshot...</> : <><RefreshCw className="w-4 h-4" /> Connect &amp; Continue to Exec Login</>}
+            </button>
+          </form>
+        )}
+
+        {mode === 'remote_exec' && (
+          <form onSubmit={remoteExecLogin} className="bg-slate-800 rounded-2xl p-6 space-y-4 border border-cyan-800/70">
+            <div className="flex items-center justify-between">
+              <button type="button" onClick={() => setMode('choose')} className="flex items-center gap-1 text-slate-400 hover:text-white text-sm">
+                <ArrowLeft className="w-4 h-4" /> Back
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('cloud')}
+                className="flex items-center gap-1 text-cyan-400 hover:text-cyan-300 text-xs font-medium"
+              >
+                <Settings2 className="w-3.5 h-3.5" /> Supabase Key
+              </button>
+            </div>
+
+            <div>
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-cyan-950 border border-cyan-800 text-cyan-300 text-[10px] font-bold uppercase tracking-wider mb-1.5">
+                <Sparkles className="w-3 h-3" /> Remote Executive Portal
+              </div>
+              <h2 className="text-white font-bold text-lg">Executive Sign In</h2>
+              <p className="text-slate-400 text-xs mt-0.5">
+                Read-only cloud snapshot · Restricted to Executive accounts.
+                {remoteMeta?.syncedAt && (
+                  <span className="block text-slate-500 mt-1">
+                    Last pulled {posTimeAgo(remoteMeta.syncedAt)} ({remoteMeta.totalRows.toLocaleString()} records)
+                  </span>
+                )}
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-slate-300 mb-1.5">Executive Email</label>
+              <input type="email" value={email} onChange={e => setEmail(e.target.value)}
+                className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                placeholder="exec@business.com" autoComplete="email" autoFocus />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-slate-300 mb-1.5">Password</label>
+              <input type="password" value={password} onChange={e => setPassword(e.target.value)}
+                className="w-full bg-slate-700 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                placeholder="••••••••" autoComplete="current-password" />
+            </div>
+            <button type="submit" disabled={loading}
+              className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-semibold py-3 rounded-xl transition-colors disabled:opacity-50 flex items-center justify-center gap-2">
+              {loading ? <Spinner size="sm" /> : <><Sparkles className="w-4 h-4" /> Sign In to Executive Dashboard</>}
             </button>
           </form>
         )}
