@@ -1,0 +1,87 @@
+/**
+ * SMEazy POS — Members' Loyalty & NTAG 21x RFID Points Wallet Module
+ *
+ * Strictly isolated from core offline POS flows and Supabase full-system sync.
+ * Gated behind `ENABLE_MEMBERS_PROGRAM=false` by default.
+ */
+
+export {
+  MembersProgramDisabledError,
+  assertMembersProgramEnabled,
+  isMembersProgramEnabled,
+  loadMembersProgramConfig,
+} from './config.ts';
+export type { MembersBridgeMode, MembersProgramConfig } from './config.ts';
+
+export { MembersApiClient, MembersApiError } from './apiClient.ts';
+export type { MembersApiClientOptions } from './apiClient.ts';
+
+export {
+  SmeazyPosLoyaltyAdapter,
+  createHttpSmeazyPosTransport,
+} from './posLoyaltyAdapter.ts';
+export type {
+  SmeazyCheckoutResultDto,
+  SmeazyOrderDto,
+  SmeazyOrderItemDto,
+  SmeazyPosLoyaltyAdapterOptions,
+  SmeazyPosTransport,
+} from './posLoyaltyAdapter.ts';
+
+export {
+  NTAG21X_MIRROR_PLACEHOLDER,
+  NTAG21X_SPECS,
+  buildNtag21xWritePlan,
+  decodeNdefUriFromType2Memory,
+  identifyNtag21xFromVersion,
+  normalizeCardUid,
+  parseNtag21xTapPayload,
+} from './ntag21x.ts';
+export type {
+  Ntag21xChipType,
+  Ntag21xMemorySpec,
+  Ntag21xPageWrite,
+  Ntag21xWritePlan,
+  ParsedNtag21xTap,
+} from './ntag21x.ts';
+
+export {
+  cancelNfcOperation,
+  detectNfcCapabilities,
+  readNtag21xCard,
+  writeNtag21xCard,
+} from './nfcBridge.ts';
+export type {
+  NfcBridgeDriver,
+  NfcCapabilities,
+  NfcCardReadEvent,
+  NfcCardWriteResult,
+} from './nfcBridge.ts';
+
+export type {
+  ActiveOrderLineItem,
+  ActiveOrderSnapshot,
+  ApplyMemberDiscountAndTenderParams,
+  ApplyMemberDiscountAndTenderResult,
+  FreezeLostCardRequest,
+  FreezeLostCardResponse,
+  ManualBridgeInstruction,
+  MemberCardSummary,
+  MemberLedgerEntry,
+  MemberLedgerResponse,
+  MemberProfileSummary,
+  PosLoyaltyAdapter,
+  PosQuoteLineItem,
+  PosQuoteRequest,
+  PosQuoteResponse,
+  PosRedeemRequest,
+  PosRedeemResponse,
+  ProvisionCardRequest,
+  ProvisionCardResponse,
+  RegisterMemberRequest,
+  RegisterMemberResponse,
+  RevokeCardRequest,
+  SetMemberPinRequest,
+  WalletTopUpRequest,
+  WalletTopUpResponse,
+} from './types.ts';

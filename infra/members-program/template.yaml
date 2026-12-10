@@ -1,0 +1,568 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SMEazy POS — Members' Loyalty & NTAG 21x RFID Points Wallet (AWS Serverless, Free-Tier First).
+  Concurrent Datastream 2 alongside existing SQLite <-> Supabase sync. Zero VPC / Zero NAT idle cost.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  BillingMode:
+    Type: String
+    Default: PROVISIONED
+    AllowedValues: [PROVISIONED, PAY_PER_REQUEST]
+    Description: PROVISIONED (5 RCU/WCU) stays inside AWS DynamoDB Always-Free 25 RCU/WCU tier.
+  TapBaseUrl:
+    Type: String
+    Default: https://members.smeazypos.app
+    Description: Base HTTPS URL embedded in NTAG 21x NDEF URI mirror records.
+  SsmPrefix:
+    Type: String
+    Default: /smeazy/members
+    Description: SSM Parameter Store prefix for SecureString secrets and runtime config.
+  DarajaMode:
+    Type: String
+    Default: sandbox
+    AllowedValues: [sandbox, live, mock]
+  AllowedOrigins:
+    Type: String
+    Default: '*'
+
+Conditions:
+  IsProvisioned: !Equals [!Ref BillingMode, PROVISIONED]
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 20
+    # Explicitly NO VPC / NO NAT Gateway to keep idle costs at $0.
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref MembersProgramTable
+        SSM_PREFIX: !Ref SsmPrefix
+        TAP_BASE_URL: !Ref TapBaseUrl
+        DARAJA_MODE: !Ref DarajaMode
+        ENVIRONMENT: !Ref EnvironmentName
+        NODE_OPTIONS: --enable-source-maps
+
+Resources:
+  # ── 1. DynamoDB Single-Table Design (MembersProgramTable) ─────────────────
+  MembersProgramTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub smeazy-members-program-${EnvironmentName}
+      BillingMode: !Ref BillingMode
+      ProvisionedThroughput: !If
+        - IsProvisioned
+        - ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        - !Ref AWS::NoValue
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput: !If
+            - IsProvisioned
+            - ReadCapacityUnits: 5
+              WriteCapacityUnits: 5
+            - !Ref AWS::NoValue
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # ── 2. Amazon Cognito User Pool (Members + Waitstaff Groups) ──────────────
+  MembersUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub smeazy-members-pool-${EnvironmentName}
+      UsernameAttributes: [email, phone_number]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: name
+          Required: false
+          Mutable: true
+        - Name: phone_number
+          Required: false
+          Mutable: true
+        - Name: member_id
+          AttributeDataType: String
+          Mutable: true
+
+  MembersUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub smeazy-members-web-${EnvironmentName}
+      UserPoolId: !Ref MembersUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  MembersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Members
+      Description: Registered loyalty program members accessing the Member Portal PWA
+      UserPoolId: !Ref MembersUserPool
+
+  WaitstaffGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Waitstaff
+      Description: Authorized POS waitstaff and front-desk card provisioners
+      UserPoolId: !Ref MembersUserPool
+
+  # ── 3. Amazon SQS (Buffers M-Pesa Daraja Callbacks) + DLQ ─────────────────
+  MpesaCallbackDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub smeazy-mpesa-callbacks-dlq-${EnvironmentName}
+      MessageRetentionPeriod: 1209600
+
+  MpesaCallbackQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub smeazy-mpesa-callbacks-${EnvironmentName}
+      VisibilityTimeout: 90
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MpesaCallbackDLQ.Arn
+        maxReceiveCount: 5
+
+  # ── 4. Default Standard SSM Configuration Parameters ──────────────────────
+  # Secrets (daraja/consumer-key, daraja/consumer-secret, daraja/passkey, daraja/shortcode,
+  # webhook/secret-token, ntag21x/hmac-master-key) MUST be provisioned out-of-band as
+  # SSM SecureString parameters (never committed to templates).
+  SsmKesToPointsRate:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub ${SsmPrefix}/kes-to-points-rate
+      Type: String
+      Value: '1'
+      Description: Conversion multiplier from KES to member loyalty points (1 KES = 1 point)
+
+  SsmPinThresholdPoints:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub ${SsmPrefix}/pin-threshold-points
+      Type: String
+      Value: '500'
+      Description: Point threshold above which NTAG 21x redemption requires Member PIN
+
+  SsmDiscountRules:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub ${SsmPrefix}/discount-rules
+      Type: String
+      Value: '{"defaultDiscountPct":10,"skuOverrides":{}}'
+      Description: JSON member pricing rules (flat percentage + optional SKU overrides)
+
+  # ── 5. Amazon API Gateway (HTTP API — HTTPS Enforced) ─────────────────────
+  MembersHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type]
+        AllowOrigins:
+          - !Ref AllowedOrigins
+      Auth:
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${MembersUserPool}
+              audience:
+                - !Ref MembersUserPoolClient
+
+  # ── 6. AWS Lambda Functions ───────────────────────────────────────────────
+  WalletTopupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/walletTopup.handler
+      Environment:
+        Variables:
+          CALLBACK_BASE_URL: !Sub https://${MembersHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        Topup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/wallet/topup
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/walletTopup.ts]
+
+  MpesaWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/mpesaWebhook.handler
+      Environment:
+        Variables:
+          CALLBACK_QUEUE_URL: !Ref MpesaCallbackQueue
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt MpesaCallbackQueue.QueueName
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        Webhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/webhooks/mpesa/callback/{webhookToken}
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/mpesaWebhook.ts]
+
+  MpesaCallbackConsumerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/mpesaConsumer.handler
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        SqsBatch:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MpesaCallbackQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/mpesaConsumer.ts]
+
+  StkReconcilerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/stkReconciler.handler
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        ThreeMinuteReconcile:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(3 minutes)
+            Description: Reconcile stale PENDING M-Pesa STK Push locks older than 3 minutes
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/stkReconciler.ts]
+
+  PosQuoteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/posQuote.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        Quote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/pos/quote
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/posQuote.ts]
+
+  PosRedeemFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/posRedeem.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        Redeem:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/pos/redeem
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/posRedeem.ts]
+
+  MemberPortalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/memberPortal.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        Profile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/member/profile
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        Ledger:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/member/ledger
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        FreezeCard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/member/cards/freeze
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        SetPin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/member/pin
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/memberPortal.ts]
+
+  CardAdminFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/handlers/cardAdmin.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MembersProgramTable
+        - SSMParameterReadPolicy:
+            ParameterName: !Sub smeazy/members/*
+      Events:
+        RegisterMember:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/members/register
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        LookupMember:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/members/lookup
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        ProvisionCard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/cards/provision
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        RevokeCard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/cards/revoke
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+        EntryPoints: [src/handlers/cardAdmin.ts]
+
+  # ── 7. Frontend Hosting: Amazon S3 + CloudFront (Member Portal + Waitstaff PWA)
+  PortalBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  PortalOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub smeazy-members-portal-oac-${EnvironmentName}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  PortalDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: PortalS3Origin
+            DomainName: !GetAtt PortalBucket.RegionalDomainName
+            OriginAccessControlId: !Ref PortalOriginAccessControl
+            S3OriginConfig: {}
+        DefaultCacheBehavior:
+          TargetOriginId: PortalS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  PortalBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PortalBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOAC
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${PortalBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${PortalDistribution}
+
+Outputs:
+  ApiEndpoint:
+    Description: HTTPS API Gateway endpoint for Members Program
+    Value: !Sub https://${MembersHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  MpesaCallbackUrlTemplate:
+    Description: Register in Daraja with your SSM webhook/secret-token substituted
+    Value: !Sub https://${MembersHttpApi}.execute-api.${AWS::Region}.amazonaws.com/v1/webhooks/mpesa/callback/<WEBHOOK_SECRET_TOKEN>
+  TableName:
+    Description: DynamoDB Single-Table Name
+    Value: !Ref MembersProgramTable
+  UserPoolId:
+    Description: Amazon Cognito User Pool ID
+    Value: !Ref MembersUserPool
+  UserPoolClientId:
+    Description: Amazon Cognito App Client ID
+    Value: !Ref MembersUserPoolClient
+  PortalCloudFrontUrl:
+    Description: Member Portal & Waitstaff NFC PWA URL
+    Value: !Sub https://${PortalDistribution.DomainName}
+  PortalBucketName:
+    Description: S3 Bucket for deploying apps/member-portal/dist
+    Value: !Ref PortalBucket

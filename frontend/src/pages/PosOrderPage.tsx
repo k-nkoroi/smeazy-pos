@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, Search, Trash2, ChefHat, CreditCard, CheckCircle, Truck, Users, UserPlus, Printer, Minus, Plus as PlusIcon, ClipboardList, Percent, Smartphone } from 'lucide-react'
+import { ArrowLeft, Search, Trash2, ChefHat, CreditCard, CheckCircle, Truck, Users, UserPlus, Printer, Minus, Plus as PlusIcon, ClipboardList, Percent, Smartphone, Nfc } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi } from '../lib/api'
@@ -9,6 +9,8 @@ import { Spinner } from '../components/shared/Spinner'
 import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
 import { PosClock } from '../components/shared/PosClock'
 import { useClockStore, getPosNow, formatPosDateTime, formatPosTime } from '../lib/clock'
+import { isMembersProgramEnabled } from '../lib/membersBridge'
+import { MemberPointsModal } from '../components/pos/MemberPointsModal'
 
 interface OrderItem {
   id: string; name: string; quantity: number; unit_price: number; discount: number; status: string; item_id?: string
@@ -73,6 +75,7 @@ export default function PosOrderPage() {
   const user = useAuthStore(s => s.user)
   const vatRate = 0.16 // display rate; server is authoritative
   const [darajaEnabled, setDarajaEnabled] = useState(false)
+  const [showMemberPointsModal, setShowMemberPointsModal] = useState(false)
   const [darajaShortcode, setDarajaShortcode] = useState('')
   const [stkPhoneInput, setStkPhoneInput] = useState('')
   const [sendingStk, setSendingStk] = useState(false)
@@ -143,10 +146,10 @@ export default function PosOrderPage() {
     setSearchParams(next, { replace: true })
   }, [order, items, loading, searchParams, setSearchParams, total, vatRate, stkPhoneInput])
 
-  // Register scoping: if a register is selected, only show products whose
-  // category department is in the register's allowed departments.
+  // Register scoping: if a register is selected, show products whose category department
+  // is in the register's allowed departments OR uncategorized/no-department ("All registers").
   const inRegister = (p: any) =>
-    registerDepartments.length === 0 || (p.category_department && registerDepartments.includes(p.category_department))
+    registerDepartments.length === 0 || !p.category_department || registerDepartments.includes(p.category_department)
 
   const filteredProducts = products.filter((p: any) => {
     const matchCat = activeCategory === 'All' || p.category_id === activeCategory || p.category_name === activeCategory
@@ -394,7 +397,13 @@ export default function PosOrderPage() {
                     ) : <div className="w-full h-14 bg-slate-700 rounded-lg mb-2 flex items-center justify-center text-slate-500 text-2xl">🍽</div>}
                     <p className="text-white text-xs font-medium line-clamp-2 leading-tight">{product.name}</p>
                     <p className="text-brand-400 font-bold text-sm mt-1">KES {product.sale_price?.toLocaleString()}</p>
-                    {product.quantity_on_hand > 0 && <p className="text-slate-500 text-xs">{product.quantity_on_hand} in stock</p>}
+                    {product.category_department === 'Accommodation' ? (
+                      <p className="text-sky-400 text-[11px] font-medium">Room · Per night</p>
+                    ) : product.is_unmanaged ? (
+                      <p className="text-amber-400 text-[11px] font-semibold">Unmanaged</p>
+                    ) : product.quantity_on_hand > 0 ? (
+                      <p className="text-slate-500 text-xs">{product.quantity_on_hand} in stock</p>
+                    ) : null}
                   </button>
                 ))}
                 {filteredProducts.length === 0 && <div className="col-span-full text-center py-12 text-slate-500">No products found</div>}
@@ -522,7 +531,18 @@ export default function PosOrderPage() {
                   </div>
                 )}
               </div>
-              <h3 className="text-white font-semibold mb-3">Payment breakdown</h3>
+              <div className="flex items-center justify-between mb-3 gap-2">
+                <h3 className="text-white font-semibold">Payment breakdown</h3>
+                {isMembersProgramEnabled() && orderId && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMemberPointsModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                  >
+                    <Nfc className="w-3.5 h-3.5" /> Pay with Member Points (NFC)
+                  </button>
+                )}
+              </div>
               <div className="space-y-3">
                 {paymentLines.map((line, idx) => (
                   <div key={idx} className={clsx('bg-slate-800 rounded-xl p-4 border-2', line.confirmed ? 'border-emerald-500' : 'border-slate-600')}>
@@ -808,6 +828,18 @@ export default function PosOrderPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ═══ MEMBERS POINTS NFC MODAL (Feature-flagged: ENABLE_MEMBERS_PROGRAM) ═══ */}
+      {isMembersProgramEnabled() && showMemberPointsModal && orderId && (
+        <MemberPointsModal
+          orderId={orderId}
+          onClose={() => setShowMemberPointsModal(false)}
+          onOrderClosed={() => {
+            setShowMemberPointsModal(false)
+            navigate('/floor')
+          }}
+        />
       )}
     </div>
   )

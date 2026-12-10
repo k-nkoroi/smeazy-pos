@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub fn inventory_routes(svc: Arc<InventoryService>, auth: AuthState) -> Router {
     Router::new()
         .route("/inventory/categories",                get(list_categories).post(create_category))
-        .route("/inventory/categories/:id",            put(update_category))
+        .route("/inventory/categories/:id",            put(update_category).delete(delete_category))
         .route("/inventory/items",                     get(list_items).post(create_item))
         .route("/inventory/items/:id",                 put(update_item))
         .route("/inventory/items/:id/price",           put(update_price))

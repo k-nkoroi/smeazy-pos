@@ -6,16 +6,41 @@ use super::{models::*, service::IamService};
 pub type IamState = Arc<IamService>;
 
 pub async fn register(State(s): State<IamState>, Json(req): Json<RegisterRequest>) -> Result<(StatusCode, Json<ApiResponse<AuthResponse>>), ApiError> {
-    Ok(ApiResponse::created(s.register(req).await?))
+    let res = s.register(req).await?;
+    if let Some(ref biz) = res.business {
+        smeazy_common::audit::audit(
+            &s.db,
+            smeazy_common::audit::AuditEntry::new(&biz.id, "auth.register", "auth", format!("Registered business '{}' with owner {}", biz.name, res.user.username))
+                .actor(res.user.id.clone())
+                .entity(&biz.id, biz.name.clone()),
+        ).await;
+    }
+    Ok(ApiResponse::created(res))
 }
 pub async fn login(State(s): State<IamState>, Json(req): Json<LoginRequest>) -> Result<(StatusCode, Json<ApiResponse<AuthResponse>>), ApiError> {
-    Ok(ApiResponse::ok(s.login(req).await?))
+    let res = s.login(req).await?;
+    if let Some(ref biz) = res.business {
+        smeazy_common::audit::audit(
+            &s.db,
+            smeazy_common::audit::AuditEntry::new(&biz.id, "auth.login", "auth", format!("{} signed in (email/password)", res.user.username))
+                .actor(res.user.id.clone())
+                .entity(&res.user.id, res.user.username.clone()),
+        ).await;
+    }
+    Ok(ApiResponse::ok(res))
 }
 
 #[derive(serde::Deserialize)]
 pub struct PinLoginBody { pub business_id: String, pub pin: String }
 pub async fn pin_login(State(s): State<IamState>, Json(req): Json<PinLoginBody>) -> Result<(StatusCode, Json<ApiResponse<AuthResponse>>), ApiError> {
-    Ok(ApiResponse::ok(s.pin_login(&req.business_id, &req.pin).await?))
+    let res = s.pin_login(&req.business_id, &req.pin).await?;
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(&req.business_id, "auth.pin_login", "auth", format!("{} signed into POS via PIN", res.user.username))
+            .actor(res.user.id.clone())
+            .entity(&res.user.id, res.user.username.clone()),
+    ).await;
+    Ok(ApiResponse::ok(res))
 }
 
 #[derive(serde::Deserialize)]
@@ -71,7 +96,16 @@ pub async fn get_profile(State(s): State<IamState>, Extension(ctx): Extension<Te
     Ok(ApiResponse::ok(s.get_profile(&ctx.user_id.to_string()).await?))
 }
 pub async fn update_profile(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<UpdateProfileRequest>) -> Result<(StatusCode, Json<ApiResponse<UserProfile>>), ApiError> {
-    Ok(ApiResponse::ok(s.update_profile(&ctx.user_id.to_string(), req).await?))
+    let prof = s.update_profile(&ctx.user_id.to_string(), req).await?;
+    if let Some(bid) = ctx.business_id {
+        smeazy_common::audit::audit(
+            &s.db,
+            smeazy_common::audit::AuditEntry::new(bid.to_string(), "profile.update", "staff", format!("Updated personal profile ({})", prof.username))
+                .actor(ctx.user_id.to_string())
+                .entity(&prof.user_id, prof.username.clone()),
+        ).await;
+    }
+    Ok(ApiResponse::ok(prof))
 }
 
 // ── Registers ──────────────────────────────────────────────────────────────

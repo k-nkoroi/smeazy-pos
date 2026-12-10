@@ -18,28 +18,28 @@ pub async fn list_orders(State(s): State<PosState>, Extension(ctx): Extension<Te
 pub async fn add_item(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(order_id): Path<String>, Json(req): Json<AddItemReq>) -> Result<(StatusCode, Json<ApiResponse<OrderItem>>), ApiError> {
     Ok(ApiResponse::created(s.add_item(&ctx, &order_id, req).await?))
 }
-pub async fn remove_item(State(s): State<PosState>, Path((order_id, item_id)): Path<(String, String)>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
-    s.remove_item(&order_id, &item_id).await?;
+pub async fn remove_item(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path((order_id, item_id)): Path<(String, String)>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    s.remove_item(&ctx, &order_id, &item_id).await?;
     Ok(ApiResponse::ok(serde_json::json!({"removed": true})))
 }
-pub async fn update_item_quantity(State(s): State<PosState>, Path((order_id, item_id)): Path<(String, String)>, Json(req): Json<UpdateItemQuantityReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
-    let updated = s.update_item_quantity(&order_id, &item_id, req.quantity).await?;
+pub async fn update_item_quantity(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path((order_id, item_id)): Path<(String, String)>, Json(req): Json<UpdateItemQuantityReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    let updated = s.update_item_quantity(&ctx, &order_id, &item_id, req.quantity).await?;
     match updated {
         Some(item) => Ok(ApiResponse::ok(serde_json::json!(item))),
         None => Ok(ApiResponse::ok(serde_json::json!({"removed": true}))),
     }
 }
-pub async fn update_item_status(State(s): State<PosState>, Path(item_id): Path<String>, Json(req): Json<UpdateItemStatusReq>) -> Result<(StatusCode, Json<ApiResponse<OrderItem>>), ApiError> {
-    Ok(ApiResponse::ok(s.update_item_status(&item_id, req).await?))
+pub async fn update_item_status(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(item_id): Path<String>, Json(req): Json<UpdateItemStatusReq>) -> Result<(StatusCode, Json<ApiResponse<OrderItem>>), ApiError> {
+    Ok(ApiResponse::ok(s.update_item_status(&ctx, &item_id, req).await?))
 }
-pub async fn apply_discount(State(s): State<PosState>, Path(order_id): Path<String>, Json(req): Json<ApplyDiscountReq>) -> Result<(StatusCode, Json<ApiResponse<PosOrder>>), ApiError> {
-    Ok(ApiResponse::ok(s.apply_discount(&order_id, req).await?))
+pub async fn apply_discount(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(order_id): Path<String>, Json(req): Json<ApplyDiscountReq>) -> Result<(StatusCode, Json<ApiResponse<PosOrder>>), ApiError> {
+    Ok(ApiResponse::ok(s.apply_discount(&ctx, &order_id, req).await?))
 }
 pub async fn set_item_discount(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path((order_id, item_id)): Path<(String, String)>, Json(req): Json<SetItemDiscountReq>) -> Result<(StatusCode, Json<ApiResponse<OrderItem>>), ApiError> {
     Ok(ApiResponse::ok(s.set_item_discount(&ctx, &order_id, &item_id, req).await?))
 }
-pub async fn update_waitstaff(State(s): State<PosState>, Path(order_id): Path<String>, Json(req): Json<UpdateWaitstaffReq>) -> Result<(StatusCode, Json<ApiResponse<PosOrder>>), ApiError> {
-    Ok(ApiResponse::ok(s.update_waitstaff(&order_id, req).await?))
+pub async fn update_waitstaff(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(order_id): Path<String>, Json(req): Json<UpdateWaitstaffReq>) -> Result<(StatusCode, Json<ApiResponse<PosOrder>>), ApiError> {
+    Ok(ApiResponse::ok(s.update_waitstaff(&ctx, &order_id, req).await?))
 }
 pub async fn send_to_kitchen(State(s): State<PosState>, Extension(ctx): Extension<TenantContext>, Path(order_id): Path<String>, Json(req): Json<SendToKitchenReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
     Ok(ApiResponse::ok(s.send_to_kitchen(&ctx, &order_id, req).await?))

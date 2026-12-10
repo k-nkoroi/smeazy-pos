@@ -12,6 +12,13 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 
+# Members Program (AWS SAM, Member Portal PWA, Card Provisioner)
+**/node_modules/
+infra/members-program/dist/
+infra/members-program/.aws-sam/
+apps/member-portal/dist/
+tools/card-provisioner/dist/
+
 # IDE
 .vscode/
 .idea/

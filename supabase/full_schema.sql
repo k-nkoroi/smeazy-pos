@@ -1,5 +1,5 @@
 -- ============================================================================
--- SMEazy POS v3.1.0 — Full Supabase PostgreSQL Cloud Mirror Schema
+-- SMEazy POS v3.2.0 — Full Supabase PostgreSQL Cloud Mirror Schema
 -- Run this once in the Supabase SQL Editor (https://supabase.com/dashboard).
 -- Mirrors every local SQLite table 1-to-1 so:
 --   1. Local POS terminals can bidirectionally sync their entire database.
@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS public.product_categories (
   sort_order  INTEGER NOT NULL DEFAULT 0,
   is_active   INTEGER NOT NULL DEFAULT 1,
   department  TEXT,
+  is_system   INTEGER NOT NULL DEFAULT 0,
   created_at  TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   UNIQUE(business_id, name)
 );
@@ -130,6 +131,8 @@ CREATE TABLE IF NOT EXISTS public.inventory_items (
   reorder_level     DOUBLE PRECISION NOT NULL DEFAULT 5,
   unit_of_measure   TEXT NOT NULL DEFAULT 'unit',
   cost_price        DOUBLE PRECISION,
+  purchase_cost     DOUBLE PRECISION,
+  units_per_cost    DOUBLE PRECISION NOT NULL DEFAULT 1,
   sale_price        DOUBLE PRECISION,
   image_url         TEXT,
   tags              TEXT,
@@ -229,6 +232,7 @@ CREATE TABLE IF NOT EXISTS public.stock_takes (
   performed_by   TEXT NOT NULL REFERENCES public.users(id),
   performer_name TEXT,
   status         TEXT NOT NULL DEFAULT 'draft',
+  scope          TEXT NOT NULL DEFAULT 'counter',
   notes          TEXT,
   started_at     TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   completed_at   TEXT
@@ -388,6 +392,8 @@ CREATE TABLE IF NOT EXISTS public.accommodation_rooms (
   status           TEXT NOT NULL DEFAULT 'ready',
   current_order_id TEXT REFERENCES public.pos_orders(id),
   occupied_at      TEXT,
+  readying_at      TEXT,
+  notes            TEXT,
   updated_at       TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   UNIQUE(item_id)
 );
@@ -460,6 +466,14 @@ CREATE TABLE IF NOT EXISTS public.table_service_requests (
   response_time_seconds INTEGER,
   synced_from_supabase  INTEGER NOT NULL DEFAULT 1
 );
+
+-- Idempotent upgrade columns for existing v3.1.x Supabase deployments
+ALTER TABLE public.product_categories ADD COLUMN IF NOT EXISTS is_system INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.inventory_items ADD COLUMN IF NOT EXISTS purchase_cost DOUBLE PRECISION;
+ALTER TABLE public.inventory_items ADD COLUMN IF NOT EXISTS units_per_cost DOUBLE PRECISION NOT NULL DEFAULT 1;
+ALTER TABLE public.stock_takes ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'counter';
+ALTER TABLE public.accommodation_rooms ADD COLUMN IF NOT EXISTS readying_at TEXT;
+ALTER TABLE public.accommodation_rooms ADD COLUMN IF NOT EXISTS notes TEXT;
 
 -- Enable RLS & grant PostgREST sync access across all mirrored tables
 DO $$

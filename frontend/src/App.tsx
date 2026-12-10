@@ -24,6 +24,8 @@ import KitchenPage    from './pages/KitchenPage'
 import InventoryPage  from './pages/InventoryPage'
 import AnalyticsPage  from './pages/AnalyticsPage'
 import CustomersPage  from './pages/CustomersPage'
+import MembersProgramPage from './pages/MembersProgramPage'
+import { isMembersProgramEnabled } from './lib/membersBridge'
 
 /** Requires a live session; redirects to login if the token is gone (e.g. after restart). */
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -99,6 +101,9 @@ export default function App() {
       <Route path="/inventory" element={<RequireCap cap="inventory"><PosLockGuard><InventoryPage /></PosLockGuard></RequireCap>} />
       <Route path="/analytics" element={<RequireCap cap="analytics"><PosLockGuard><AnalyticsPage /></PosLockGuard></RequireCap>} />
       <Route path="/customers" element={<RequireCap cap="customers"><PosLockGuard><CustomersPage /></PosLockGuard></RequireCap>} />
+      {isMembersProgramEnabled() && (
+        <Route path="/members" element={<RequireCap cap="pos"><PosLockGuard><MembersProgramPage /></PosLockGuard></RequireCap>} />
+      )}
 
       {/* Profile — everyone with a session */}
       <Route path="/profile" element={<RequireAuth><PosLockGuard><ProfilePage /></PosLockGuard></RequireAuth>} />

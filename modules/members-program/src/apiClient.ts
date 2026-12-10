@@ -1,0 +1,222 @@
+/**
+ * Isolated AWS API Gateway HTTP Client for the Members' Loyalty Program (NTAG 21x).
+ *
+ * Runs as an independent datastream alongside SMEazy POS's existing Supabase sync.
+ * Strictly guarded by `ENABLE_MEMBERS_PROGRAM` so zero external traffic occurs
+ * when the feature flag is false (default).
+ */
+
+import {
+  type MembersProgramConfig,
+  assertMembersProgramEnabled,
+  loadMembersProgramConfig,
+} from './config.ts';
+import type {
+  FreezeLostCardRequest,
+  FreezeLostCardResponse,
+  MemberLedgerResponse,
+  MemberProfileSummary,
+  PosQuoteRequest,
+  PosQuoteResponse,
+  PosRedeemRequest,
+  PosRedeemResponse,
+  ProvisionCardRequest,
+  ProvisionCardResponse,
+  RegisterMemberRequest,
+  RegisterMemberResponse,
+  RevokeCardRequest,
+  SetMemberPinRequest,
+  WalletTopUpRequest,
+  WalletTopUpResponse,
+} from './types.ts';
+
+export interface MembersApiClientOptions {
+  config?: Partial<MembersProgramConfig>;
+  /** Provides a valid Amazon Cognito JWT (Member or Waitstaff group). */
+  getCognitoJwt: () => Promise<string> | string;
+  /** Optional custom fetch implementation for unit tests or Tauri HTTP bridges. */
+  fetchFn?: typeof fetch;
+}
+
+const KENYAN_MSISDN_RE = /^254[17]\d{8}$/;
+
+export class MembersApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly body: unknown;
+
+  constructor(status: number, message: string, body?: unknown, code?: string) {
+    super(message);
+    this.name = 'MembersApiError';
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
+export class MembersApiClient {
+  private readonly config: MembersProgramConfig;
+  private readonly getCognitoJwt: () => Promise<string> | string;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(options: MembersApiClientOptions) {
+    this.config = loadMembersProgramConfig(options.config);
+    this.getCognitoJwt = options.getCognitoJwt;
+    this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private assertReady(action: string): string {
+    assertMembersProgramEnabled(action, this.config);
+    const base = this.config.awsApiBaseUrl;
+    if (!base) {
+      throw new Error(
+        `MEMBERS_API_BASE_URL is not configured. Cannot execute ${action}.`,
+      );
+    }
+    const isHttps = base.startsWith('https://');
+    const isAllowedLocal =
+      this.config.allowInsecureLocalApi &&
+      (base.startsWith('http://127.0.0.1') || base.startsWith('http://localhost'));
+    if (!isHttps && !isAllowedLocal) {
+      throw new Error(
+        `Members API URL must enforce HTTPS (received "${base}").`,
+      );
+    }
+    return base;
+  }
+
+  private async requestJson<TRes>(
+    method: 'GET' | 'POST',
+    path: string,
+    payload?: unknown,
+  ): Promise<TRes> {
+    const base = this.assertReady(`${method} ${path}`);
+    const token = await this.getCognitoJwt();
+    if (!token) {
+      throw new MembersApiError(401, 'Missing Cognito JWT for Members API request');
+    }
+
+    const res = await this.fetchFn(`${base}${path}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+    });
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = text;
+    }
+
+    if (!res.ok) {
+      const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      const msg =
+        (obj?.message ? String(obj.message) : undefined) ??
+        (obj?.error ? String(obj.error) : undefined) ??
+        `Members API error (${res.status})`;
+      const code = obj?.code ? String(obj.code) : undefined;
+      throw new MembersApiError(res.status, msg, parsed, code);
+    }
+
+    return parsed as TRes;
+  }
+
+  // ── Member Portal Endpoints (Auth: Member Cognito JWT) ────────────────────
+
+  /** GET /v1/member/profile — Authoritative DynamoDB balance & bound NTAG 21x cards. */
+  async getMemberProfile(): Promise<MemberProfileSummary> {
+    return this.requestJson<MemberProfileSummary>('GET', '/v1/member/profile');
+  }
+
+  /** GET /v1/member/ledger — Immutable transaction history. */
+  async getMemberLedger(limit = 50): Promise<MemberLedgerResponse> {
+    return this.requestJson<MemberLedgerResponse>('GET', `/v1/member/ledger?limit=${encodeURIComponent(String(limit))}`);
+  }
+
+  /** POST /v1/wallet/topup — Member M-Pesa Daraja STK Push top-up. */
+  async initiateTopUp(req: WalletTopUpRequest): Promise<WalletTopUpResponse> {
+    if (!Number.isInteger(req.amount_kes) || req.amount_kes <= 0) {
+      throw new Error('amount_kes must be a positive integer');
+    }
+    if (!KENYAN_MSISDN_RE.test(req.phone)) {
+      throw new Error('phone must be a 12-digit Kenyan number in format 2547XXXXXXXX or 2541XXXXXXXX');
+    }
+    return this.requestJson<WalletTopUpResponse>('POST', '/v1/wallet/topup', req);
+  }
+
+  /** POST /v1/member/cards/freeze — One-tap Freeze Lost Card. */
+  async freezeLostCard(req: FreezeLostCardRequest = {}): Promise<FreezeLostCardResponse> {
+    return this.requestJson<FreezeLostCardResponse>('POST', '/v1/member/cards/freeze', req);
+  }
+
+  /** POST /v1/member/pin — Set or update 4-6 digit redemption PIN. */
+  async setMemberPin(req: SetMemberPinRequest): Promise<{ ok: boolean }> {
+    if (!/^\d{4,6}$/.test(req.pin)) {
+      throw new Error('PIN must be 4 to 6 digits');
+    }
+    return this.requestJson<{ ok: boolean }>('POST', '/v1/member/pin', req);
+  }
+
+  // ── Waitstaff & Front-Desk Endpoints (Auth: Waitstaff Cognito JWT) ────────
+
+  /** POST /v1/pos/quote — Compute member discounted total & points required. */
+  async requestPosQuote(req: PosQuoteRequest): Promise<PosQuoteResponse> {
+    if (!req.pos_order_id.trim()) {
+      throw new Error('pos_order_id is required');
+    }
+    if (!Number.isFinite(req.regular_total_kes) || req.regular_total_kes < 0) {
+      throw new Error('regular_total_kes must be a non-negative number');
+    }
+    return this.requestJson<PosQuoteResponse>('POST', '/v1/pos/quote', req);
+  }
+
+  /** POST /v1/pos/redeem — Verify NTAG 21x UID + HMAC token + counter & atomically deduct points in DynamoDB. */
+  async redeemPosPoints(req: PosRedeemRequest): Promise<PosRedeemResponse> {
+    if (!req.quote_id.trim() || !req.pos_order_id.trim() || !req.idempotency_key.trim()) {
+      throw new Error('quote_id, pos_order_id, and idempotency_key are required');
+    }
+    const payloadStr = (req.nfc_tap_payload ?? req.nfc_sun_payload ?? '').trim();
+    if (!payloadStr) {
+      throw new Error('nfc_tap_payload (or nfc_sun_payload) is required');
+    }
+    return this.requestJson<PosRedeemResponse>('POST', '/v1/pos/redeem', {
+      ...req,
+      nfc_tap_payload: payloadStr,
+    });
+  }
+
+  /** POST /v1/members/register — Front-desk member onboarding. */
+  async registerMember(req: RegisterMemberRequest): Promise<RegisterMemberResponse> {
+    if (!req.name.trim()) throw new Error('Member name is required');
+    if (!KENYAN_MSISDN_RE.test(req.phone)) {
+      throw new Error('phone must be a 12-digit Kenyan number (2547XXXXXXXX / 2541XXXXXXXX)');
+    }
+    return this.requestJson<RegisterMemberResponse>('POST', '/v1/members/register', req);
+  }
+
+  /** GET /v1/members/lookup?phone=... — Find member by Kenyan phone before provisioning a card. */
+  async lookupMemberByPhone(phone: string): Promise<MemberProfileSummary> {
+    if (!KENYAN_MSISDN_RE.test(phone)) {
+      throw new Error('phone must be a 12-digit Kenyan number (2547XXXXXXXX / 2541XXXXXXXX)');
+    }
+    return this.requestJson<MemberProfileSummary>(
+      'GET',
+      `/v1/members/lookup?phone=${encodeURIComponent(phone)}`,
+    );
+  }
+
+  /** POST /v1/cards/provision — Register NTAG 213/215/216 card & get hardware write plan for smartphone NFC. */
+  async provisionCard(req: ProvisionCardRequest): Promise<ProvisionCardResponse> {
+    return this.requestJson<ProvisionCardResponse>('POST', '/v1/cards/provision', req);
+  }
+
+  /** POST /v1/cards/revoke — Revoke a lost or damaged NTAG 21x card from front desk. */
+  async revokeCard(req: RevokeCardRequest): Promise<{ status: 'REVOKED'; card_uid: string }> {
+    return this.requestJson<{ status: 'REVOKED'; card_uid: string }>('POST', '/v1/cards/revoke', req);
+  }
+}

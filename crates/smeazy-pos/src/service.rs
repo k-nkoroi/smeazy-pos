@@ -25,13 +25,33 @@ impl PosService {
     pub async fn create_order(&self, ctx: &TenantContext, req: CreateOrderReq) -> Result<PosOrder, ApiError> {
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
         let id = Uuid::new_v4().to_string();
+        let guests = req.guest_count.unwrap_or(1);
         sqlx::query("INSERT INTO pos_orders (id,business_id,table_id,table_name,guest_count,cashier_id,waitstaff_id,waitstaff_name,customer_name,customer_phone,status,total_amount,discount,notes) VALUES (?,?,?,?,?,?,?,?,?,?,'open',0,0,?)")
             .bind(&id).bind(&bid).bind(&req.table_id).bind(&req.table_name)
-            .bind(req.guest_count.unwrap_or(1)).bind(ctx.user_id.to_string())
+            .bind(guests).bind(ctx.user_id.to_string())
             .bind(&req.waitstaff_id).bind(&req.waitstaff_name)
             .bind(&req.customer_name).bind(&req.customer_phone).bind(&req.notes)
             .execute(&self.db).await.map_err(ApiError::from)?;
-        self.get_order(&id).await
+        let order = self.get_order(&id).await?;
+        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+        let summary = match &order.waitstaff_name {
+            Some(w) if !w.trim().is_empty() => format!("Opened table {} ({} guest(s), waitstaff: {})", label, guests, w),
+            _ => format!("Opened table {} ({} guest(s))", label, guests),
+        };
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(&bid, "order.open", "order", summary)
+                .actor(ctx.user_id.to_string())
+                .entity(&id, &label)
+                .meta(&serde_json::json!({
+                    "table_id": order.table_id,
+                    "table_name": order.table_name,
+                    "guest_count": guests,
+                    "waitstaff_id": order.waitstaff_id,
+                    "waitstaff_name": order.waitstaff_name,
+                })),
+        ).await;
+        Ok(order)
     }
 
     pub async fn get_order(&self, id: &str) -> Result<PosOrder, ApiError> {
@@ -57,7 +77,7 @@ impl PosService {
     pub async fn add_item(&self, ctx: &TenantContext, order_id: &str, req: AddItemReq) -> Result<OrderItem, ApiError> {
         // Verify order belongs to this business
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-        let _order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=? AND status='open'")
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=? AND status='open'")
             .bind(order_id).bind(&bid).fetch_one(&self.db).await
             .map_err(|_| ApiError::not_found("Order not found or already closed"))?;
 
@@ -79,39 +99,109 @@ impl PosService {
             let _ = self.accommodation.mark_occupied_if_room(&bid, iid, order_id).await;
         }
 
+        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "order.add_item",
+                "order",
+                format!("Added {} × {} (KES {:.2}) to {}", req.quantity, req.name, line_total, label),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, &label)
+            .meta(&serde_json::json!({
+                "order_item_id": item_id,
+                "item_id": req.item_id,
+                "name": req.name,
+                "quantity": req.quantity,
+                "unit_price": unit_price,
+                "line_total": line_total,
+            })),
+        ).await;
+
         sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
             .bind(&item_id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
-    pub async fn remove_item(&self, order_id: &str, item_id: &str) -> Result<(), ApiError> {
+    pub async fn remove_item(&self, ctx: &TenantContext, order_id: &str, item_id: &str) -> Result<(), ApiError> {
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_one(&self.db).await
+            .map_err(|_| ApiError::not_found("Order not found"))?;
+        if order.status != "open" {
+            return Err(ApiError::bad_request("Cannot remove items from a closed order"));
+        }
         let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=? AND order_id=?")
             .bind(item_id).bind(order_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
         let line_total = round_money(item.unit_price * item.quantity as f64 - item.discount);
+        // Detach any referencing KDS ticket item before deleting the POS line (order_item_id FK has no ON DELETE clause)
+        sqlx::query("UPDATE kitchen_order_items SET order_item_id=NULL WHERE order_item_id=?")
+            .bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query("DELETE FROM pos_order_items WHERE id=?").bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount - ?, 2) WHERE id=?")
             .bind(line_total).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+
+        // If the removed item was an Accommodation room and no other line for that room remains on this order, revert it to ready
+        if let Some(ref inv_id) = item.item_id {
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pos_order_items WHERE order_id=? AND item_id=?",
+            )
+            .bind(order_id).bind(inv_id).fetch_one(&self.db).await.unwrap_or(0);
+            if remaining == 0 {
+                let _ = sqlx::query(
+                    "UPDATE accommodation_rooms SET status='ready', current_order_id=NULL, occupied_at=NULL, updated_at=datetime('now')
+                     WHERE business_id=? AND item_id=? AND current_order_id=?",
+                )
+                .bind(&bid).bind(inv_id).bind(order_id)
+                .execute(&self.db).await;
+            }
+        }
+
+        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "order.remove_item",
+                "order",
+                format!("Removed {} × {} (KES {:.2}) from {}", item.quantity, item.name, line_total, label),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, &label)
+            .meta(&serde_json::json!({
+                "order_item_id": item_id,
+                "item_id": item.item_id,
+                "name": item.name,
+                "quantity": item.quantity,
+                "line_total": line_total,
+            })),
+        ).await;
         Ok(())
     }
 
     /// Directly set a line item's quantity (click-to-edit on the bill), instead of
     /// re-adding the product repeatedly. Setting quantity to 0 or less removes the line.
-    pub async fn update_item_quantity(&self, order_id: &str, item_id: &str, new_qty: i64) -> Result<Option<OrderItem>, ApiError> {
+    pub async fn update_item_quantity(&self, ctx: &TenantContext, order_id: &str, item_id: &str, new_qty: i64) -> Result<Option<OrderItem>, ApiError> {
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
         let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=? AND order_id=?")
             .bind(item_id).bind(order_id).fetch_one(&self.db).await
             .map_err(|_| ApiError::not_found("Order item not found"))?;
 
-        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=?")
-            .bind(order_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_one(&self.db).await
+            .map_err(|_| ApiError::not_found("Order not found"))?;
         if order.status != "open" {
             return Err(ApiError::bad_request("Cannot edit items on a closed order"));
         }
 
         if new_qty <= 0 {
-            self.remove_item(order_id, item_id).await?;
+            self.remove_item(ctx, order_id, item_id).await?;
             return Ok(None);
         }
 
-        let old_line_total = round_money(item.unit_price * item.quantity as f64 - item.discount);
+        let old_qty = item.quantity;
+        let old_line_total = round_money(item.unit_price * old_qty as f64 - item.discount);
         let new_line_total = round_money(item.unit_price * new_qty as f64 - item.discount);
         let delta = round_money(new_line_total - old_line_total);
 
@@ -119,6 +209,26 @@ impl PosService {
             .bind(new_qty).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
             .bind(delta).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+
+        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "order.update_item_qty",
+                "order",
+                format!("Updated {} qty {} → {} on {}", item.name, old_qty, new_qty, label),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, &label)
+            .meta(&serde_json::json!({
+                "order_item_id": item_id,
+                "name": item.name,
+                "old_qty": old_qty,
+                "new_qty": new_qty,
+                "delta": delta,
+            })),
+        ).await;
 
         let updated = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
             .bind(item_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
@@ -162,41 +272,88 @@ impl PosService {
             .bind(item_id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
-    pub async fn update_item_status(&self, item_id: &str, req: UpdateItemStatusReq) -> Result<OrderItem, ApiError> {
+    pub async fn update_item_status(&self, ctx: &TenantContext, item_id: &str, req: UpdateItemStatusReq) -> Result<OrderItem, ApiError> {
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
         let dispatched_at = if req.status == "dispatched" { "datetime('now')" } else { "NULL" };
         sqlx::query(&format!("UPDATE pos_order_items SET status=?, dispatched_at={} WHERE id=?", dispatched_at))
             .bind(&req.status).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
-            .bind(item_id).fetch_one(&self.db).await.map_err(ApiError::from)
+        let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
+            .bind(item_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "order.item_status",
+                "order",
+                format!("Updated item '{}' status to {}", item.name, req.status),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(&item.order_id, &item.name)
+            .meta(&serde_json::json!({ "order_item_id": item_id, "status": req.status })),
+        ).await;
+        Ok(item)
     }
 
-    pub async fn apply_discount(&self, order_id: &str, req: ApplyDiscountReq) -> Result<PosOrder, ApiError> {
-        sqlx::query("UPDATE pos_orders SET discount=? WHERE id=?")
-            .bind(round_money(req.discount)).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
-        self.get_order(order_id).await
+    pub async fn apply_discount(&self, ctx: &TenantContext, order_id: &str, req: ApplyDiscountReq) -> Result<PosOrder, ApiError> {
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let disc = round_money(req.discount.max(0.0));
+        sqlx::query("UPDATE pos_orders SET discount=? WHERE id=? AND business_id=?")
+            .bind(disc).bind(order_id).bind(&bid).execute(&self.db).await.map_err(ApiError::from)?;
+        let order = self.get_order(order_id).await?;
+        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "order.discount",
+                "order",
+                format!("Applied order discount KES {:.2} to {}", disc, label),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, &label)
+            .meta(&serde_json::json!({ "discount": disc })),
+        ).await;
+        Ok(order)
     }
 
-    pub async fn update_waitstaff(&self, order_id: &str, req: UpdateWaitstaffReq) -> Result<PosOrder, ApiError> {
-        sqlx::query("UPDATE pos_orders SET waitstaff_id=?, waitstaff_name=? WHERE id=?")
-            .bind(&req.waitstaff_id).bind(&req.waitstaff_name).bind(order_id)
+    pub async fn update_waitstaff(&self, ctx: &TenantContext, order_id: &str, req: UpdateWaitstaffReq) -> Result<PosOrder, ApiError> {
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        sqlx::query("UPDATE pos_orders SET waitstaff_id=?, waitstaff_name=? WHERE id=? AND business_id=?")
+            .bind(&req.waitstaff_id).bind(&req.waitstaff_name).bind(order_id).bind(&bid)
             .execute(&self.db).await.map_err(ApiError::from)?;
-        self.get_order(order_id).await
+        let order = self.get_order(order_id).await?;
+        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "order.assign_waitstaff",
+                "order",
+                format!("Assigned waitstaff {} to {}", req.waitstaff_name, label),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, &label)
+            .meta(&serde_json::json!({ "waitstaff_id": req.waitstaff_id, "waitstaff_name": req.waitstaff_name })),
+        ).await;
+        Ok(order)
     }
 
     pub async fn send_to_kitchen(&self, ctx: &TenantContext, order_id: &str, req: SendToKitchenReq) -> Result<serde_json::Value, ApiError> {
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
         let order = self.get_order_with_items(order_id).await?;
+        let table_label = order.order.table_name.as_deref().unwrap_or("Takeaway").to_string();
+        let new_items: Vec<&OrderItem> = order.items.iter().filter(|i| i.status == "new").collect();
         
         // Create kitchen order
         let kitchen_id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO kitchen_orders (id,order_id,business_id,table_name,waitstaff_name,status,notes) VALUES (?,?,?,?,?,'pending',?)")
             .bind(&kitchen_id).bind(order_id).bind(&bid)
-            .bind(order.order.table_name.as_deref().unwrap_or("Takeaway"))
+            .bind(&table_label)
             .bind(&order.order.waitstaff_name).bind(&req.notes)
             .execute(&self.db).await.map_err(ApiError::from)?;
 
         // Add kitchen items for items that are 'new' status
-        for item in order.items.iter().filter(|i| i.status == "new") {
+        for item in &new_items {
             let kid = Uuid::new_v4().to_string();
             sqlx::query("INSERT INTO kitchen_order_items (id,kitchen_order_id,order_item_id,name,quantity,notes,status) VALUES (?,?,?,?,?,?,'new')")
                 .bind(&kid).bind(&kitchen_id).bind(&item.id).bind(&item.name)
@@ -212,6 +369,23 @@ impl PosService {
 
         // Broadcast to kitchen screen
         let _ = self.kitchen_tx.send(kitchen_id.clone());
+
+        smeazy_common::audit::audit(
+            &self.db,
+            smeazy_common::audit::AuditEntry::new(
+                &bid,
+                "kitchen.send",
+                "kitchen",
+                format!("Sent {} item(s) for {} to Kitchen", new_items.len(), table_label),
+            )
+            .actor(ctx.user_id.to_string())
+            .entity(order_id, &table_label)
+            .meta(&serde_json::json!({
+                "kitchen_order_id": kitchen_id,
+                "items_count": new_items.len(),
+                "notes": req.notes,
+            })),
+        ).await;
 
         Ok(serde_json::json!({ "kitchen_order_id": kitchen_id, "sent": true }))
     }
@@ -2209,6 +2383,8 @@ mod tests {
             description: None,
             unit_of_measure: Some("bottle".into()),
             cost_price: Some(150.0),
+            purchase_cost: None,
+            units_per_cost: None,
             sale_price: Some(300.0),
             quantity: Some(20.0),
             reorder_level: Some(5.0),
@@ -2390,5 +2566,49 @@ mod tests {
         assert!((leg_settled.amount_due - 500.0).abs() < 0.001);
         assert!((leg_settled.paid_now - 500.0).abs() < 0.001);
         assert!((leg_settled.balance_due - 0.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn order_open_and_population_operations_write_audit_logs() {
+        let fx = TestFixture::new().await;
+        let svc = make_pos_service(&fx);
+        let waitstaff = fx.waitstaff_ctx();
+
+        let order = svc.create_order(&waitstaff, CreateOrderReq {
+            table_id: None,
+            table_name: Some("Table 7".into()),
+            guest_count: Some(3),
+            waitstaff_id: Some(fx.user_id.to_string()),
+            waitstaff_name: Some("Waiter".into()),
+            customer_name: None,
+            customer_phone: None,
+            notes: None,
+        }).await.unwrap();
+        assert_eq!(fx.audit_count("order.open").await, 1);
+
+        let item = svc.add_item(&waitstaff, &order.id, AddItemReq {
+            item_id: None,
+            name: "Nyama Choma".into(),
+            sku: Some("K-01".into()),
+            quantity: 1,
+            unit_price: 1200.0,
+            notes: None,
+        }).await.unwrap();
+        assert_eq!(fx.audit_count("order.add_item").await, 1);
+
+        svc.update_item_quantity(&waitstaff, &order.id, &item.id, 2).await.unwrap();
+        assert_eq!(fx.audit_count("order.update_item_qty").await, 1);
+
+        svc.apply_discount(&waitstaff, &order.id, ApplyDiscountReq { discount: 100.0 }).await.unwrap();
+        assert_eq!(fx.audit_count("order.discount").await, 1);
+
+        svc.send_to_kitchen(&waitstaff, &order.id, SendToKitchenReq { notes: Some("Medium rare".into()) }).await.unwrap();
+        assert_eq!(fx.audit_count("kitchen.send").await, 1);
+
+        svc.update_item_status(&waitstaff, &item.id, UpdateItemStatusReq { status: "dispatched".into() }).await.unwrap();
+        assert_eq!(fx.audit_count("order.item_status").await, 1);
+
+        svc.remove_item(&waitstaff, &order.id, &item.id).await.unwrap();
+        assert_eq!(fx.audit_count("order.remove_item").await, 1);
     }
 }

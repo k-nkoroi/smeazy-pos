@@ -283,52 +283,100 @@ impl TablesService {
 
     pub async fn transfer_table(
         &self,
-        _business_id: &str,
+        business_id: &str,
+        actor_id: Option<&str>,
         req: TransferTableReq,
     ) -> Result<(), ApiError> {
-        // Move open order from one table to another
-        sqlx::query("UPDATE pos_orders SET table_id=?, table_name=(SELECT table_name FROM floor_tables WHERE id=?) WHERE table_id=? AND status='open'")
-            .bind(&req.to_table_id).bind(&req.to_table_id).bind(&req.from_table_id)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+        let from_name: String = sqlx::query_scalar("SELECT table_name FROM floor_tables WHERE id=? AND business_id=?")
+            .bind(&req.from_table_id).bind(business_id)
+            .fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .unwrap_or_else(|| req.from_table_id.clone());
+        let to_name: String = sqlx::query_scalar("SELECT table_name FROM floor_tables WHERE id=? AND business_id=?")
+            .bind(&req.to_table_id).bind(business_id)
+            .fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Target table not found"))?;
+
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+        // Move open order from one table to another and keep active kitchen tickets synced
+        sqlx::query(
+            "UPDATE kitchen_orders SET table_name=?
+             WHERE business_id=? AND status IN ('pending','preparing','acknowledged','in_progress')
+             AND order_id IN (SELECT id FROM pos_orders WHERE table_id=? AND business_id=? AND status='open')",
+        )
+        .bind(&to_name).bind(business_id).bind(&req.from_table_id).bind(business_id)
+        .execute(&mut *tx).await.map_err(ApiError::from)?;
+
+        sqlx::query("UPDATE pos_orders SET table_id=?, table_name=? WHERE table_id=? AND business_id=? AND status='open'")
+            .bind(&req.to_table_id).bind(&to_name).bind(&req.from_table_id).bind(business_id)
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+
+        let mut entry = smeazy_common::audit::AuditEntry::new(
+            business_id,
+            "table.transfer",
+            "table",
+            format!("Transferred open order from {} to {}", from_name, to_name),
+        )
+        .entity(&req.to_table_id, &to_name)
+        .meta(&serde_json::json!({
+            "from_table_id": req.from_table_id,
+            "from_table_name": from_name,
+            "to_table_id": req.to_table_id,
+            "to_table_name": to_name,
+        }));
+        if let Some(aid) = actor_id { entry = entry.actor(aid); }
+        smeazy_common::audit::audit_tx(&mut tx, entry).await.map_err(ApiError::from)?;
+
+        tx.commit().await.map_err(ApiError::from)?;
         Ok(())
     }
 
     pub async fn merge_tables(
         &self,
-        _business_id: &str,
+        business_id: &str,
+        actor_id: Option<&str>,
         req: MergeTablesReq,
     ) -> Result<(), ApiError> {
+        let src_name: String = sqlx::query_scalar("SELECT table_name FROM floor_tables WHERE id=? AND business_id=?")
+            .bind(&req.source_table_id).bind(business_id)
+            .fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .unwrap_or_else(|| req.source_table_id.clone());
+        let tgt_name: String = sqlx::query_scalar("SELECT table_name FROM floor_tables WHERE id=? AND business_id=?")
+            .bind(&req.target_table_id).bind(business_id)
+            .fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .unwrap_or_else(|| req.target_table_id.clone());
+
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
         // Move all items from source order to target order, then close source
         let source_order = sqlx::query_as::<_, (String,)>(
-            "SELECT id FROM pos_orders WHERE table_id=? AND status='open' LIMIT 1",
+            "SELECT id FROM pos_orders WHERE table_id=? AND business_id=? AND status='open' LIMIT 1",
         )
-        .bind(&req.source_table_id)
-        .fetch_optional(&self.db)
+        .bind(&req.source_table_id).bind(business_id)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::from)?;
         let target_order = sqlx::query_as::<_, (String, f64)>(
-            "SELECT id, total_amount FROM pos_orders WHERE table_id=? AND status='open' LIMIT 1",
+            "SELECT id, total_amount FROM pos_orders WHERE table_id=? AND business_id=? AND status='open' LIMIT 1",
         )
-        .bind(&req.target_table_id)
-        .fetch_optional(&self.db)
+        .bind(&req.target_table_id).bind(business_id)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::from)?;
 
         if let (Some((src_id,)), Some((tgt_id, _tgt_total))) = (source_order, target_order) {
             let src_total: f64 = sqlx::query_scalar("SELECT COALESCE(SUM((quantity * unit_price) - discount), 0) FROM pos_order_items WHERE order_id=?")
-                .bind(&src_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+                .bind(&src_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
             // Move items
             sqlx::query("UPDATE pos_order_items SET order_id=? WHERE order_id=?")
                 .bind(&tgt_id)
                 .bind(&src_id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await
                 .map_err(ApiError::from)?;
             // Update target total
-            sqlx::query("UPDATE pos_orders SET total_amount = total_amount + ? WHERE id=?")
+            sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
                 .bind(src_total)
                 .bind(&tgt_id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await
                 .map_err(ApiError::from)?;
             // Close source order
@@ -336,10 +384,28 @@ impl TablesService {
                 "UPDATE pos_orders SET status='merged', closed_at=datetime('now') WHERE id=?",
             )
             .bind(&src_id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await
             .map_err(ApiError::from)?;
+
+            let mut entry = smeazy_common::audit::AuditEntry::new(
+                business_id,
+                "table.merge",
+                "table",
+                format!("Merged table {} into {} (+KES {:.2})", src_name, tgt_name, src_total),
+            )
+            .entity(&tgt_id, &tgt_name)
+            .meta(&serde_json::json!({
+                "source_table_id": req.source_table_id,
+                "source_order_id": src_id,
+                "target_table_id": req.target_table_id,
+                "target_order_id": tgt_id,
+                "merged_total": src_total,
+            }));
+            if let Some(aid) = actor_id { entry = entry.actor(aid); }
+            smeazy_common::audit::audit_tx(&mut tx, entry).await.map_err(ApiError::from)?;
         }
+        tx.commit().await.map_err(ApiError::from)?;
         Ok(())
     }
 

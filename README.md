@@ -1,6 +1,25 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v3.1.2)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v3.2.0)
 
 A modular, production-grade point-of-sale platform built for hospitality businesses (bars, restaurants, pools, accommodation). **Fully offline-first**: the Rust binary embeds SQLite and auto-creates the database on first run — no Docker, no PostgreSQL, no network required. Ships as a native Windows & Android app via Tauri 2, with LAN Network Pairing and full Supabase Cloud database sync.
+
+## What's new in 3.2.0
+
+**Complete system-wide audit logging.** Every remaining unaudited operational action now writes structured entries to the append-only `audit_logs` table — including opening a table/order (`order.open`), adding/updating/removing order items (`order.add_item`, `order.update_item_qty`, `order.remove_item`, `order.item_status`), order discounts & waitstaff assignment (`order.discount`, `order.assign_waitstaff`), kitchen dispatch & KDS acknowledgements (`kitchen.send`, `kitchen.acknowledge`, `kitchen.dispatch_item`), table transfers & merges (`table.transfer`, `table.merge`), authentication & profile updates (`auth.register`, `auth.login`, `auth.pin_login`, `profile.update`), stock-take line counts (`stock.stocktake_count`), category deactivation/deletion, and all accommodation room mutations.
+
+**Departments retained & fixed.** Evaluated departments across the POS and inventory subsystems: departments actively drive register-to-category POS scoping (`register_categories`), system-managed `Accommodation` detection, and `Kitchen` recipe-linked stock takes. Fixed category editing so an optional department can be cleared back to `None`, and fixed `PosOrderPage` so categories without a department remain visible across registers.
+
+**System-managed Accommodation rooms.** The `Accommodation` category is now strictly system-managed (`is_system = 1`) and cannot be created, edited, deactivated, or deleted from the Inventory tab. Authorized staff create, edit, and remove rooms exclusively from the **Accommodation** tab, which enhances the **Ready → Occupied → Readying (Key Returned) → Ready** room lifecycle with manual check-in, explicit **Key Returned** transition, housekeeping completion, and timezone-safe 11:00 AM checkout sweeps. Rooms never carry stock quantities (`track_inventory = 0`) and are excluded from Stock Takes and Inventory lists.
+
+**Ingredients Cost / Per Unit → CoG per Unit.** Removed **Sale Price** from the Ingredients create/edit form and table. Staff now enter **Cost** (pack/purchase cost) and **Per Unit** (yield units per purchase cost), and SMEazy automatically calculates and stores **CoG/Unit** (`purchase_cost / units_per_cost`) for accurate recipe costing and margin analytics.
+
+**Deactivate & delete Categories.** Custom product categories can now be deactivated, reactivated, or permanently deleted (unassigning linked items safely) directly from **Inventory → Categories**, with the system-managed `Accommodation` category protected.
+
+**Scoped Counter & Kitchen Stock Takes + "Unmanaged" Kitchen Products.** Stock takes now launch in either **Counter** mode (direct non-Kitchen, non-Accommodation products updated directly) or **Kitchen** mode (raw ingredients updated directly, which automatically cascade through recipes to recalculate Kitchen product availability on completion and on every ingredient stock change). Products in the `Kitchen` department/category without any linked recipe components now display an **Unmanaged** badge in place of stock quantity across Inventory and POS so staff are prompted to link a recipe.
+
+**Members' Loyalty & NTAG 21x RFID Points Wallet (Phases 1–5 — Dual Datastreams + Smartphone NFC).** Implemented the complete AWS Serverless Members Program stack (`infra/members-program/`, `apps/member-portal/`, `modules/members-program/`, `tools/card-provisioner/`) running concurrently alongside existing SQLite ↔ Supabase sync and strictly gated behind `ENABLE_MEMBERS_PROGRAM=false` by default:
+- **NTAG 213/215/216 Security:** Hardware 7-byte UID + 24-bit monotonic `NFC_CNT` ASCII mirror, server-derived per-card HMAC-SHA256 binding token locked with 32-bit `PWD`/`PACK` + `AUTH0`, atomic DynamoDB `last_ctr < new_ctr` anti-replay enforcement, and `scrypt`-hashed Member PIN verification.
+- **Built-In Smartphone NFC Read & Write:** Any NFC-enabled Android smartphone with SMEazy POS installed natively reads and provisions NTAG 21x member cards via `SmeazyNfcBridge.kt` (`NfcA`) or Android Chrome Web NFC with zero external hardware required (plus optional ACR122U desktop CLI).
+- **AWS Serverless Backend & Member Portal PWA:** DynamoDB single-table atomic `TransactWriteItems`, Cognito `Members`/`Waitstaff` auth, Safaricom Daraja STK Push top-ups buffered via SQS with 3-minute EventBridge reconciliation, S3 + CloudFront Member Portal PWA (live balance, M-Pesa top-up, immutable ledger, one-tap "Freeze Lost Card"), and non-breaking `PosLoyaltyAdapter` (`MANUAL_BRIDGE` + `PROGRAMMATIC` `"member_points"` tender).
 
 ## What's new in 3.1.2
 

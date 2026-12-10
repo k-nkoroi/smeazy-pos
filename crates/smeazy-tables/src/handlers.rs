@@ -60,13 +60,21 @@ pub async fn delete_table(State(s): State<TablesState>, Extension(ctx): Extensio
     Ok(ApiResponse::ok(serde_json::json!({"deleted": true})))
 }
 pub async fn transfer_table(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<TransferTableReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to transfer tables"));
+    }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    s.transfer_table(&bid, req).await?;
+    let actor = ctx.user_id.to_string();
+    s.transfer_table(&bid, Some(&actor), req).await?;
     Ok(ApiResponse::ok(serde_json::json!({"transferred": true})))
 }
 pub async fn merge_tables(State(s): State<TablesState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<MergeTablesReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to merge tables"));
+    }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    s.merge_tables(&bid, req).await?;
+    let actor = ctx.user_id.to_string();
+    s.merge_tables(&bid, Some(&actor), req).await?;
     Ok(ApiResponse::ok(serde_json::json!({"merged": true})))
 }
 

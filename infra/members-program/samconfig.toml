@@ -1,0 +1,19 @@
+version = 0.1
+
+# Default profile: eu-west-1 (enabled by default on all AWS accounts with full Free-Tier parity).
+[default.deploy.parameters]
+stack_name = "smeazy-members-program-prod"
+region = "eu-west-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+parameter_overrides = "EnvironmentName=prod BillingMode=PROVISIONED DarajaMode=sandbox"
+
+# Low-latency Kenya profile: af-south-1 (Cape Town — enable region opt-in in AWS Billing first).
+[cape_town.deploy.parameters]
+stack_name = "smeazy-members-program-prod"
+region = "af-south-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+parameter_overrides = "EnvironmentName=prod BillingMode=PROVISIONED DarajaMode=live"

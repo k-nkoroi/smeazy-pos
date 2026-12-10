@@ -5,9 +5,10 @@ use smeazy_domain::TenantContext;
 use super::{models::*, service::InventoryService};
 pub type InvState = Arc<InventoryService>;
 
-pub async fn list_categories(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<Vec<Category>>>), ApiError> {
+pub async fn list_categories(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Query(params): Query<HashMap<String,String>>) -> Result<(StatusCode, Json<ApiResponse<Vec<Category>>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::ok(s.list_categories(&bid).await?))
+    let include_inactive = params.get("include_inactive").map(|v| v == "true" || v == "1").unwrap_or(false);
+    Ok(ApiResponse::ok(s.list_categories_with_opts(&bid, include_inactive).await?))
 }
 pub async fn create_category(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateCategoryReq>) -> Result<(StatusCode, Json<ApiResponse<Category>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can manage categories")); }
@@ -19,13 +20,35 @@ pub async fn create_category(State(s): State<InvState>, Extension(ctx): Extensio
 pub async fn update_category(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateCategoryReq>) -> Result<(StatusCode, Json<ApiResponse<Category>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can manage categories")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let toggled_inactive = req.is_active == Some(false);
+    let toggled_active = req.is_active == Some(true);
     let cat = s.update_category(&id, &bid, req).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.category_update", "category", format!("Updated category {}", cat.name)).actor(ctx.user_id.to_string()).entity(&cat.id, cat.name.clone())).await;
+    let (action, summary) = if toggled_inactive {
+        ("inventory.category_deactivate", format!("Deactivated category {}", cat.name))
+    } else if toggled_active {
+        ("inventory.category_reactivate", format!("Reactivated category {}", cat.name))
+    } else {
+        ("inventory.category_update", format!("Updated category {}", cat.name))
+    };
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, action, "category", summary).actor(ctx.user_id.to_string()).entity(&cat.id, cat.name.clone())).await;
     Ok(ApiResponse::ok(cat))
+}
+pub async fn delete_category(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can delete categories")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let actor = ctx.user_id.to_string();
+    let (name, unassigned) = s.delete_category(&id, &bid, &actor).await?;
+    Ok(ApiResponse::ok(serde_json::json!({ "deleted": true, "name": name, "unassigned_items": unassigned })))
 }
 pub async fn list_items(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Query(params): Query<HashMap<String,String>>) -> Result<(StatusCode, Json<ApiResponse<Vec<InventoryItem>>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    Ok(ApiResponse::ok(s.list_items_filtered(&bid, params.get("category_id").map(|s| s.as_str()), params.get("item_type").map(|s| s.as_str())).await?))
+    let exclude_accommodation = params.get("exclude_accommodation").map(|v| v == "true" || v == "1").unwrap_or(false);
+    Ok(ApiResponse::ok(s.list_items_filtered_ext(
+        &bid,
+        params.get("category_id").map(|s| s.as_str()),
+        params.get("item_type").map(|s| s.as_str()),
+        exclude_accommodation,
+    ).await?))
 }
 pub async fn create_item(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<CreateItemReq>) -> Result<(StatusCode, Json<ApiResponse<InventoryItem>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can add inventory items")); }
@@ -85,8 +108,9 @@ pub async fn start_stock_take(State(s): State<InvState>, Extension(ctx): Extensi
     let performer: String = sqlx::query_scalar::<_, Option<String>>(
         "SELECT COALESCE(sr.full_name, u.display_name, u.username) FROM users u LEFT JOIN staff_records sr ON sr.user_id=u.id WHERE u.id=? LIMIT 1"
     ).bind(ctx.user_id.to_string()).fetch_optional(&s.db).await.ok().flatten().flatten().unwrap_or_else(|| "Staff".into());
-    let result = s.start_stock_take(&bid, &ctx.user_id.to_string(), &performer, req.notes).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_start", "stock_take", format!("Started draft stock take with {} items", result.lines.len())).actor(ctx.user_id.to_string()).entity(&result.take.id, "Stock take")).await;
+    let scope = req.scope.as_deref().unwrap_or("counter");
+    let result = s.start_stock_take_scoped(&bid, &ctx.user_id.to_string(), &performer, scope, req.notes).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_start", "stock_take", format!("Started {} draft stock take with {} items", result.take.scope, result.lines.len())).actor(ctx.user_id.to_string()).entity(&result.take.id, format!("{} stock take", result.take.scope))).await;
     Ok(ApiResponse::created(result))
 }
 pub async fn list_stock_takes(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<Vec<StockTake>>>), ApiError> {
@@ -100,17 +124,33 @@ pub async fn delete_stock_take(State(s): State<InvState>, Extension(ctx): Extens
     if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Only storekeepers and operational managers can delete draft stock takes")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     let (take, line_count) = s.delete_stock_take(&id, &bid).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_delete", "stock_take", format!("Deleted pending draft stock take from {} ({} lines)", take.started_at, line_count)).actor(ctx.user_id.to_string()).entity(&id, "Draft stock take").meta(&serde_json::json!({ "started_at": take.started_at, "performer_name": take.performer_name, "line_count": line_count }))).await;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_delete", "stock_take", format!("Deleted pending draft {} stock take from {} ({} lines)", take.scope, take.started_at, line_count)).actor(ctx.user_id.to_string()).entity(&id, "Draft stock take").meta(&serde_json::json!({ "scope": take.scope, "started_at": take.started_at, "performer_name": take.performer_name, "line_count": line_count }))).await;
     Ok(ApiResponse::ok(serde_json::json!({ "deleted": true, "id": id })))
 }
-pub async fn count_line(State(s): State<InvState>, Path(line_id): Path<String>, Json(req): Json<CountLineReq>) -> Result<(StatusCode, Json<ApiResponse<StockTakeLine>>), ApiError> {
-    Ok(ApiResponse::ok(s.update_count_line(&line_id, req.counted_qty).await?))
+pub async fn count_line(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(line_id): Path<String>, Json(req): Json<CountLineReq>) -> Result<(StatusCode, Json<ApiResponse<StockTakeLine>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) { return Err(ApiError::forbidden("Only storekeepers and above can record stock take counts")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let line = s.update_count_line_checked(&bid, &line_id, req.counted_qty).await?;
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(
+            &bid,
+            "stock.stocktake_count",
+            "stock_take",
+            format!("Counted {} = {} {} (expected {}, variance {:+})", line.item_name, req.counted_qty, line.unit_of_measure, line.expected_qty, line.variance.unwrap_or(0.0)),
+        )
+        .actor(ctx.user_id.to_string())
+        .entity(&line.stock_take_id, &line.item_name)
+        .meta(&serde_json::json!({ "line_id": line_id, "item_id": line.item_id, "expected": line.expected_qty, "counted": req.counted_qty, "variance": line.variance })),
+    ).await;
+    Ok(ApiResponse::ok(line))
 }
 pub async fn complete_stock_take(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<StockTakeWithLines>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can finalise a stock take")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     let result = s.complete_stock_take(&id, &bid).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_complete", "stock_take", format!("Completed stock take with {} lines", result.lines.len())).actor(ctx.user_id.to_string()).entity(&id, "Stock take")).await;
+    let extra = result.synced_kitchen_products.map(|n| format!(" ({} recipe-linked kitchen product(s) recalculated)", n)).unwrap_or_default();
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.stocktake_complete", "stock_take", format!("Completed {} stock take with {} lines{}", result.take.scope, result.lines.len(), extra)).actor(ctx.user_id.to_string()).entity(&id, format!("{} stock take", result.take.scope))).await;
     Ok(ApiResponse::ok(result))
 }
 

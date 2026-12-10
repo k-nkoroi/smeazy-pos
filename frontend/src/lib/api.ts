@@ -231,15 +231,29 @@ export const refundsApi = {
 }
 
 export const accommodationApi = {
-  listRooms: ()               => api.get('/accommodation/rooms'),
-  setReady:  (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/ready`, { notes }),
+  listRooms:   () => api.get('/accommodation/rooms'),
+  createRoom:  (d: { name: string; sku?: string; nightly_rate: number; description?: string; notes?: string }) =>
+    api.post('/accommodation/rooms', d),
+  updateRoom:  (itemId: string, d: { name?: string; sku?: string; nightly_rate?: number; description?: string; notes?: string }) =>
+    api.put(`/accommodation/rooms/${itemId}`, d),
+  deleteRoom:  (itemId: string) => api.delete(`/accommodation/rooms/${itemId}`),
+  setReady:    (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/ready`, { notes }),
+  setReadying: (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/readying`, { notes }),
+  setOccupied: (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/occupied`, { notes }),
 }
 
 export const inventoryApi = {
-  listCategories: ()               => api.get('/inventory/categories'),
+  listCategories: (includeInactive?: boolean) => api.get('/inventory/categories', { params: includeInactive ? { include_inactive: 'true' } : undefined }),
   createCategory: (d: any)         => api.post('/inventory/categories', d),
   updateCategory: (id: string, d: any) => api.put(`/inventory/categories/${id}`, d),
-  listItems:      (catId?: string, itemType?: string) => api.get('/inventory/items', { params: { ...(catId?{category_id:catId}:{}), ...(itemType?{item_type:itemType}:{}) } }),
+  deleteCategory: (id: string)     => api.delete(`/inventory/categories/${id}`),
+  listItems:      (catId?: string, itemType?: string, excludeAccommodation?: boolean) => api.get('/inventory/items', {
+    params: {
+      ...(catId ? { category_id: catId } : {}),
+      ...(itemType ? { item_type: itemType } : {}),
+      ...(excludeAccommodation ? { exclude_accommodation: 'true' } : {}),
+    },
+  }),
   createItem:     (d: any)         => api.post('/inventory/items', d),
   updateItem:     (id: string, d: any) => api.put(`/inventory/items/${id}`, d),
   updatePrice:    (id: string, d: { sale_price?: number; cost_price?: number }) => api.put(`/inventory/items/${id}/price`, d),

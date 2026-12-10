@@ -21,13 +21,13 @@ impl KitchenService {
         Ok(result)
     }
 
-    pub async fn acknowledge_order(&self, kitchen_order_id: &str) -> Result<KitchenOrder, ApiError> {
-        sqlx::query("UPDATE kitchen_orders SET status='in_progress', acknowledged_at=datetime('now') WHERE id=?")
-            .bind(kitchen_order_id).execute(&self.db).await.map_err(ApiError::from)?;
+    pub async fn acknowledge_order(&self, business_id: &str, kitchen_order_id: &str) -> Result<KitchenOrder, ApiError> {
+        sqlx::query("UPDATE kitchen_orders SET status='in_progress', acknowledged_at=datetime('now') WHERE id=? AND business_id=?")
+            .bind(kitchen_order_id).bind(business_id).execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query("UPDATE kitchen_order_items SET status='processing' WHERE kitchen_order_id=? AND status='new'")
             .bind(kitchen_order_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query_as::<_, KitchenOrder>("SELECT * FROM kitchen_orders WHERE id=?")
-            .bind(kitchen_order_id).fetch_one(&self.db).await.map_err(ApiError::from)
+        sqlx::query_as::<_, KitchenOrder>("SELECT * FROM kitchen_orders WHERE id=? AND business_id=?")
+            .bind(kitchen_order_id).bind(business_id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
     pub async fn dispatch_item(&self, item_id: &str) -> Result<KitchenItem, ApiError> {

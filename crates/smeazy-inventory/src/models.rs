@@ -6,6 +6,7 @@ pub struct Category {
     pub color: String, pub icon: Option<String>,
     pub sort_order: i64, pub is_active: i64,
     pub department: Option<String>,
+    pub is_system: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -16,6 +17,7 @@ pub struct InventoryItem {
     pub sku: String, pub name: String, pub description: Option<String>,
     pub item_type: String, pub quantity_on_hand: f64, pub reorder_level: f64,
     pub unit_of_measure: String, pub cost_price: Option<f64>,
+    pub purchase_cost: Option<f64>, pub units_per_cost: f64,
     pub sale_price: Option<f64>, pub image_url: Option<String>,
     pub tags: Option<String>, pub track_inventory: i64, pub is_active: i64,
     pub legacy_pos_id: Option<String>,
@@ -25,6 +27,10 @@ pub struct InventoryItem {
     /// Units currently in the "processing" stage for a staged item (ingredients
     /// already deducted, not yet marked ready-to-eat). Always 0 for one_step items.
     pub wip_quantity: f64,
+    /// Number of linked recipe ingredients (0 = unlinked).
+    pub recipe_count: i64,
+    /// 1 if this is a Kitchen product with no recipe linked (displays "Unmanaged" in place of stock qty).
+    pub is_unmanaged: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +42,7 @@ pub struct CreateItemReq {
     pub description: Option<String>, pub item_type: Option<String>,
     pub quantity: Option<f64>, pub reorder_level: Option<f64>,
     pub unit_of_measure: Option<String>, pub cost_price: Option<f64>,
+    pub purchase_cost: Option<f64>, pub units_per_cost: Option<f64>,
     pub sale_price: Option<f64>, pub image_url: Option<String>,
     pub tags: Option<String>, pub track_inventory: Option<bool>,
     /// 'one_step' (default) | 'staged' — only meaningful for a Kitchen item that
@@ -45,9 +52,13 @@ pub struct CreateItemReq {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateItemReq {
+    pub sku: Option<String>,
     pub name: Option<String>, pub category_id: Option<String>,
     pub description: Option<String>, pub cost_price: Option<f64>,
+    pub purchase_cost: Option<f64>, pub units_per_cost: Option<f64>,
+    pub unit_of_measure: Option<String>,
     pub sale_price: Option<f64>, pub reorder_level: Option<f64>,
+    pub track_inventory: Option<bool>,
     pub is_active: Option<bool>, pub image_url: Option<String>, pub tags: Option<String>,
     pub production_type: Option<String>,
 }
@@ -77,7 +88,8 @@ pub struct SpoilReq { pub quantity: f64, pub reason: Option<String> }
 #[derive(Debug, serde::Deserialize)]
 pub struct UpdateCategoryReq {
     pub name: Option<String>, pub color: Option<String>,
-    pub department: Option<String>, pub sort_order: Option<i64>,
+    pub department: Option<String>, pub clear_department: Option<bool>,
+    pub sort_order: Option<i64>, pub is_active: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +107,7 @@ pub struct ImportResult { pub imported: usize, pub updated: usize, pub skipped: 
 pub struct StockTake {
     pub id: String, pub business_id: String, pub performed_by: String,
     pub performer_name: Option<String>, pub status: String,
+    pub scope: String,
     pub notes: Option<String>, pub started_at: String, pub completed_at: Option<String>,
 }
 
@@ -109,10 +122,18 @@ pub struct StockTakeLine {
 }
 
 #[derive(Debug, Serialize)]
-pub struct StockTakeWithLines { #[serde(flatten)] pub take: StockTake, pub lines: Vec<StockTakeLine> }
+pub struct StockTakeWithLines {
+    #[serde(flatten)] pub take: StockTake,
+    pub lines: Vec<StockTakeLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_kitchen_products: Option<usize>,
+}
 
 #[derive(Debug, Deserialize)]
-pub struct StartStockTakeReq { pub notes: Option<String> }
+pub struct StartStockTakeReq {
+    pub scope: Option<String>,
+    pub notes: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 pub struct CountLineReq { pub counted_qty: f64 }
 

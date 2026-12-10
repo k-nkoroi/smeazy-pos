@@ -1,0 +1,16 @@
+{
+  "name": "@smeazy/card-provisioner",
+  "version": "3.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional desktop ACS ACR122U PC/SC utility for NTAG 213/215/216 member cards (primary provisioning runs directly on NFC Android smartphones inside SMEazy POS).",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/**/*.test.ts",
+    "provision:simulate": "node --experimental-strip-types src/cli.ts --simulate"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

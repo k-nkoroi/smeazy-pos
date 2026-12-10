@@ -1,102 +1,338 @@
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
-use smeazy_common::ApiError;
+use smeazy_common::{round_money, ApiError};
 use smeazy_domain::TenantContext;
 use super::models::*;
+
+const ITEM_SELECT_COLS: &str = "i.*, c.name as category_name, c.department as category_department,
+    (SELECT COUNT(*) FROM recipe_components rc WHERE rc.product_id = i.id AND rc.business_id = i.business_id) as recipe_count,
+    CASE
+      WHEN i.item_type = 'product'
+       AND (c.department = 'Kitchen' OR LOWER(COALESCE(c.name, '')) = 'kitchen')
+       AND (SELECT COUNT(*) FROM recipe_components rc WHERE rc.product_id = i.id AND rc.business_id = i.business_id) = 0
+      THEN 1 ELSE 0
+    END as is_unmanaged";
 
 pub struct InventoryService { pub db: SqlitePool }
 
 impl InventoryService {
     pub fn new(db: SqlitePool) -> Self { Self { db } }
 
+    async fn is_accommodation_category(&self, business_id: &str, category_id: &str) -> Result<bool, ApiError> {
+        let matched: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_categories
+             WHERE id=? AND business_id=? AND (department='Accommodation' OR is_system=1 OR LOWER(name)='accommodation'))",
+        )
+        .bind(category_id).bind(business_id)
+        .fetch_one(&self.db).await.map_err(ApiError::from)?;
+        Ok(matched)
+    }
+
     // ── Categories ──────────────────────────────────────────────────────────
     pub async fn list_categories(&self, business_id: &str) -> Result<Vec<Category>, ApiError> {
-        sqlx::query_as::<_, Category>(
-            "SELECT * FROM product_categories WHERE business_id=? AND is_active=1 ORDER BY sort_order, name")
+        self.list_categories_with_opts(business_id, false).await
+    }
+
+    pub async fn list_categories_with_opts(&self, business_id: &str, include_inactive: bool) -> Result<Vec<Category>, ApiError> {
+        let sql = if include_inactive {
+            "SELECT * FROM product_categories WHERE business_id=? ORDER BY is_active DESC, sort_order, name"
+        } else {
+            "SELECT * FROM product_categories WHERE business_id=? AND is_active=1 ORDER BY sort_order, name"
+        };
+        sqlx::query_as::<_, Category>(sql)
             .bind(business_id).fetch_all(&self.db).await.map_err(ApiError::from)
     }
 
     pub async fn update_category(&self, id: &str, business_id: &str, req: UpdateCategoryReq) -> Result<Category, ApiError> {
-        sqlx::query("UPDATE product_categories SET name=COALESCE(?,name), color=COALESCE(?,color), department=COALESCE(?,department), sort_order=COALESCE(?,sort_order) WHERE id=? AND business_id=?")
-            .bind(&req.name).bind(&req.color).bind(&req.department).bind(req.sort_order)
-            .bind(id).bind(business_id)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+        let existing = sqlx::query_as::<_, Category>("SELECT * FROM product_categories WHERE id=? AND business_id=?")
+            .bind(id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Category not found"))?;
+
+        if existing.is_system != 0 || existing.department.as_deref() == Some("Accommodation") || existing.name.eq_ignore_ascii_case("accommodation") {
+            return Err(ApiError::bad_request("The Accommodation category is system-managed via the Accommodation tab and cannot be edited here"));
+        }
+
+        if let Some(ref d) = req.department {
+            if d.eq_ignore_ascii_case("accommodation") {
+                return Err(ApiError::bad_request("Accommodation categories are system-managed via the Accommodation tab"));
+            }
+        }
+        let clean_name = match req.name {
+            Some(ref n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() { return Err(ApiError::bad_request("Category name cannot be empty")); }
+                if t.eq_ignore_ascii_case("accommodation") {
+                    return Err(ApiError::bad_request("The name 'Accommodation' is reserved for the Accommodation tab"));
+                }
+                let dup: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM product_categories WHERE business_id=? AND LOWER(name)=LOWER(?) AND id<>?)",
+                )
+                .bind(business_id).bind(&t).bind(id)
+                .fetch_one(&self.db).await.map_err(ApiError::from)?;
+                if dup { return Err(ApiError::conflict(format!("Category '{}' already exists", t))); }
+                Some(t)
+            }
+            None => None,
+        };
+
+        let next_dept: Option<String> = if req.clear_department == Some(true) {
+            None
+        } else if let Some(ref d) = req.department {
+            let trimmed = d.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        } else {
+            existing.department.clone()
+        };
+
+        sqlx::query(
+            "UPDATE product_categories
+             SET name=COALESCE(?,name),
+                 color=COALESCE(?,color),
+                 department=?,
+                 sort_order=COALESCE(?,sort_order),
+                 is_active=COALESCE(?,is_active)
+             WHERE id=? AND business_id=?",
+        )
+        .bind(&clean_name)
+        .bind(&req.color)
+        .bind(&next_dept)
+        .bind(req.sort_order)
+        .bind(req.is_active.map(|b| if b { 1i64 } else { 0i64 }))
+        .bind(id).bind(business_id)
+        .execute(&self.db).await.map_err(ApiError::from)?;
+
         sqlx::query_as::<_, Category>("SELECT * FROM product_categories WHERE id=?")
             .bind(id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
     pub async fn create_category(&self, business_id: &str, req: CreateCategoryReq) -> Result<Category, ApiError> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() { return Err(ApiError::bad_request("Category name is required")); }
+        let dept = req.department.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if name.eq_ignore_ascii_case("accommodation") || dept.as_deref().map(|d| d.eq_ignore_ascii_case("accommodation")).unwrap_or(false) {
+            return Err(ApiError::bad_request("The Accommodation category is strictly system-managed via the Accommodation tab"));
+        }
+        let dup: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_categories WHERE business_id=? AND LOWER(name)=LOWER(?))",
+        )
+        .bind(business_id).bind(&name)
+        .fetch_one(&self.db).await.map_err(ApiError::from)?;
+        if dup { return Err(ApiError::conflict(format!("Category '{}' already exists", name))); }
+
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO product_categories (id,business_id,name,color,icon,sort_order,is_active,department) VALUES (?,?,?,?,?,?,1,?)")
-            .bind(&id).bind(business_id).bind(&req.name)
+        sqlx::query("INSERT INTO product_categories (id,business_id,name,color,icon,sort_order,is_active,department,is_system) VALUES (?,?,?,?,?,?,1,?,0)")
+            .bind(&id).bind(business_id).bind(&name)
             .bind(req.color.as_deref().unwrap_or("#6366f1"))
             .bind(&req.icon).bind(req.sort_order.unwrap_or(0))
-            .bind(&req.department)
+            .bind(&dept)
             .execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query_as::<_, Category>("SELECT * FROM product_categories WHERE id=?")
             .bind(&id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
+    /// Permanently delete a custom category, unassigning its items (category_id -> NULL) atomically.
+    /// System-managed Accommodation category cannot be deleted.
+    pub async fn delete_category(&self, id: &str, business_id: &str, actor_id: &str) -> Result<(String, u64), ApiError> {
+        let existing = sqlx::query_as::<_, Category>("SELECT * FROM product_categories WHERE id=? AND business_id=?")
+            .bind(id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Category not found"))?;
+        if existing.is_system != 0 || existing.department.as_deref() == Some("Accommodation") || existing.name.eq_ignore_ascii_case("accommodation") {
+            return Err(ApiError::bad_request("The Accommodation category is system-managed and cannot be deleted"));
+        }
+
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+        let unassigned = sqlx::query("UPDATE inventory_items SET category_id=NULL, updated_at=datetime('now') WHERE category_id=? AND business_id=?")
+            .bind(id).bind(business_id).execute(&mut *tx).await.map_err(ApiError::from)?.rows_affected();
+        sqlx::query("DELETE FROM product_categories WHERE id=? AND business_id=?")
+            .bind(id).bind(business_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        smeazy_common::audit::audit_tx(
+            &mut tx,
+            smeazy_common::audit::AuditEntry::new(
+                business_id,
+                "inventory.category_delete",
+                "category",
+                format!("Deleted category '{}' ({} item(s) unassigned)", existing.name, unassigned),
+            )
+            .actor(actor_id)
+            .entity(id, &existing.name)
+            .meta(&serde_json::json!({ "unassigned_items": unassigned })),
+        ).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
+        Ok((existing.name, unassigned))
+    }
+
     // ── Items ───────────────────────────────────────────────────────────────
     pub async fn list_items(&self, business_id: &str, category_id: Option<&str>) -> Result<Vec<InventoryItem>, ApiError> {
-        self.list_items_filtered(business_id, category_id, None).await
+        self.list_items_filtered_ext(business_id, category_id, None, false).await
     }
 
     /// List items, optionally filtered by category and/or item_type ('assembly' | 'product').
     pub async fn list_items_filtered(&self, business_id: &str, category_id: Option<&str>, item_type: Option<&str>) -> Result<Vec<InventoryItem>, ApiError> {
-        let type_like = item_type; // exact match when provided
-        sqlx::query_as::<_, InventoryItem>(
-            "SELECT i.*, c.name as category_name, c.department as category_department
+        self.list_items_filtered_ext(business_id, category_id, item_type, false).await
+    }
+
+    pub async fn list_items_filtered_ext(
+        &self,
+        business_id: &str,
+        category_id: Option<&str>,
+        item_type: Option<&str>,
+        exclude_accommodation: bool,
+    ) -> Result<Vec<InventoryItem>, ApiError> {
+        let excl_flag = if exclude_accommodation { 1i64 } else { 0i64 };
+        let sql = format!(
+            "SELECT {ITEM_SELECT_COLS}
              FROM inventory_items i LEFT JOIN product_categories c ON c.id=i.category_id
              WHERE i.business_id=? AND i.is_active=1
                AND (? IS NULL OR i.category_id = ?)
                AND (? IS NULL OR i.item_type = ?)
-             ORDER BY c.sort_order, i.name")
+               AND (? = 0 OR (COALESCE(c.department, '') <> 'Accommodation' AND LOWER(COALESCE(c.name, '')) <> 'accommodation'))
+             ORDER BY c.sort_order, i.name"
+        );
+        sqlx::query_as::<_, InventoryItem>(&sql)
             .bind(business_id)
             .bind(category_id).bind(category_id)
-            .bind(type_like).bind(type_like)
+            .bind(item_type).bind(item_type)
+            .bind(excl_flag)
             .fetch_all(&self.db).await.map_err(ApiError::from)
     }
 
     pub async fn get_item(&self, id: &str) -> Result<InventoryItem, ApiError> {
-        sqlx::query_as::<_, InventoryItem>(
-            "SELECT i.*, c.name as category_name, c.department as category_department FROM inventory_items i LEFT JOIN product_categories c ON c.id=i.category_id WHERE i.id=?")
+        let sql = format!(
+            "SELECT {ITEM_SELECT_COLS}
+             FROM inventory_items i LEFT JOIN product_categories c ON c.id=i.category_id
+             WHERE i.id=?"
+        );
+        sqlx::query_as::<_, InventoryItem>(&sql)
             .bind(id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
     pub async fn create_item(&self, business_id: &str, req: CreateItemReq) -> Result<InventoryItem, ApiError> {
+        if let Some(ref cid) = req.category_id {
+            if self.is_accommodation_category(business_id, cid).await? {
+                return Err(ApiError::bad_request("Accommodation rooms must be created from the Accommodation tab"));
+            }
+        }
         let id = Uuid::new_v4().to_string();
-        let sku = req.sku.unwrap_or_else(|| format!("SKU-{}", &id[..8].to_uppercase()));
+        let sku = req.sku.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            .unwrap_or_else(|| format!("SKU-{}", &id[..8].to_uppercase()));
+        let item_type = req.item_type.as_deref().unwrap_or("product");
         let production_type = match req.production_type.as_deref() { Some("staged") => "staged", _ => "one_step" };
-        sqlx::query("INSERT INTO inventory_items (id,business_id,category_id,sku,name,description,item_type,quantity_on_hand,reorder_level,unit_of_measure,cost_price,sale_price,image_url,tags,track_inventory,is_active,production_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)")
-            .bind(&id).bind(business_id).bind(&req.category_id).bind(&sku).bind(&req.name)
-            .bind(&req.description).bind(req.item_type.as_deref().unwrap_or("product"))
-            .bind(req.quantity.unwrap_or(0.0)).bind(req.reorder_level.unwrap_or(5.0))
-            .bind(req.unit_of_measure.as_deref().unwrap_or("unit"))
-            .bind(req.cost_price).bind(req.sale_price).bind(&req.image_url).bind(&req.tags)
-            .bind(if req.track_inventory.unwrap_or(true) { 1 } else { 0 })
-            .bind(production_type)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+
+        // Ingredients (item_type == 'assembly') have NO sale price; calculate CoG/Unit = purchase_cost / units_per_cost
+        let (sale_price, cost_price, purchase_cost, units_per_cost) = if item_type == "assembly" {
+            let upc = req.units_per_cost.unwrap_or(1.0);
+            if !upc.is_finite() || upc <= 0.0 {
+                return Err(ApiError::bad_request("Per Unit quantity must be greater than 0"));
+            }
+            let p_cost = req.purchase_cost.or(req.cost_price);
+            if let Some(c) = p_cost {
+                if !c.is_finite() || c < 0.0 {
+                    return Err(ApiError::bad_request("Cost cannot be negative"));
+                }
+            }
+            let cog_unit = p_cost.map(|c| round_money(c / upc));
+            (None, cog_unit, p_cost.map(round_money), upc)
+        } else {
+            (req.sale_price, req.cost_price, req.purchase_cost.or(req.cost_price), req.units_per_cost.unwrap_or(1.0).max(0.0001))
+        };
+
+        sqlx::query(
+            "INSERT INTO inventory_items
+             (id,business_id,category_id,sku,name,description,item_type,quantity_on_hand,reorder_level,unit_of_measure,cost_price,purchase_cost,units_per_cost,sale_price,image_url,tags,track_inventory,is_active,production_type)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)",
+        )
+        .bind(&id).bind(business_id).bind(&req.category_id).bind(&sku).bind(req.name.trim())
+        .bind(&req.description).bind(item_type)
+        .bind(req.quantity.unwrap_or(0.0)).bind(req.reorder_level.unwrap_or(5.0))
+        .bind(req.unit_of_measure.as_deref().unwrap_or("unit"))
+        .bind(cost_price).bind(purchase_cost).bind(units_per_cost).bind(sale_price)
+        .bind(&req.image_url).bind(&req.tags)
+        .bind(if req.track_inventory.unwrap_or(true) { 1 } else { 0 })
+        .bind(production_type)
+        .execute(&self.db).await.map_err(ApiError::from)?;
         self.get_item(&id).await
     }
 
     pub async fn update_item(&self, id: &str, business_id: &str, req: UpdateItemReq) -> Result<InventoryItem, ApiError> {
-        let production_type = match req.production_type.as_deref() { Some("staged") => Some("staged"), Some(_) => Some("one_step"), None => None };
-        if production_type == Some("one_step") {
-            let current: Option<(String, f64)> = sqlx::query_as("SELECT production_type, wip_quantity FROM inventory_items WHERE id=? AND business_id=?")
-                .bind(id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?;
-            if let Some((pt, wip)) = current {
-                if pt == "staged" && wip > 0.0001 {
-                    return Err(ApiError::bad_request(format!("Cannot switch item from staged to one-step while {} unit(s) are still in processing", wip)));
-                }
+        let existing = self.get_item(id).await?;
+        if existing.business_id != business_id {
+            return Err(ApiError::not_found("Item not found"));
+        }
+        if existing.category_department.as_deref() == Some("Accommodation") {
+            return Err(ApiError::bad_request("Accommodation rooms must be edited from the Accommodation tab"));
+        }
+        if let Some(ref cid) = req.category_id {
+            if self.is_accommodation_category(business_id, cid).await? {
+                return Err(ApiError::bad_request("Items cannot be moved into the Accommodation category — manage rooms from the Accommodation tab"));
             }
         }
-        sqlx::query("UPDATE inventory_items SET name=COALESCE(?,name), category_id=COALESCE(?,category_id), description=COALESCE(?,description), cost_price=COALESCE(?,cost_price), sale_price=COALESCE(?,sale_price), reorder_level=COALESCE(?,reorder_level), is_active=COALESCE(?,is_active), image_url=COALESCE(?,image_url), tags=COALESCE(?,tags), production_type=COALESCE(?,production_type), updated_at=datetime('now') WHERE id=? AND business_id=?")
-            .bind(&req.name).bind(&req.category_id).bind(&req.description)
-            .bind(req.cost_price).bind(req.sale_price).bind(req.reorder_level)
-            .bind(req.is_active.map(|b| if b { 1i64 } else { 0i64 }))
-            .bind(&req.image_url).bind(&req.tags).bind(production_type).bind(id).bind(business_id)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+
+        let production_type = match req.production_type.as_deref() { Some("staged") => Some("staged"), Some(_) => Some("one_step"), None => None };
+        if production_type == Some("one_step") && existing.production_type == "staged" && existing.wip_quantity > 0.0001 {
+            return Err(ApiError::bad_request(format!("Cannot switch item from staged to one-step while {} unit(s) are still in processing", existing.wip_quantity)));
+        }
+
+        let (sale_price, cost_price, purchase_cost, units_per_cost) = if existing.item_type == "assembly" {
+            let upc = req.units_per_cost.unwrap_or(if existing.units_per_cost > 0.0 { existing.units_per_cost } else { 1.0 });
+            if !upc.is_finite() || upc <= 0.0 {
+                return Err(ApiError::bad_request("Per Unit quantity must be greater than 0"));
+            }
+            let next_pc = req.purchase_cost.or(req.cost_price).or(existing.purchase_cost).or(existing.cost_price);
+            if let Some(c) = next_pc {
+                if !c.is_finite() || c < 0.0 {
+                    return Err(ApiError::bad_request("Cost cannot be negative"));
+                }
+            }
+            let cog_unit = next_pc.map(|c| round_money(c / upc));
+            (None, cog_unit, next_pc.map(round_money), Some(upc))
+        } else {
+            (req.sale_price, req.cost_price, req.purchase_cost, req.units_per_cost)
+        };
+
+        let clean_sku = req.sku.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let clean_name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let clean_unit = req.unit_of_measure.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+        sqlx::query(
+            "UPDATE inventory_items
+             SET sku=COALESCE(?,sku),
+                 name=COALESCE(?,name),
+                 category_id=COALESCE(?,category_id),
+                 description=COALESCE(?,description),
+                 unit_of_measure=COALESCE(?,unit_of_measure),
+                 cost_price=COALESCE(?,cost_price),
+                 purchase_cost=COALESCE(?,purchase_cost),
+                 units_per_cost=COALESCE(?,units_per_cost),
+                 sale_price=CASE WHEN item_type='assembly' THEN NULL ELSE COALESCE(?,sale_price) END,
+                 reorder_level=COALESCE(?,reorder_level),
+                 track_inventory=COALESCE(?,track_inventory),
+                 is_active=COALESCE(?,is_active),
+                 image_url=COALESCE(?,image_url),
+                 tags=COALESCE(?,tags),
+                 production_type=COALESCE(?,production_type),
+                 updated_at=datetime('now')
+             WHERE id=? AND business_id=?",
+        )
+        .bind(&clean_sku)
+        .bind(&clean_name)
+        .bind(&req.category_id)
+        .bind(&req.description)
+        .bind(&clean_unit)
+        .bind(cost_price)
+        .bind(purchase_cost)
+        .bind(units_per_cost)
+        .bind(sale_price)
+        .bind(req.reorder_level)
+        .bind(req.track_inventory.map(|b| if b { 1i64 } else { 0i64 }))
+        .bind(req.is_active.map(|b| if b { 1i64 } else { 0i64 }))
+        .bind(&req.image_url)
+        .bind(&req.tags)
+        .bind(production_type)
+        .bind(id)
+        .bind(business_id)
+        .execute(&self.db)
+        .await
+        .map_err(ApiError::from)?;
         self.get_item(id).await
     }
 
@@ -112,10 +348,21 @@ impl InventoryService {
         let bid = ctx.business_id.map(|b| b.to_string()).unwrap_or_default();
         let before = self.get_item(item_id).await?;
         if before.business_id != bid { return Err(ApiError::not_found("Item not found")); }
+        if before.item_type == "assembly" && req.sale_price.is_some() {
+            return Err(ApiError::bad_request("Ingredients do not have a sale price"));
+        }
 
-        sqlx::query("UPDATE inventory_items SET sale_price=COALESCE(?,sale_price), cost_price=COALESCE(?,cost_price), updated_at=datetime('now') WHERE id=? AND business_id=?")
-            .bind(req.sale_price).bind(req.cost_price).bind(item_id).bind(&bid)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+        if before.item_type == "assembly" {
+            if let Some(c) = req.cost_price {
+                sqlx::query("UPDATE inventory_items SET cost_price=?, purchase_cost=?, units_per_cost=1, sale_price=NULL, updated_at=datetime('now') WHERE id=? AND business_id=?")
+                    .bind(round_money(c)).bind(round_money(c)).bind(item_id).bind(&bid)
+                    .execute(&self.db).await.map_err(ApiError::from)?;
+            }
+        } else {
+            sqlx::query("UPDATE inventory_items SET sale_price=COALESCE(?,sale_price), cost_price=COALESCE(?,cost_price), updated_at=datetime('now') WHERE id=? AND business_id=?")
+                .bind(req.sale_price).bind(req.cost_price).bind(item_id).bind(&bid)
+                .execute(&self.db).await.map_err(ApiError::from)?;
+        }
         let after = self.get_item(item_id).await?;
 
         let mut parts: Vec<String> = Vec::new();
@@ -145,6 +392,9 @@ impl InventoryService {
         // overlay stays consistent with the item's real stock level.
         if req.delta < 0.0 { self.consume_batches_fefo(&bid, item_id, -req.delta).await; }
         let item = self.get_item(item_id).await?;
+        if item.item_type == "assembly" {
+            let _ = self.sync_recipe_product_quantities(&bid).await;
+        }
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.adjustment", "inventory_item", format!("Manual stock adjustment {:+} on {}", req.delta, item.name))
             .actor(ctx.user_id.to_string()).entity(item_id, item.name.clone())
             .meta(&serde_json::json!({ "delta": req.delta, "reason": req.reason, "new_qty": item.quantity_on_hand }))).await;
@@ -171,6 +421,9 @@ impl InventoryService {
             self.consume_batches_fefo(&bid, item_id, quantity).await;
         }
         let item = self.get_item(item_id).await?;
+        if depleted || item.item_type == "assembly" {
+            let _ = self.sync_recipe_product_quantities(&bid).await;
+        }
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "stock.spoil", "inventory_item", format!("Spoilage of {} × {}{}", quantity, item.name, if depleted { " (ingredients depleted)" } else { "" }))
             .actor(ctx.user_id.to_string()).entity(item_id, item.name.clone())
             .meta(&serde_json::json!({ "quantity": quantity, "reason": reason, "assembled": depleted, "new_qty": item.quantity_on_hand }))).await;
@@ -178,13 +431,24 @@ impl InventoryService {
     }
 
     pub async fn low_stock_alerts(&self, business_id: &str) -> Result<Vec<LowStockAlert>, ApiError> {
-        // One-step assembled products have no direct stock of their own (their
-        // availability derives from ingredient stock, surfaced via the recipe's
-        // buildable_qty instead) — excluded here. Staged products DO carry real
-        // stock in quantity_on_hand (the processed/ready-to-eat units), so they're
-        // included just like a plain direct-stock product.
-        let rows = sqlx::query_as::<_, InventoryItem>(
-            "SELECT i.*, c.name as category_name, c.department as category_department FROM inventory_items i LEFT JOIN product_categories c ON c.id=i.category_id WHERE i.business_id=? AND i.is_active=1 AND i.track_inventory=1 AND (i.is_assembled=0 OR i.production_type='staged') AND i.quantity_on_hand <= i.reorder_level ORDER BY i.quantity_on_hand ASC")
+        // Excludes Accommodation rooms (non-stocked), one-step assembled products
+        // (derived from ingredient stock), and unmanaged Kitchen products (no recipe).
+        let sql = format!(
+            "SELECT {ITEM_SELECT_COLS}
+             FROM inventory_items i LEFT JOIN product_categories c ON c.id=i.category_id
+             WHERE i.business_id=? AND i.is_active=1 AND i.track_inventory=1
+               AND COALESCE(c.department, '') <> 'Accommodation'
+               AND LOWER(COALESCE(c.name, '')) <> 'accommodation'
+               AND NOT (
+                 i.item_type = 'product'
+                 AND (c.department = 'Kitchen' OR LOWER(COALESCE(c.name, '')) = 'kitchen')
+                 AND (SELECT COUNT(*) FROM recipe_components rc WHERE rc.product_id = i.id AND rc.business_id = i.business_id) = 0
+               )
+               AND (i.is_assembled=0 OR i.production_type='staged')
+               AND i.quantity_on_hand <= i.reorder_level
+             ORDER BY i.quantity_on_hand ASC"
+        );
+        let rows = sqlx::query_as::<_, InventoryItem>(&sql)
             .bind(business_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
         Ok(rows.into_iter().map(|r| LowStockAlert {
             item_id: r.id, sku: r.sku, name: r.name,
@@ -192,6 +456,67 @@ impl InventoryService {
             category_name: r.category_name, unit_of_measure: r.unit_of_measure,
             cost_price: r.cost_price,
         }).collect())
+    }
+
+    /// Recalculate and persist `quantity_on_hand` for every active one-step recipe-linked
+    /// product from its current ingredient stock (`floor(min(max(0, ing_qty) / recipe_qty))`).
+    /// Called atomically on Kitchen stock take completion, recipe updates, and ingredient stock changes.
+    pub async fn sync_recipe_product_quantities_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        business_id: &str,
+    ) -> Result<usize, sqlx::Error> {
+        let product_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT rc.product_id
+             FROM recipe_components rc
+             JOIN inventory_items p ON p.id = rc.product_id
+             WHERE rc.business_id=? AND p.business_id=? AND p.is_active=1 AND p.item_type='product' AND p.production_type='one_step'",
+        )
+        .bind(business_id)
+        .bind(business_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        let mut updated = 0usize;
+        for pid in product_ids {
+            let comps: Vec<(f64, f64)> = sqlx::query_as(
+                "SELECT rc.quantity, i.quantity_on_hand
+                 FROM recipe_components rc
+                 JOIN inventory_items i ON i.id = rc.ingredient_id
+                 WHERE rc.product_id=? AND rc.business_id=? AND i.is_active=1",
+            )
+            .bind(&pid)
+            .bind(business_id)
+            .fetch_all(&mut **tx)
+            .await?;
+
+            if comps.is_empty() { continue; }
+            let buildable = comps
+                .iter()
+                .filter(|(req_q, _)| *req_q > 0.0)
+                .map(|(req_q, on_hand)| (on_hand.max(0.0) / req_q).floor())
+                .fold(f64::INFINITY, f64::min);
+            let qty = if buildable.is_finite() { buildable.max(0.0) } else { 0.0 };
+
+            sqlx::query(
+                "UPDATE inventory_items
+                 SET quantity_on_hand=?, is_assembled=1, updated_at=datetime('now')
+                 WHERE id=? AND business_id=?",
+            )
+            .bind(qty)
+            .bind(&pid)
+            .bind(business_id)
+            .execute(&mut **tx)
+            .await?;
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
+    pub async fn sync_recipe_product_quantities(&self, business_id: &str) -> Result<usize, ApiError> {
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+        let n = Self::sync_recipe_product_quantities_tx(&mut tx, business_id).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
+        Ok(n)
     }
 
     pub async fn deduct_stock_on_sale(&self, item_id: &str, quantity: f64, order_id: &str) -> Result<(), ApiError> {
@@ -203,13 +528,15 @@ impl InventoryService {
             let depleted = self.deplete_ingredients(bid, item_id, quantity, "sale", Some(order_id)).await?;
             if depleted { return Ok(()); }
         }
-        // Direct-stock product (e.g. bar item): deduct its own stock.
-        sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand - ?, updated_at=datetime('now') WHERE id=? AND track_inventory=1")
+        // Direct-stock product (e.g. bar item): deduct its own stock (skipping non-tracked items like Accommodation rooms).
+        let updated = sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand - ?, updated_at=datetime('now') WHERE id=? AND track_inventory=1")
             .bind(quantity).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("INSERT INTO inventory_movements (id,item_id,order_id,movement_type,delta_qty) VALUES (?,?,?,'sale',?)")
-            .bind(Uuid::new_v4().to_string()).bind(item_id).bind(order_id).bind(-quantity)
-            .execute(&self.db).await.map_err(ApiError::from)?;
-        if let Some(ref bid) = bid { self.consume_batches_fefo(bid, item_id, quantity).await; }
+        if updated.rows_affected() > 0 {
+            sqlx::query("INSERT INTO inventory_movements (id,item_id,order_id,movement_type,delta_qty) VALUES (?,?,?,'sale',?)")
+                .bind(Uuid::new_v4().to_string()).bind(item_id).bind(order_id).bind(-quantity)
+                .execute(&self.db).await.map_err(ApiError::from)?;
+            if let Some(ref bid) = bid { self.consume_batches_fefo(bid, item_id, quantity).await; }
+        }
         Ok(())
     }
 
@@ -361,7 +688,7 @@ impl InventoryService {
     }
 
     pub async fn export_csv(&self, business_id: &str) -> Result<String, ApiError> {
-        let items = self.list_items(business_id, None).await?;
+        let items = self.list_items_filtered_ext(business_id, None, None, true).await?;
         let mut wtr = csv::Writer::from_writer(Vec::new());
         wtr.write_record(&["id","sku","name","category","sale_price","cost_price","stock_qty","reorder_level","unit","image_url","tags","is_active"]).ok();
         for item in &items {
@@ -384,12 +711,51 @@ impl InventoryService {
     }
 
     // ── Stock takes ─────────────────────────────────────────────────────────
+    /// Backward-compatible wrapper (defaults to 'counter' scope).
     pub async fn start_stock_take(&self, business_id: &str, user_id: &str, performer_name: &str, notes: Option<String>) -> Result<StockTakeWithLines, ApiError> {
+        self.start_stock_take_scoped(business_id, user_id, performer_name, "counter", notes).await
+    }
+
+    /// Start a scoped stock take:
+    /// - `counter`: counts direct sellable products (Bar/Counter/Floor); excludes Accommodation rooms and Kitchen items.
+    /// - `kitchen`: counts raw Kitchen ingredients (`item_type = 'assembly'`); completing updates ingredients
+    ///              and automatically cascades through recipes to recalculate Kitchen products.
+    pub async fn start_stock_take_scoped(
+        &self,
+        business_id: &str,
+        user_id: &str,
+        performer_name: &str,
+        raw_scope: &str,
+        notes: Option<String>,
+    ) -> Result<StockTakeWithLines, ApiError> {
+        let scope = match raw_scope.trim().to_lowercase().as_str() {
+            "kitchen" => "kitchen",
+            "counter" | "" => "counter",
+            other => return Err(ApiError::bad_request(format!("Invalid stock take scope '{}' (use 'counter' or 'kitchen')", other))),
+        };
+
+        let items: Vec<InventoryItem> = if scope == "kitchen" {
+            self.list_items_filtered_ext(business_id, None, Some("assembly"), true).await?
+        } else {
+            // Counter stock take: direct-stock sellable products, strictly excluding Accommodation rooms and Kitchen category/department
+            let all_products = self.list_items_filtered_ext(business_id, None, Some("product"), true).await?;
+            all_products
+                .into_iter()
+                .filter(|item| {
+                    let is_kitchen = item.category_department.as_deref().map(|d| d.eq_ignore_ascii_case("kitchen")).unwrap_or(false)
+                        || item.category_name.as_deref().map(|n| n.eq_ignore_ascii_case("kitchen")).unwrap_or(false);
+                    let is_accom = item.category_department.as_deref().map(|d| d.eq_ignore_ascii_case("accommodation")).unwrap_or(false)
+                        || item.category_name.as_deref().map(|n| n.eq_ignore_ascii_case("accommodation")).unwrap_or(false);
+                    !is_kitchen && !is_accom && item.track_inventory != 0 && (item.is_assembled == 0 || item.production_type == "staged")
+                })
+                .collect()
+        };
+
         let st_id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO stock_takes (id,business_id,performed_by,performer_name,status,notes) VALUES (?,?,?,?,'draft',?)")
-            .bind(&st_id).bind(business_id).bind(user_id).bind(performer_name).bind(&notes)
+        sqlx::query("INSERT INTO stock_takes (id,business_id,performed_by,performer_name,status,scope,notes) VALUES (?,?,?,?,'draft',?,?)")
+            .bind(&st_id).bind(business_id).bind(user_id).bind(performer_name).bind(scope).bind(&notes)
             .execute(&self.db).await.map_err(ApiError::from)?;
-        let items = self.list_items(business_id, None).await?;
+
         for item in &items {
             sqlx::query("INSERT INTO stock_take_lines (id,stock_take_id,item_id,item_name,item_sku,category_name,expected_qty,unit_of_measure,reorder_level,sale_price) VALUES (?,?,?,?,?,?,?,?,?,?)")
                 .bind(Uuid::new_v4().to_string()).bind(&st_id).bind(&item.id).bind(&item.name).bind(&item.sku)
@@ -410,8 +776,34 @@ impl InventoryService {
             .bind(line_id).fetch_one(&self.db).await.map_err(ApiError::from)
     }
 
+    pub async fn update_count_line_checked(&self, business_id: &str, line_id: &str, counted: f64) -> Result<StockTakeLine, ApiError> {
+        if !counted.is_finite() || counted < 0.0 {
+            return Err(ApiError::bad_request("Counted quantity must be 0 or greater"));
+        }
+        let check: Option<(String, String)> = sqlx::query_as(
+            "SELECT st.business_id, st.status
+             FROM stock_take_lines stl JOIN stock_takes st ON st.id = stl.stock_take_id
+             WHERE stl.id=?",
+        )
+        .bind(line_id).fetch_optional(&self.db).await.map_err(ApiError::from)?;
+        let (owner_bid, status) = check.ok_or_else(|| ApiError::not_found("Stock take line not found"))?;
+        if owner_bid != business_id {
+            return Err(ApiError::not_found("Stock take line not found"));
+        }
+        if status != "draft" {
+            return Err(ApiError::bad_request("Cannot edit counts on a completed stock take"));
+        }
+        self.update_count_line(line_id, counted).await
+    }
+
     pub async fn complete_stock_take(&self, st_id: &str, business_id: &str) -> Result<StockTakeWithLines, ApiError> {
         let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+        let take = sqlx::query_as::<_, StockTake>("SELECT * FROM stock_takes WHERE id=? AND business_id=?")
+            .bind(st_id).bind(business_id).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Stock take not found"))?;
+        if take.status != "draft" {
+            return Err(ApiError::bad_request("This stock take has already been completed"));
+        }
         let lines = sqlx::query_as::<_, StockTakeLine>("SELECT * FROM stock_take_lines WHERE stock_take_id=?")
             .bind(st_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
         for line in &lines {
@@ -422,17 +814,26 @@ impl InventoryService {
                     .execute(&mut *tx).await.map_err(ApiError::from)?;
                 sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'stock_take',?,?)")
                     .bind(Uuid::new_v4().to_string()).bind(&line.item_id).bind(variance)
-                    .bind(format!("Stock take {}", st_id)).execute(&mut *tx).await.map_err(ApiError::from)?;
+                    .bind(format!("{} stock take {}", take.scope, st_id)).execute(&mut *tx).await.map_err(ApiError::from)?;
                 if variance < -0.0001 {
                     Self::consume_batches_fefo_tx(&mut tx, business_id, &line.item_id, -variance)
                         .await.map_err(ApiError::from)?;
                 }
             }
         }
+        // Kitchen stock take updates ingredients -> automatically cascades through recipes -> updates Kitchen products!
+        let synced_kitchen_products = if take.scope == "kitchen" {
+            Some(Self::sync_recipe_product_quantities_tx(&mut tx, business_id).await.map_err(ApiError::from)?)
+        } else {
+            None
+        };
+
         sqlx::query("UPDATE stock_takes SET status='completed', completed_at=datetime('now') WHERE id=? AND business_id=?")
             .bind(st_id).bind(business_id).execute(&mut *tx).await.map_err(ApiError::from)?;
         tx.commit().await.map_err(ApiError::from)?;
-        self.get_stock_take(st_id).await
+        let mut res = self.get_stock_take(st_id).await?;
+        res.synced_kitchen_products = synced_kitchen_products;
+        Ok(res)
     }
 
     pub async fn get_stock_take(&self, st_id: &str) -> Result<StockTakeWithLines, ApiError> {
@@ -440,7 +841,7 @@ impl InventoryService {
             .bind(st_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
         let lines = sqlx::query_as::<_, StockTakeLine>("SELECT * FROM stock_take_lines WHERE stock_take_id=? ORDER BY item_name")
             .bind(st_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
-        Ok(StockTakeWithLines { take, lines })
+        Ok(StockTakeWithLines { take, lines, synced_kitchen_products: None })
     }
 
     pub async fn list_stock_takes(&self, business_id: &str) -> Result<Vec<StockTake>, ApiError> {
@@ -588,6 +989,12 @@ impl InventoryService {
                 .bind(&batch_id).bind(&bid).bind(iid).bind(&batch_number).bind(qty)
                 .bind(expiry_date.filter(|s| !s.is_empty())).bind(line_id)
                 .execute(&mut *tx).await.map_err(ApiError::from)?;
+
+            let item_type: Option<String> = sqlx::query_scalar("SELECT item_type FROM inventory_items WHERE id=?")
+                .bind(iid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?;
+            if item_type.as_deref() == Some("assembly") {
+                Self::sync_recipe_product_quantities_tx(&mut tx, &bid).await.map_err(ApiError::from)?;
+            }
         }
 
         smeazy_common::audit::audit_tx(&mut tx, smeazy_common::audit::AuditEntry::new(
@@ -735,6 +1142,8 @@ impl InventoryService {
                 .bind(Uuid::new_v4().to_string()).bind(&bid).bind(product_id).bind(&c.ingredient_id).bind(c.quantity)
                 .execute(&self.db).await.map_err(ApiError::from)?;
         }
+        // Immediately sync buildable quantity for one-step recipe products
+        let _ = self.sync_recipe_product_quantities(&bid).await;
         let recipe = self.get_recipe(&bid, product_id).await?;
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "recipe.update", "recipe", format!("Set recipe for {} ({} ingredients)", recipe.product_name, recipe.components.len()))
             .actor(ctx.user_id.to_string()).entity(product_id, recipe.product_name.clone())).await;
@@ -750,6 +1159,10 @@ impl InventoryService {
         let bid = ctx.business_id.map(|b| b.to_string()).unwrap_or_default();
         let mut deactivated = Vec::new();
         for id in ids {
+            let item = self.get_item(id).await.ok();
+            if item.as_ref().and_then(|i| i.category_department.as_deref()) == Some("Accommodation") {
+                continue;
+            }
             let res = sqlx::query("UPDATE inventory_items SET is_active=0, updated_at=datetime('now') WHERE id=? AND business_id=?")
                 .bind(id).bind(&bid).execute(&self.db).await.map_err(ApiError::from)?;
             if res.rows_affected() > 0 { deactivated.push(id.clone()); }
@@ -787,6 +1200,7 @@ impl InventoryService {
                 .execute(&self.db).await.map_err(ApiError::from)?;
             self.consume_batches_fefo(business_id, &ing_id, consumed).await;
         }
+        let _ = self.sync_recipe_product_quantities(business_id).await;
         Ok(true)
     }
 
@@ -840,6 +1254,9 @@ impl InventoryService {
 
         let new_wip: f64 = sqlx::query_scalar("SELECT wip_quantity FROM inventory_items WHERE id=?")
             .bind(product_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+
+        // Keep one-step kitchen products sharing these ingredients synced too
+        Self::sync_recipe_product_quantities_tx(&mut tx, &bid).await.map_err(ApiError::from)?;
 
         smeazy_common::audit::audit_tx(&mut tx, smeazy_common::audit::AuditEntry::new(&bid, "kitchen.process_start", "inventory_item", format!("Started processing {} × {} (ingredients deducted)", req.quantity, item_name))
             .actor(ctx.user_id.to_string()).entity(product_id, item_name)
@@ -897,6 +1314,8 @@ mod tests {
             reorder_level: Some(5.0),
             unit_of_measure: Some("unit".to_string()),
             cost_price: Some(50.0),
+            purchase_cost: None,
+            units_per_cost: None,
             sale_price: Some(100.0),
             image_url: None,
             tags: None,
@@ -1077,5 +1496,166 @@ mod tests {
             components: vec![],
         }).await.unwrap();
         assert!(!switched.is_assembled);
+    }
+
+    #[tokio::test]
+    async fn ingredient_cog_per_unit_and_disallows_sale_price() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+        let admin = fx.admin_ctx();
+
+        let mut req = item_req("Cooking Oil", "assembly", 10.0, None);
+        req.purchase_cost = Some(1200.0);
+        req.units_per_cost = Some(5.0);
+        req.sale_price = Some(999.0); // must be ignored/stripped for ingredients
+        req.unit_of_measure = Some("L".into());
+
+        let ing = svc.create_item(&bid, req).await.unwrap();
+        assert_eq!(ing.item_type, "assembly");
+        assert_eq!(ing.sale_price, None);
+        assert!((ing.purchase_cost.unwrap() - 1200.0).abs() < 0.001);
+        assert!((ing.units_per_cost - 5.0).abs() < 0.001);
+        assert!((ing.cost_price.unwrap() - 240.0).abs() < 0.001);
+
+        // Quick-price update with sale_price on an ingredient must fail
+        let price_err = svc.update_price(&admin, &ing.id, UpdatePriceReq {
+            sale_price: Some(500.0),
+            cost_price: None,
+        }).await.unwrap_err();
+        assert_eq!(price_err.code, "BAD_REQUEST");
+
+        // Updating purchase_cost / units_per_cost recalculates CoG/Unit
+        let updated = svc.update_item(&ing.id, &bid, UpdateItemReq {
+            sku: None, name: None, category_id: None, description: None,
+            cost_price: None, purchase_cost: Some(1500.0), units_per_cost: Some(6.0),
+            unit_of_measure: None, sale_price: Some(700.0), reorder_level: None,
+            track_inventory: None, is_active: None, image_url: None, tags: None,
+            production_type: None,
+        }).await.unwrap();
+        assert_eq!(updated.sale_price, None);
+        assert!((updated.cost_price.unwrap() - 250.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn categories_deactivate_delete_clear_department_and_protect_accommodation() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+
+        // Creating an Accommodation category via Inventory must be rejected
+        let acc_err = svc.create_category(&bid, CreateCategoryReq {
+            name: "Accommodation".into(), color: None, icon: None, sort_order: None,
+            department: Some("Accommodation".into()),
+        }).await.unwrap_err();
+        assert_eq!(acc_err.code, "BAD_REQUEST");
+
+        // Create a custom category with department, then clear department, deactivate, reactivate, and delete
+        let cat = svc.create_category(&bid, CreateCategoryReq {
+            name: "Cocktails".into(), color: Some("#ec4899".into()), icon: None, sort_order: Some(1),
+            department: Some("Bar".into()),
+        }).await.unwrap();
+        assert_eq!(cat.department.as_deref(), Some("Bar"));
+        assert_eq!(cat.is_active, 1);
+
+        let cleared = svc.update_category(&cat.id, &bid, UpdateCategoryReq {
+            name: None, color: None, department: None, clear_department: Some(true),
+            sort_order: None, is_active: Some(false),
+        }).await.unwrap();
+        assert_eq!(cleared.department, None);
+        assert_eq!(cleared.is_active, 0);
+
+        // Active-only list excludes deactivated category; include_inactive returns it
+        assert!(svc.list_categories(&bid).await.unwrap().iter().all(|c| c.id != cat.id));
+        assert!(svc.list_categories_with_opts(&bid, true).await.unwrap().iter().any(|c| c.id == cat.id));
+
+        // Attach a product to the category and delete the category -> product stays active with category_id = NULL
+        let mut p_req = item_req("Mojito", "product", 10.0, None);
+        p_req.category_id = Some(cat.id.clone());
+        let mojito = svc.create_item(&bid, p_req).await.unwrap();
+
+        let (deleted_name, unassigned) = svc.delete_category(&cat.id, &bid, &fx.user_id.to_string()).await.unwrap();
+        assert_eq!(deleted_name, "Cocktails");
+        assert_eq!(unassigned, 1);
+        assert_eq!(fx.audit_count("inventory.category_delete").await, 1);
+        assert_eq!(svc.get_item(&mojito.id).await.unwrap().category_id, None);
+    }
+
+    #[tokio::test]
+    async fn scoped_stock_takes_counter_vs_kitchen_and_unmanaged_kitchen_items() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+        let admin = fx.admin_ctx();
+
+        let bar_cat = svc.create_category(&bid, CreateCategoryReq {
+            name: "Beers".into(), color: None, icon: None, sort_order: None, department: Some("Bar".into()),
+        }).await.unwrap();
+        let kitchen_cat = svc.create_category(&bid, CreateCategoryReq {
+            name: "Grill".into(), color: None, icon: None, sort_order: None, department: Some("Kitchen".into()),
+        }).await.unwrap();
+
+        // System Accommodation category + room item (must never appear in stock takes or inventory UI list)
+        let acc_cat_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO product_categories (id,business_id,name,color,sort_order,is_active,department,is_system) VALUES (?,?,'Accommodation','#6366f1',99,1,'Accommodation',1)")
+            .bind(&acc_cat_id).bind(&bid).execute(&fx.db).await.unwrap();
+        let room_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO inventory_items (id,business_id,category_id,sku,name,item_type,quantity_on_hand,reorder_level,unit_of_measure,cost_price,sale_price,track_inventory,is_active,is_assembled,production_type) VALUES (?,?,?,'ROOM-101','Ocean Suite','product',0,0,'night',0,15000,0,1,0,'one_step')")
+            .bind(&room_id).bind(&bid).bind(&acc_cat_id).execute(&fx.db).await.unwrap();
+
+        // Counter product
+        let mut beer_req = item_req("Pilsner", "product", 20.0, None);
+        beer_req.category_id = Some(bar_cat.id.clone());
+        let beer = svc.create_item(&bid, beer_req).await.unwrap();
+
+        // Kitchen ingredient + 2 Kitchen products (one linked to recipe, one unlinked/unmanaged)
+        let beef = svc.create_item(&bid, item_req("Beef Cuts", "assembly", 10.0, None)).await.unwrap();
+
+        let mut nyama_req = item_req("Nyama Choma", "product", 0.0, None);
+        nyama_req.category_id = Some(kitchen_cat.id.clone());
+        let nyama = svc.create_item(&bid, nyama_req).await.unwrap();
+
+        let mut stew_req = item_req("Unlinked Stew", "product", 0.0, None);
+        stew_req.category_id = Some(kitchen_cat.id.clone());
+        let stew = svc.create_item(&bid, stew_req).await.unwrap();
+
+        // Link recipe to Nyama Choma (2 kg Beef per portion -> 10 / 2 = 5 portions)
+        svc.set_recipe(&admin, &nyama.id, SetRecipeReq {
+            is_assembled: true,
+            components: vec![RecipeComponentInput { ingredient_id: beef.id.clone(), quantity: 2.0 }],
+        }).await.unwrap();
+
+        let nyama_after_recipe = svc.get_item(&nyama.id).await.unwrap();
+        let stew_check = svc.get_item(&stew.id).await.unwrap();
+        assert_eq!(nyama_after_recipe.is_unmanaged, 0);
+        assert_eq!(nyama_after_recipe.recipe_count, 1);
+        assert!((nyama_after_recipe.quantity_on_hand - 5.0).abs() < 0.001);
+        assert_eq!(stew_check.is_unmanaged, 1);
+        assert_eq!(stew_check.recipe_count, 0);
+
+        // Inventory UI list with exclude_accommodation=true omits Ocean Suite
+        let visible_products = svc.list_items_filtered_ext(&bid, None, Some("product"), true).await.unwrap();
+        assert!(visible_products.iter().all(|i| i.id != room_id));
+
+        // Counter stock take includes ONLY direct counter products (Pilsner), NOT kitchen products, ingredients, or rooms
+        let counter_st = svc.start_stock_take_scoped(&bid, &fx.user_id.to_string(), "Admin", "counter", None).await.unwrap();
+        assert_eq!(counter_st.take.scope, "counter");
+        assert_eq!(counter_st.lines.len(), 1);
+        assert_eq!(counter_st.lines[0].item_id, beer.id);
+
+        // Kitchen stock take includes ONLY ingredients (Beef Cuts) and cascades to Nyama Choma on completion
+        let kitchen_st = svc.start_stock_take_scoped(&bid, &fx.user_id.to_string(), "Admin", "kitchen", None).await.unwrap();
+        assert_eq!(kitchen_st.take.scope, "kitchen");
+        assert_eq!(kitchen_st.lines.len(), 1);
+        assert_eq!(kitchen_st.lines[0].item_id, beef.id);
+
+        svc.update_count_line(&kitchen_st.lines[0].id, 24.0).await.unwrap();
+        let completed = svc.complete_stock_take(&kitchen_st.take.id, &bid).await.unwrap();
+        assert_eq!(completed.take.status, "completed");
+
+        let beef_after = svc.get_item(&beef.id).await.unwrap();
+        let nyama_after = svc.get_item(&nyama.id).await.unwrap();
+        assert!((beef_after.quantity_on_hand - 24.0).abs() < 0.001);
+        assert!((nyama_after.quantity_on_hand - 12.0).abs() < 0.001); // floor(24 / 2) = 12
     }
 }

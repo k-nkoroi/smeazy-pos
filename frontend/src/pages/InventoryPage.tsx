@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
-import { Plus, Upload, Download, AlertTriangle, Search, Edit2, Package, Tag, ClipboardList, ShoppingCart, Truck, Printer, CheckCircle2, Building, Soup, ChefHat, X, Trash2, Layers, PlayCircle, CheckSquare, RefreshCw } from 'lucide-react'
+import { Plus, Upload, Download, AlertTriangle, Search, Edit2, Package, Tag, ClipboardList, ShoppingCart, Truck, Printer, CheckCircle2, Building, Soup, ChefHat, X, Trash2, Layers, PlayCircle, CheckSquare, RefreshCw, Lock, Power, RotateCcw } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
@@ -13,7 +13,7 @@ import { formatPosDateTime } from '../lib/clock'
 
 type Tab = 'items' | 'ingredients' | 'categories' | 'processing' | 'expiry' | 'stocktake' | 'orders' | 'suppliers' | 'alerts'
 
-const EMPTY_ITEM = { name: '', sku: '', category_id: '', sale_price: '', cost_price: '', quantity: '', reorder_level: '5', unit_of_measure: 'unit', image_url: '', tags: '', production_type: 'one_step' }
+const EMPTY_ITEM = { name: '', sku: '', category_id: '', sale_price: '', cost_price: '', purchase_cost: '', units_per_cost: '1', quantity: '', reorder_level: '5', unit_of_measure: 'unit', image_url: '', tags: '', production_type: 'one_step' }
 const EMPTY_SUPPLIER = { name: '', contact_name: '', phone: '', email: '', address: '', notes: '' }
 
 export default function InventoryPage() {
@@ -107,9 +107,9 @@ export default function InventoryPage() {
   async function load() {
     setLoading(true)
     const [catR, itemR, ingR, alertR, supR, stR, reqR] = await Promise.allSettled([
-      inventoryApi.listCategories(),
-      inventoryApi.listItems(undefined, 'product'),
-      inventoryApi.listItems(undefined, 'assembly'),
+      inventoryApi.listCategories(true),
+      inventoryApi.listItems(undefined, 'product', true),
+      inventoryApi.listItems(undefined, 'assembly', true),
       inventoryApi.alerts(),
       inventoryApi.listSuppliers(), inventoryApi.listStockTakes(), inventoryApi.listRequisitions(),
     ])
@@ -122,6 +122,11 @@ export default function InventoryPage() {
     if (reqR.status === 'fulfilled') setRequisitions(reqR.value.data.data ?? [])
     setLoading(false)
   }
+
+  // Active non-system categories usable for products & filter pills (Accommodation is managed via Accommodation tab)
+  const activeProductCategories = categories.filter(
+    c => c.is_active !== 0 && !c.is_system && c.department !== 'Accommodation'
+  )
   useEffect(() => { load() }, [])
   // Refresh the "expiring soon" list when the Expiry tab is open or its window changes.
   useEffect(() => { if (tab === 'expiry') loadExpiring() /* eslint-disable-next-line */ }, [tab, expiryDays])
@@ -143,26 +148,56 @@ export default function InventoryPage() {
   async function saveItem() {
     if (!itemForm.name.trim()) return toast.error('Item name required')
     // Creating from the Ingredients tab makes an assembly item; otherwise a product.
-    const itemType = (itemForm as any).item_type || (tab === 'ingredients' ? 'assembly' : 'product')
+    const itemType = (editItem as any)?.item_type || (itemForm as any).item_type || (tab === 'ingredients' ? 'assembly' : 'product')
+    const isAssembly = itemType === 'assembly'
+    const purchaseCostVal = itemForm.purchase_cost !== '' ? parseFloat(itemForm.purchase_cost) : undefined
+    const unitsPerCostVal = itemForm.units_per_cost !== '' ? parseFloat(itemForm.units_per_cost) : 1
+    if (isAssembly && (!Number.isFinite(unitsPerCostVal) || unitsPerCostVal <= 0)) {
+      return toast.error('Per Unit must be greater than 0')
+    }
     const payload: any = {
-      name: itemForm.name, sku: itemForm.sku || undefined, category_id: itemForm.category_id || undefined,
+      name: itemForm.name.trim(),
+      sku: itemForm.sku.trim() || undefined,
+      category_id: itemForm.category_id || undefined,
       item_type: itemType,
-      sale_price: itemType === 'assembly' ? undefined : (itemForm.sale_price ? parseFloat(itemForm.sale_price) : undefined),
-      cost_price: itemForm.cost_price ? parseFloat(itemForm.cost_price) : undefined,
+      sale_price: isAssembly ? undefined : (itemForm.sale_price !== '' ? parseFloat(itemForm.sale_price) : undefined),
+      cost_price: isAssembly
+        ? (purchaseCostVal != null && Number.isFinite(purchaseCostVal) ? Number((purchaseCostVal / unitsPerCostVal).toFixed(2)) : undefined)
+        : (itemForm.cost_price !== '' ? parseFloat(itemForm.cost_price) : undefined),
+      purchase_cost: isAssembly ? purchaseCostVal : undefined,
+      units_per_cost: isAssembly ? unitsPerCostVal : undefined,
       quantity: itemForm.quantity ? parseFloat(itemForm.quantity) : 0,
       reorder_level: parseFloat(itemForm.reorder_level || '5'),
-      unit_of_measure: itemForm.unit_of_measure, image_url: itemForm.image_url || undefined, tags: itemForm.tags || undefined,
-      production_type: itemType === 'product' ? (itemForm.production_type || 'one_step') : undefined,
+      unit_of_measure: itemForm.unit_of_measure,
+      image_url: itemForm.image_url || undefined,
+      tags: itemForm.tags || undefined,
+      production_type: !isAssembly ? (itemForm.production_type || 'one_step') : undefined,
     }
     try {
       if (editItem) { await inventoryApi.updateItem(editItem.id, payload); toast.success('Saved'); setEditItem(null) }
-      else { await inventoryApi.createItem(payload); toast.success(itemType === 'assembly' ? 'Ingredient added' : 'Product added'); setShowAddItem(false) }
+      else { await inventoryApi.createItem(payload); toast.success(isAssembly ? 'Ingredient added' : 'Product added'); setShowAddItem(false) }
       setItemForm({ ...EMPTY_ITEM }); load()
     } catch (e: any) { toast.error(e.response?.data?.error?.message ?? 'Failed to save item') }
   }
   function openEditItem(it: any) {
     setEditItem(it)
-    setItemForm({ name: it.name, sku: it.sku, category_id: it.category_id ?? '', sale_price: it.sale_price?.toString() ?? '', cost_price: it.cost_price?.toString() ?? '', quantity: it.quantity_on_hand.toString(), reorder_level: it.reorder_level.toString(), unit_of_measure: it.unit_of_measure, image_url: it.image_url ?? '', tags: it.tags ?? '', production_type: it.production_type || 'one_step' })
+    const pCost = it.purchase_cost ?? it.cost_price
+    const upc = it.units_per_cost != null && it.units_per_cost > 0 ? it.units_per_cost : 1
+    setItemForm({
+      name: it.name,
+      sku: it.sku,
+      category_id: it.category_id ?? '',
+      sale_price: it.sale_price?.toString() ?? '',
+      cost_price: it.cost_price?.toString() ?? '',
+      purchase_cost: pCost != null ? String(pCost) : '',
+      units_per_cost: String(upc),
+      quantity: it.quantity_on_hand.toString(),
+      reorder_level: it.reorder_level.toString(),
+      unit_of_measure: it.unit_of_measure,
+      image_url: it.image_url ?? '',
+      tags: it.tags ?? '',
+      production_type: it.production_type || 'one_step',
+    })
   }
 
   // ── Batch handlers ───────────────────────────────────────────────────────
@@ -428,10 +463,18 @@ export default function InventoryPage() {
   }
 
   // ── Stock take handlers ──────────────────────────────────────────────────
-  async function startStockTake() {
-    const res = await inventoryApi.startStockTake({ notes: undefined }).catch(() => null)
-    if (!res) return toast.error('Failed to start stock take')
-    setActiveStockTake(res.data.data); setStCounts({}); load()
+  async function startStockTake(scope: 'counter' | 'kitchen') {
+    try {
+      const res = await inventoryApi.startStockTake({ scope, notes: undefined })
+      toast.success(
+        scope === 'kitchen'
+          ? `Started Kitchen stock take (${res.data.data.lines.length} ingredient(s))`
+          : `Started Counter stock take (${res.data.data.lines.length} product(s))`
+      )
+      setActiveStockTake(res.data.data); setStCounts({}); load()
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? 'Failed to start stock take')
+    }
   }
   async function openStockTake(id: string) {
     const res = await inventoryApi.getStockTake(id).catch(() => null)
@@ -445,16 +488,59 @@ export default function InventoryPage() {
   async function saveCount(lineId: string) {
     const v = parseFloat(stCounts[lineId])
     if (isNaN(v)) return
-    await inventoryApi.countLine(lineId, { counted_qty: v }).catch(() => null)
+    await inventoryApi.countLine(lineId, { counted_qty: v }).catch((e: any) => {
+      toast.error(e.response?.data?.error?.message ?? 'Failed to save count')
+    })
     const res = await inventoryApi.getStockTake(activeStockTake.id).catch(() => null)
     if (res) setActiveStockTake(res.data.data)
   }
   async function completeStockTake() {
-    if (!confirm('Complete this stock take? Counted quantities will replace current stock levels.')) return
-    const res = await inventoryApi.completeStockTake(activeStockTake.id).catch(() => null)
-    if (!res) return toast.error('Failed to complete')
-    toast.success('Stock take completed — inventory updated')
-    setActiveStockTake(res.data.data); load()
+    const isKitchen = activeStockTake?.scope === 'kitchen'
+    const msg = isKitchen
+      ? 'Complete this Kitchen stock take? Counted ingredient quantities will update and automatically recalculate all recipe-linked Kitchen products.'
+      : 'Complete this Counter stock take? Counted quantities will replace current product stock levels.'
+    if (!confirm(msg)) return
+    try {
+      const res = await inventoryApi.completeStockTake(activeStockTake.id)
+      const d = res.data.data
+      if (isKitchen && d.synced_kitchen_products != null) {
+        toast.success(`Kitchen stock take completed — ${d.synced_kitchen_products} recipe-linked kitchen product(s) recalculated`)
+      } else {
+        toast.success('Stock take completed — inventory updated')
+      }
+      setActiveStockTake(d); load()
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? 'Failed to complete stock take')
+    }
+  }
+
+  // ── Category deactivate / delete handlers ────────────────────────────────
+  async function toggleCategoryActive(cat: any) {
+    const nextActive = cat.is_active === 0
+    if (!nextActive && !confirm(`Deactivate category "${cat.name}"? It will be hidden from active filters and POS until reactivated.`)) return
+    try {
+      await inventoryApi.updateCategory(cat.id, { is_active: nextActive })
+      toast.success(nextActive ? `Category "${cat.name}" reactivated` : `Category "${cat.name}" deactivated`)
+      load()
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? 'Failed to update category')
+    }
+  }
+
+  async function deleteCategory(cat: any) {
+    const count = items.filter(i => i.category_id === cat.id).length
+    const msg = count > 0
+      ? `Permanently delete category "${cat.name}"? Its ${count} item(s) will become uncategorized.`
+      : `Permanently delete category "${cat.name}"?`
+    if (!confirm(msg)) return
+    try {
+      await inventoryApi.deleteCategory(cat.id)
+      toast.success(`Deleted category "${cat.name}"`)
+      if (activeCat === cat.id) setActiveCat('all')
+      load()
+    } catch (e: any) {
+      toast.error(e.response?.data?.error?.message ?? 'Failed to delete category')
+    }
   }
   async function deleteDraftStockTake(stId: string, e?: React.MouseEvent) {
     e?.stopPropagation()
@@ -584,11 +670,13 @@ export default function InventoryPage() {
                 </div>
                 <div className="flex gap-1 flex-wrap">
                   <button onClick={() => setActiveCat('all')} className={clsx('px-3 py-1.5 rounded-lg text-sm', activeCat === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600')}>All</button>
-                  {categories.map(cat => (
+                  {activeProductCategories.map(cat => (
                     <button key={cat.id} onClick={() => setActiveCat(cat.id)} className={clsx('px-3 py-1.5 rounded-lg text-sm', activeCat === cat.id ? 'text-white' : 'text-slate-600')}
                       style={activeCat === cat.id ? { backgroundColor: cat.color } : { backgroundColor: '#f1f5f9' }}>{cat.name}</button>
                   ))}
-                  <button onClick={() => setShowAddCat(true)} className="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-600 hover:bg-slate-200">+ Category</button>
+                  {canEdit && (
+                    <button onClick={() => { setEditCat(null); setCatForm({ name: '', color: '#6366f1', department: '' }); setShowAddCat(true) }} className="px-3 py-1.5 rounded-lg text-sm bg-slate-100 text-slate-600 hover:bg-slate-200">+ Category</button>
+                  )}
                 </div>
               </div>
               {canEdit && selectedIds.size > 0 && (
@@ -617,14 +705,35 @@ export default function InventoryPage() {
                           <td className="px-4 py-3 font-semibold">{renderPrice(item, 'sale_price')}</td>
                           <td className="px-4 py-3">{renderPrice(item, 'cost_price')}</td>
                           <td className="px-4 py-3">
-                            {canEdit
-                              ? <button onClick={() => adjustStock(item)} className="font-semibold hover:underline">{item.quantity_on_hand} {item.unit_of_measure}</button>
-                              : <button onClick={() => setSpoilItem(item)} title="Record spoilage" className="font-semibold hover:underline decoration-dotted">{item.quantity_on_hand} {item.unit_of_measure}</button>}
+                            {item.is_unmanaged ? (
+                              <button
+                                type="button"
+                                onClick={() => canEdit && openRecipe(item)}
+                                title="Kitchen item has no recipe linked — click to link ingredients"
+                                className={clsx(
+                                  'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300',
+                                  canEdit && 'hover:bg-amber-200 cursor-pointer'
+                                )}
+                              >
+                                <AlertTriangle className="w-3 h-3" /> Unmanaged
+                              </button>
+                            ) : item.is_assembled && item.production_type === 'one_step' ? (
+                              <div>
+                                <span className="font-semibold text-slate-800">{item.quantity_on_hand} {item.unit_of_measure}</span>
+                                <span className="block text-[10px] text-orange-600 font-medium">via recipe</span>
+                              </div>
+                            ) : canEdit ? (
+                              <button onClick={() => adjustStock(item)} className="font-semibold hover:underline">{item.quantity_on_hand} {item.unit_of_measure}</button>
+                            ) : (
+                              <button onClick={() => setSpoilItem(item)} title="Record spoilage" className="font-semibold hover:underline decoration-dotted">{item.quantity_on_hand} {item.unit_of_measure}</button>
+                            )}
                           </td>
                           <td className="px-4 py-3">
                             <div className="flex flex-col gap-1 items-start">
-                              {item.is_assembled
-                                ? <span className="px-2 py-1 rounded-full text-xs font-medium bg-orange-100 text-orange-700">{item.production_type === 'staged' ? 'Staged' : 'One-step'}</span>
+                              {item.is_unmanaged ? (
+                                <span className="px-2 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-800">Link recipe</span>
+                              ) : item.is_assembled
+                                ? <span className="px-2 py-1 rounded-full text-xs font-medium bg-orange-100 text-orange-700">{item.production_type === 'staged' ? 'Staged' : 'Recipe-linked'}</span>
                                 : <span className={clsx('px-2 py-1 rounded-full text-xs font-medium', ss.cls)}>{ss.label}</span>}
                               {item.is_assembled && item.production_type === 'staged' && item.wip_quantity > 0 &&
                                 <span className="text-xs text-blue-600">{item.wip_quantity} processing</span>}
@@ -673,17 +782,25 @@ export default function InventoryPage() {
                 <table className="w-full text-sm">
                   <thead><tr className="border-b border-slate-100 bg-slate-50">
                     {canEdit && <th className="px-4 py-3 w-8"><input type="checkbox" checked={ingredientsFiltered.length > 0 && ingredientsFiltered.every(i => selectedIds.has(i.id))} onChange={() => toggleSelectAll(ingredientsFiltered)} className="w-4 h-4 rounded cursor-pointer" /></th>}
-                    {['Ingredient', 'SKU', 'Unit', 'Cost', 'On Hand', 'Status', 'Actions'].map(h => (<th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>))}
+                    {['Ingredient', 'SKU', 'Unit', 'Cost / Pack', 'CoG / Unit', 'On Hand', 'Status', 'Actions'].map(h => (<th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>))}
                   </tr></thead>
                   <tbody className="divide-y divide-slate-50">
                     {ingredientsFiltered.map(item => {
-                      const ss = stockStatus(item); return (
+                      const ss = stockStatus(item)
+                      const pCost = item.purchase_cost ?? item.cost_price
+                      const upc = item.units_per_cost && item.units_per_cost > 0 ? item.units_per_cost : 1
+                      return (
                         <tr key={item.id} className={clsx('hover:bg-slate-50', selectedIds.has(item.id) && 'bg-brand-50/50')}>
                           {canEdit && <td className="px-4 py-3"><input type="checkbox" checked={selectedIds.has(item.id)} onChange={() => toggleSelect(item.id)} className="w-4 h-4 rounded cursor-pointer" /></td>}
                           <td className="px-4 py-3 font-medium">{item.name}</td>
                           <td className="px-4 py-3 text-slate-500 font-mono text-xs">{item.sku}</td>
                           <td className="px-4 py-3 text-slate-500">{item.unit_of_measure}</td>
-                          <td className="px-4 py-3">{renderPrice(item, 'cost_price')}</td>
+                          <td className="px-4 py-3 text-slate-600 text-xs">
+                            {pCost != null ? `KES ${Number(pCost).toLocaleString()} / ${upc} ${item.unit_of_measure}` : '—'}
+                          </td>
+                          <td className="px-4 py-3 font-semibold text-emerald-700">
+                            {item.cost_price != null ? `KES ${Number(item.cost_price).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
+                          </td>
                           <td className="px-4 py-3">
                             {canEdit
                               ? <button onClick={() => adjustStock(item)} className="font-semibold hover:underline">{item.quantity_on_hand} {item.unit_of_measure}</button>
@@ -699,7 +816,7 @@ export default function InventoryPage() {
                         </tr>
                       )
                     })}
-                    {ingredientsFiltered.length === 0 && <tr><td colSpan={canEdit ? 8 : 7} className="px-4 py-12 text-center text-slate-400">No ingredients yet. Add raw kitchen stock here, then attach it to products via recipes.</td></tr>}
+                    {ingredientsFiltered.length === 0 && <tr><td colSpan={canEdit ? 9 : 8} className="px-4 py-12 text-center text-slate-400">No ingredients yet. Add raw kitchen stock here, then attach it to products via recipes.</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -708,21 +825,51 @@ export default function InventoryPage() {
 
           {/* ═══ CATEGORIES ═══ */}
           {tab === 'categories' && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {categories.map(cat => {
                 const count = items.filter(i => i.category_id === cat.id).length
+                const isSystemAccom = !!cat.is_system || cat.department === 'Accommodation' || cat.name?.toLowerCase() === 'accommodation'
+                const isInactive = cat.is_active === 0
                 return (
-                  <div key={cat.id} className="card p-5 flex items-center gap-4">
-                    <div className="w-12 h-12 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: cat.color + '22' }}>
-                      <Tag className="w-6 h-6" style={{ color: cat.color }} />
+                  <div key={cat.id} className={clsx('card p-5 flex items-center gap-3', isInactive && 'opacity-60 bg-slate-50')}>
+                    <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0" style={{ backgroundColor: (cat.color || '#6366f1') + '22' }}>
+                      {isSystemAccom ? <Lock className="w-5 h-5" style={{ color: cat.color || '#0ea5e9' }} /> : <Tag className="w-5 h-5" style={{ color: cat.color || '#6366f1' }} />}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="font-semibold truncate">{cat.name}</p>
-                      <p className="text-xs text-slate-400">{count} items{cat.department ? ` · ${cat.department}` : ''}</p>
+                      <div className="flex items-center gap-1.5">
+                        <p className="font-semibold truncate">{cat.name}</p>
+                        {isInactive && <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-600 uppercase">Inactive</span>}
+                      </div>
+                      <p className="text-xs text-slate-400">
+                        {isSystemAccom
+                          ? 'Managed via Accommodation tab'
+                          : `${count} items${cat.department ? ` · ${cat.department}` : ' · All registers'}`}
+                      </p>
                     </div>
-                    {canEdit && (
-                      <button onClick={() => { setEditCat(cat); setCatForm({ name: cat.name, color: cat.color || '#6366f1', department: cat.department || '' }); setShowAddCat(true) }}
-                        className="p-1.5 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-700 shrink-0"><Edit2 className="w-4 h-4" /></button>
+                    {canEdit && !isSystemAccom && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => { setEditCat(cat); setCatForm({ name: cat.name, color: cat.color || '#6366f1', department: cat.department || '' }); setShowAddCat(true) }}
+                          className="p-1.5 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-700"
+                          title="Edit category"
+                        >
+                          <Edit2 className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => toggleCategoryActive(cat)}
+                          className={clsx('p-1.5 rounded', isInactive ? 'hover:bg-emerald-50 text-emerald-600' : 'hover:bg-amber-50 text-slate-400 hover:text-amber-600')}
+                          title={isInactive ? 'Reactivate category' : 'Deactivate category'}
+                        >
+                          {isInactive ? <RotateCcw className="w-4 h-4" /> : <Power className="w-4 h-4" />}
+                        </button>
+                        <button
+                          onClick={() => deleteCategory(cat)}
+                          className="p-1.5 rounded hover:bg-red-50 text-slate-400 hover:text-red-600"
+                          title="Delete category"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 )
@@ -913,19 +1060,35 @@ export default function InventoryPage() {
           {/* ═══ STOCK TAKE ═══ */}
           {tab === 'stocktake' && !activeStockTake && (
             <>
-              <div className="flex justify-between items-center mb-4">
-                <p className="text-slate-500 text-sm">Physical stock counts with automatic variance flagging. Completing a stock take updates inventory levels.</p>
-                <button onClick={startStockTake} className="btn-primary flex items-center gap-2"><ClipboardList className="w-4 h-4" /> Start New Stock Take</button>
+              <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
+                <p className="text-slate-500 text-sm max-w-2xl">
+                  <strong>Counter Stock Take</strong> counts Bar/Floor products directly (excludes Kitchen &amp; Accommodation rooms).{' '}
+                  <strong>Kitchen Stock Take</strong> counts raw ingredients and automatically recalculates recipes &amp; Kitchen products.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={() => startStockTake('counter')} className="btn-primary flex items-center gap-2 text-sm">
+                    <ClipboardList className="w-4 h-4" /> Counter Stock Take
+                  </button>
+                  <button onClick={() => startStockTake('kitchen')} className="bg-orange-600 hover:bg-orange-700 text-white font-medium px-4 py-2 rounded-xl flex items-center gap-2 text-sm transition-colors">
+                    <Soup className="w-4 h-4" /> Kitchen Stock Take
+                  </button>
+                </div>
               </div>
               <div className="card overflow-hidden">
                 <div className="overflow-x-auto">
-                <table className="w-full text-sm min-w-[540px]">
+                <table className="w-full text-sm min-w-[600px]">
                   <thead><tr className="border-b border-slate-100 bg-slate-50">
-                    {['Started', 'Performed By', 'Status', 'Completed', 'Actions'].map(h => (<th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>))}
+                    {['Scope', 'Started', 'Performed By', 'Status', 'Completed', 'Actions'].map(h => (<th key={h} className="text-left px-4 py-3 text-xs font-semibold text-slate-500 uppercase">{h}</th>))}
                   </tr></thead>
                   <tbody className="divide-y divide-slate-50">
                     {stockTakes.map(st => (
                       <tr key={st.id} className="hover:bg-slate-50 cursor-pointer" onClick={() => openStockTake(st.id)}>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <span className={clsx('px-2 py-0.5 rounded-full text-xs font-semibold capitalize',
+                            st.scope === 'kitchen' ? 'bg-orange-100 text-orange-800' : 'bg-indigo-100 text-indigo-800')}>
+                            {st.scope === 'kitchen' ? 'Kitchen (Ingredients)' : 'Counter (Products)'}
+                          </span>
+                        </td>
                         <td className="px-4 py-3 whitespace-nowrap">{formatPosDateTime(st.started_at)}</td>
                         <td className="px-4 py-3">{st.performer_name ?? '—'}</td>
                         <td className="px-4 py-3"><span className={clsx('px-2 py-0.5 rounded-full text-xs font-medium', st.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700')}>{st.status}</span></td>
@@ -947,7 +1110,7 @@ export default function InventoryPage() {
                         </td>
                       </tr>
                     ))}
-                    {stockTakes.length === 0 && <tr><td colSpan={5} className="px-4 py-12 text-center text-slate-400">No stock takes yet</td></tr>}
+                    {stockTakes.length === 0 && <tr><td colSpan={6} className="px-4 py-12 text-center text-slate-400">No stock takes yet</td></tr>}
                   </tbody>
                 </table>
                 </div>
@@ -960,8 +1123,9 @@ export default function InventoryPage() {
               <div className="flex justify-between items-center mb-4 flex-wrap gap-2">
                 <div>
                   <button onClick={() => setActiveStockTake(null)} className="text-brand-600 text-sm hover:underline">← All stock takes</button>
-                  <h2 className="font-bold text-lg mt-1">Stock Take · {formatPosDateTime(activeStockTake.started_at)}
-                    <span className={clsx('ml-3 px-2 py-0.5 rounded-full text-xs font-medium align-middle', activeStockTake.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700')}>{activeStockTake.status}</span>
+                  <h2 className="font-bold text-lg mt-1 flex flex-wrap items-center gap-2">
+                    <span>{activeStockTake.scope === 'kitchen' ? 'Kitchen Stock Take (Ingredients)' : 'Counter Stock Take (Products)'} · {formatPosDateTime(activeStockTake.started_at)}</span>
+                    <span className={clsx('px-2 py-0.5 rounded-full text-xs font-medium', activeStockTake.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700')}>{activeStockTake.status}</span>
                   </h2>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1171,54 +1335,91 @@ export default function InventoryPage() {
 
       {/* ═══ MODALS — all inline JSX (input focus bug fixed) ═══ */}
 
-      {(showAddItem || editItem) && (
+      {(showAddItem || editItem) && (() => {
+        const isIngredientModal = (((editItem as any)?.item_type ?? (itemForm as any).item_type ?? (tab === 'ingredients' ? 'assembly' : 'product')) === 'assembly')
+        const pCostNum = parseFloat(itemForm.purchase_cost)
+        const upcNum = parseFloat(itemForm.units_per_cost)
+        const cogPerUnit = Number.isFinite(pCostNum) && pCostNum >= 0 && Number.isFinite(upcNum) && upcNum > 0
+          ? pCostNum / upcNum
+          : null
+        return (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
-            <div className="p-6 border-b border-slate-100"><h2 className="font-bold text-xl">{editItem ? 'Edit Item' : 'Add Inventory Item'}</h2></div>
+            <div className="p-6 border-b border-slate-100">
+              <h2 className="font-bold text-xl">
+                {editItem ? (isIngredientModal ? 'Edit Ingredient' : 'Edit Product') : (isIngredientModal ? 'Add Ingredient' : 'Add Inventory Product')}
+              </h2>
+            </div>
             <div className="p-6 grid grid-cols-2 gap-4">
               <div className="col-span-2"><label className="label">Name *</label>
-                <input className="input" value={itemForm.name} onChange={e => setItemForm(p => ({ ...p, name: e.target.value }))} placeholder="Product name" /></div>
+                <input className="input" value={itemForm.name} onChange={e => setItemForm(p => ({ ...p, name: e.target.value }))} placeholder={isIngredientModal ? 'e.g. Cooking Oil, Beef Steak, Flour' : 'Product name'} /></div>
               <div><label className="label">SKU</label>
                 <input className="input" value={itemForm.sku} onChange={e => setItemForm(p => ({ ...p, sku: e.target.value }))} placeholder="Auto-generated" /></div>
               <div><label className="label">Category</label>
                 <select className="input" value={itemForm.category_id} onChange={e => setItemForm(p => ({ ...p, category_id: e.target.value }))}>
                   <option value="">No category</option>
-                  {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  {activeProductCategories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select></div>
-              <div><label className="label">Sale Price (KES)</label>
-                <input type="number" className="input" value={itemForm.sale_price} onChange={e => setItemForm(p => ({ ...p, sale_price: e.target.value }))} min="0" /></div>
-              <div><label className="label">Cost Price (KES)</label>
-                <input type="number" className="input" value={itemForm.cost_price} onChange={e => setItemForm(p => ({ ...p, cost_price: e.target.value }))} min="0" /></div>
+
+              {isIngredientModal ? (
+                <>
+                  <div>
+                    <label className="label">Cost (KES)</label>
+                    <input type="number" step="any" className="input" value={itemForm.purchase_cost} onChange={e => setItemForm(p => ({ ...p, purchase_cost: e.target.value }))} min="0" placeholder="e.g. 1200" />
+                  </div>
+                  <div>
+                    <label className="label">Per Unit ({itemForm.unit_of_measure})</label>
+                    <input type="number" step="any" className="input" value={itemForm.units_per_cost} onChange={e => setItemForm(p => ({ ...p, units_per_cost: e.target.value }))} min="0.0001" placeholder="e.g. 5" />
+                  </div>
+                  <div className="col-span-2 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 flex items-center justify-between text-xs">
+                    <span className="font-medium text-emerald-900">Calculated CoG / Unit</span>
+                    <span className="font-bold text-emerald-700 text-sm">
+                      {cogPerUnit != null
+                        ? `KES ${cogPerUnit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / ${itemForm.unit_of_measure}`
+                        : 'Enter Cost & Per Unit'}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div><label className="label">Sale Price (KES)</label>
+                    <input type="number" step="any" className="input" value={itemForm.sale_price} onChange={e => setItemForm(p => ({ ...p, sale_price: e.target.value }))} min="0" /></div>
+                  <div><label className="label">Cost Price (KES)</label>
+                    <input type="number" step="any" className="input" value={itemForm.cost_price} onChange={e => setItemForm(p => ({ ...p, cost_price: e.target.value }))} min="0" /></div>
+                </>
+              )}
+
               <div><label className="label">Stock Qty</label>
-                <input type="number" className="input" value={itemForm.quantity} onChange={e => setItemForm(p => ({ ...p, quantity: e.target.value }))} /></div>
+                <input type="number" step="any" className="input" value={itemForm.quantity} onChange={e => setItemForm(p => ({ ...p, quantity: e.target.value }))} disabled={!!editItem} title={editItem ? 'Adjust stock via stock count or adjust button' : undefined} /></div>
               <div><label className="label">Reorder Level</label>
-                <input type="number" className="input" value={itemForm.reorder_level} onChange={e => setItemForm(p => ({ ...p, reorder_level: e.target.value }))} min="0" /></div>
+                <input type="number" step="any" className="input" value={itemForm.reorder_level} onChange={e => setItemForm(p => ({ ...p, reorder_level: e.target.value }))} min="0" /></div>
               <div><label className="label">Unit</label>
                 <select className="input" value={itemForm.unit_of_measure} onChange={e => setItemForm(p => ({ ...p, unit_of_measure: e.target.value }))}>
                   {['unit', 'kg', 'g', 'litre', 'ml', 'bottle', 'glass', 'serving', 'pack', 'dozen'].map(u => <option key={u} value={u}>{u}</option>)}
                 </select></div>
               <div><label className="label">Tags</label>
-                <input className="input" value={itemForm.tags} onChange={e => setItemForm(p => ({ ...p, tags: e.target.value }))} placeholder="beer, cold" /></div>
-              {(((editItem as any)?.item_type ?? (itemForm as any).item_type ?? (tab === 'ingredients' ? 'assembly' : 'product')) === 'product') && (
+                <input className="input" value={itemForm.tags} onChange={e => setItemForm(p => ({ ...p, tags: e.target.value }))} placeholder={isIngredientModal ? 'meat, spice, dairy' : 'beer, cold'} /></div>
+              {!isIngredientModal && (
                 <div className="col-span-2">
                   <label className="label">Kitchen Production Type</label>
                   <select className="input" value={itemForm.production_type} onChange={e => setItemForm(p => ({ ...p, production_type: e.target.value }))}>
                     <option value="one_step">One-step — ingredients deduct directly when sold (e.g. Nyama Choma)</option>
                     <option value="staged">Staged — has a "processing" stage before it's ready-to-eat (e.g. Samosa)</option>
                   </select>
-                  <p className="text-xs text-slate-400 mt-1">Staged items need their processing tracked via the Process button in the item list, using the Recipe tab to set their raw ingredients.</p>
+                  <p className="text-xs text-slate-400 mt-1">Kitchen items must be linked to a recipe with ingredients (otherwise they display as Unmanaged).</p>
                 </div>
               )}
               <div className="col-span-2"><label className="label">Image URL</label>
                 <input className="input" value={itemForm.image_url} onChange={e => setItemForm(p => ({ ...p, image_url: e.target.value }))} placeholder="https://..." /></div>
             </div>
             <div className="p-6 border-t border-slate-100 flex gap-3">
-              <button className="btn-primary flex-1" onClick={saveItem}>{editItem ? 'Update Item' : 'Add Item'}</button>
+              <button className="btn-primary flex-1" onClick={saveItem}>{editItem ? (isIngredientModal ? 'Update Ingredient' : 'Update Product') : (isIngredientModal ? 'Add Ingredient' : 'Add Product')}</button>
               <button className="btn-secondary" onClick={() => { setShowAddItem(false); setEditItem(null); setItemForm({ ...EMPTY_ITEM }) }}>Cancel</button>
             </div>
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {/* Recipe editor modal */}
       {recipeProduct && (
@@ -1304,9 +1505,9 @@ export default function InventoryPage() {
             <div className="mb-4"><label className="label">Department</label>
               <select className="input" value={catForm.department} onChange={e => setCatForm(p => ({ ...p, department: e.target.value }))}>
                 <option value="">None (shows on all registers)</option>
-                {DEPARTMENTS.map(d => <option key={d} value={d}>{d}</option>)}
+                {DEPARTMENTS.filter(d => d !== 'Accommodation').map(d => <option key={d} value={d}>{d}</option>)}
               </select>
-              <p className="text-xs text-slate-400 mt-1">Registers only show categories in their assigned departments.</p>
+              <p className="text-xs text-slate-400 mt-1">Registers scope POS items by department. Accommodation is system-managed via the Accommodation tab.</p>
             </div>
             <div className="mb-5"><label className="label">Color</label>
               <input type="color" value={catForm.color} onChange={e => setCatForm(p => ({ ...p, color: e.target.value }))} className="w-12 h-10 rounded-lg cursor-pointer border border-slate-200" /></div>
@@ -1314,10 +1515,19 @@ export default function InventoryPage() {
               <button className="btn-primary flex-1" onClick={async () => {
                 if (!catForm.name.trim()) return toast.error('Name required')
                 try {
-                  if (editCat) { await inventoryApi.updateCategory(editCat.id, { ...catForm, department: catForm.department || undefined }); toast.success('Category updated') }
-                  else { await inventoryApi.createCategory({ ...catForm, department: catForm.department || undefined }); toast.success('Category created') }
+                  if (editCat) {
+                    await inventoryApi.updateCategory(editCat.id, {
+                      ...catForm,
+                      department: catForm.department || undefined,
+                      clear_department: !catForm.department,
+                    })
+                    toast.success('Category updated')
+                  } else {
+                    await inventoryApi.createCategory({ ...catForm, department: catForm.department || undefined })
+                    toast.success('Category created')
+                  }
                   setShowAddCat(false); setEditCat(null); setCatForm({ name: '', color: '#6366f1', department: '' }); load()
-                } catch { toast.error('Failed') }
+                } catch (e: any) { toast.error(e.response?.data?.error?.message ?? 'Failed to save category') }
               }}>{editCat ? 'Save' : 'Create'}</button>
               <button className="btn-secondary" onClick={() => { setShowAddCat(false); setEditCat(null) }}>Cancel</button>
             </div>
