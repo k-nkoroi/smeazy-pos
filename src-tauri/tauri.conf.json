@@ -4,9 +4,15 @@
   "version": "3.2.0",
   "identifier": "ke.co.cotr.smeazypos",
   "build": {
-    "beforeDevCommand": "npm run dev --prefix ../frontend",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../frontend"
+    },
     "devUrl": "http://localhost:3000",
-    "beforeBuildCommand": "npm run build --prefix ../frontend",
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../frontend"
+    },
     "frontendDist": "../frontend/dist"
   },
   "app": {
