@@ -14,8 +14,10 @@ import {
 import type {
   FreezeLostCardRequest,
   FreezeLostCardResponse,
+  ListMembersResponse,
   MemberLedgerResponse,
   MemberProfileSummary,
+  MembersProgramSettingsDto,
   PosQuoteRequest,
   PosQuoteResponse,
   PosRedeemRequest,
@@ -96,12 +98,17 @@ export class MembersApiClient {
       throw new MembersApiError(401, 'Missing Cognito JWT for Members API request');
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+    if (this.config.supabaseAnonKey) {
+      headers.apikey = this.config.supabaseAnonKey;
+    }
+
     const res = await this.fetchFn(`${base}${path}`, {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
       body: payload !== undefined ? JSON.stringify(payload) : undefined,
     });
 
@@ -218,5 +225,45 @@ export class MembersApiClient {
   /** POST /v1/cards/revoke — Revoke a lost or damaged NTAG 21x card from front desk. */
   async revokeCard(req: RevokeCardRequest): Promise<{ status: 'REVOKED'; card_uid: string }> {
     return this.requestJson<{ status: 'REVOKED'; card_uid: string }>('POST', '/v1/cards/revoke', req);
+  }
+
+  /** GET /v1/members — Searchable Members directory for Dashboard Members Area (Cashiers+). */
+  async listMembers(search?: string, limit = 100): Promise<ListMembersResponse> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (search?.trim()) qs.set('search', search.trim());
+    return this.requestJson<ListMembersResponse>('GET', `/v1/members?${qs.toString()}`);
+  }
+
+  /** GET /v1/members/ledger?member_id=... — View any member's immutable points ledger. */
+  async getMemberLedgerAdmin(memberId: string, limit = 50): Promise<MemberLedgerResponse> {
+    return this.requestJson<MemberLedgerResponse>(
+      'GET',
+      `/v1/members/ledger?member_id=${encodeURIComponent(memberId)}&limit=${encodeURIComponent(String(limit))}`,
+    );
+  }
+
+  /** POST /v1/members/pin-reset — Set/reset a member's 4-digit 2FA transaction PIN. */
+  async resetMemberPin(memberId: string, pin: string): Promise<{ ok: boolean }> {
+    if (!/^\d{4}$/.test(pin.trim())) {
+      throw new Error('Member 2FA PIN must be exactly 4 digits');
+    }
+    return this.requestJson<{ ok: boolean }>('POST', '/v1/members/pin-reset', {
+      member_id: memberId,
+      pin: pin.trim(),
+    });
+  }
+
+  /** GET /v1/members/config — Load current member discount % & points rules. */
+  async getProgramConfig(): Promise<MembersProgramSettingsDto> {
+    return this.requestJson<MembersProgramSettingsDto>('GET', '/v1/members/config');
+  }
+
+  /** POST /v1/members/config — Save member discount % & points rules. */
+  async updateProgramConfig(patch: {
+    kes_to_points_rate?: number;
+    default_discount_pct?: number;
+    sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
+  }): Promise<MembersProgramSettingsDto> {
+    return this.requestJson<MembersProgramSettingsDto>('POST', '/v1/members/config', patch);
   }
 }

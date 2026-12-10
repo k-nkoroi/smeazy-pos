@@ -65,11 +65,11 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
           </div>
         </div>
 
-        {!cfg.userPoolClientId && (
+        {((cfg.provider === 'supabase' && (!cfg.supabaseUrl || !cfg.supabaseAnonKey)) ||
+          (cfg.provider === 'aws' && !cfg.userPoolClientId)) && (
           <div className="mb-4 p-3 rounded-xl bg-amber-950/60 border border-amber-700/50 text-amber-200 text-xs">
-            Configure <code className="font-mono">VITE_AWS_REGION</code>,{' '}
-            <code className="font-mono">VITE_COGNITO_CLIENT_ID</code>, and{' '}
-            <code className="font-mono">VITE_MEMBERS_API_URL</code> from your SAM stack outputs before deploying.
+            Configure <code className="font-mono">VITE_MEMBERS_SUPABASE_URL</code> and{' '}
+            <code className="font-mono">VITE_MEMBERS_SUPABASE_ANON_KEY</code> from your 2nd Free-Tier Supabase project (no AWS account required).
           </div>
         )}
 

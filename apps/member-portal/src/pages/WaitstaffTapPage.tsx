@@ -23,12 +23,15 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
       new MembersApiClient({
         config: {
           enabled: true,
+          provider: cfg.provider,
           awsApiBaseUrl: cfg.apiBaseUrl,
+          supabaseUrl: cfg.supabaseUrl || undefined,
+          supabaseAnonKey: cfg.supabaseAnonKey || undefined,
           allowInsecureLocalApi: cfg.apiBaseUrl.startsWith('http://localhost'),
         },
         getCognitoJwt: () => session.idToken,
       }),
-    [cfg.apiBaseUrl, session.idToken],
+    [cfg.apiBaseUrl, cfg.provider, cfg.supabaseAnonKey, cfg.supabaseUrl, session.idToken],
   );
 
   const [posOrderId, setPosOrderId] = useState('');
@@ -280,17 +283,16 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
 
               <div>
                 <label className="block text-xs text-slate-400 mb-1">
-                  Member PIN{' '}
-                  {quote.pin_required_above_points !== undefined &&
-                  quote.points_required > quote.pin_required_above_points
-                    ? '(Required for this amount)'
-                    : '(Optional — required if member enabled always-PIN)'}
+                  Member 4-Digit 2FA PIN (Required on all card transactions)
                 </label>
                 <input
                   type="password"
                   inputMode="numeric"
+                  pattern="\d{4}"
+                  maxLength={4}
+                  required
                   value={memberPin}
-                  onChange={(e) => setMemberPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  onChange={(e) => setMemberPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
                   placeholder="••••"
                   className="w-48 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest"
                 />
@@ -298,7 +300,7 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
 
               <button
                 type="submit"
-                disabled={busy || !manualPayload.trim()}
+                disabled={busy || !manualPayload.trim() || memberPin.length !== 4}
                 className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
               >
                 <ShieldCheck className="w-4 h-4" />

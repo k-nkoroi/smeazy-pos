@@ -191,43 +191,43 @@ export function createPosRedeemHandler(deps: PosRedeemDeps = {}) {
         );
       }
 
-      // 7. PIN threshold check (required when points > PIN_THRESHOLD or member opted into always_require_pin)
-      const needsPin =
-        Boolean(member.always_require_pin) ||
-        (quote.points_required > cfg.pinThresholdPoints && Boolean(member.pin_hash));
-      if (needsPin) {
-        if ((member.failed_pin_attempts ?? 0) >= 5) {
-          return tooManyRequests(
-            'Member PIN locked after 5 failed attempts — reset PIN in Member Portal',
-            'PIN_LOCKED',
-          );
-        }
-        if (!memberPin) {
-          return badRequest(
-            `Member PIN required for redemptions above ${cfg.pinThresholdPoints} points`,
-            'PIN_REQUIRED',
-          );
-        }
-        if (!verifyMemberPin(memberPin, member.pin_hash)) {
-          await store
-            .updateItem({
-              key: Keys.memberProfile(member.member_id),
-              updateExpression: 'ADD failed_pin_attempts :one SET updated_at = :now',
-              expressionAttributeValues: { ':one': 1, ':now': now.toISOString() },
-            })
-            .catch(() => null);
-          return forbidden('Incorrect member PIN', 'INVALID_PIN');
-        }
-        // Reset failed attempts on successful PIN entry
-        if ((member.failed_pin_attempts ?? 0) > 0) {
-          await store
-            .updateItem({
-              key: Keys.memberProfile(member.member_id),
-              updateExpression: 'SET failed_pin_attempts = :zero, updated_at = :now',
-              expressionAttributeValues: { ':zero': 0, ':now': now.toISOString() },
-            })
-            .catch(() => null);
-        }
+      // 7. Mandatory 2FA: ALL Member card transactions require Member's 4-digit PIN!
+      if (!member.pin_hash) {
+        return badRequest(
+          'Member must set a 4-digit transaction PIN before redeeming points via RFID card',
+          'PIN_NOT_SET',
+        );
+      }
+      if ((member.failed_pin_attempts ?? 0) >= 5) {
+        return tooManyRequests(
+          'Member PIN locked after 5 failed attempts — reset PIN in Members Area or Member Portal',
+          'PIN_LOCKED',
+        );
+      }
+      if (!memberPin) {
+        return badRequest(
+          'Member must enter their 4-digit PIN as 2FA for all Member card transactions',
+          'PIN_REQUIRED',
+        );
+      }
+      if (!verifyMemberPin(memberPin, member.pin_hash)) {
+        await store
+          .updateItem({
+            key: Keys.memberProfile(member.member_id),
+            updateExpression: 'ADD failed_pin_attempts :one SET updated_at = :now',
+            expressionAttributeValues: { ':one': 1, ':now': now.toISOString() },
+          })
+          .catch(() => null);
+        return forbidden('Incorrect 4-digit Member PIN', 'INVALID_PIN');
+      }
+      if ((member.failed_pin_attempts ?? 0) > 0) {
+        await store
+          .updateItem({
+            key: Keys.memberProfile(member.member_id),
+            updateExpression: 'SET failed_pin_attempts = :zero, updated_at = :now',
+            expressionAttributeValues: { ':zero': 0, ':now': now.toISOString() },
+          })
+          .catch(() => null);
       }
 
       // 8. Execute single atomic TransactWriteItems across IDEM, MEMBER, CARD, and TXN

@@ -1,0 +1,15 @@
+{
+  "name": "@smeazy/members-program-supabase",
+  "version": "3.2.1",
+  "private": true,
+  "type": "module",
+  "description": "2nd Free-Tier Supabase backend (PostgreSQL ACID RPCs + Edge Functions + pg_cron) for SMEazy Members' Loyalty & NTAG 21x RFID Wallet.",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/**/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

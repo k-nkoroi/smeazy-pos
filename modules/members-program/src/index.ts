@@ -8,10 +8,18 @@
 export {
   MembersProgramDisabledError,
   assertMembersProgramEnabled,
+  clearMembersRuntimeConfig,
   isMembersProgramEnabled,
   loadMembersProgramConfig,
+  loadMembersRuntimeOverride,
+  saveMembersRuntimeConfig,
 } from './config.ts';
-export type { MembersBridgeMode, MembersProgramConfig } from './config.ts';
+export type {
+  MembersBridgeMode,
+  MembersCloudProvider,
+  MembersProgramConfig,
+  MembersRuntimeOverride,
+} from './config.ts';
 
 export { MembersApiClient, MembersApiError } from './apiClient.ts';
 export type { MembersApiClientOptions } from './apiClient.ts';
@@ -65,11 +73,13 @@ export type {
   ApplyMemberDiscountAndTenderResult,
   FreezeLostCardRequest,
   FreezeLostCardResponse,
+  ListMembersResponse,
   ManualBridgeInstruction,
   MemberCardSummary,
   MemberLedgerEntry,
   MemberLedgerResponse,
   MemberProfileSummary,
+  MembersProgramSettingsDto,
   PosLoyaltyAdapter,
   PosQuoteLineItem,
   PosQuoteRequest,

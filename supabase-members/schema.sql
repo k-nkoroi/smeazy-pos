@@ -1,0 +1,378 @@
+-- =============================================================================
+-- SMEazy POS — Members' Loyalty & NTAG 21x RFID Points Wallet
+-- 2nd Free-Tier Supabase Project Schema (Datastream 2 — Completely Isolated
+-- from Project 1's 34-table POS full-system sync).
+--
+-- Run once in your 2nd Supabase project's SQL Editor.
+-- All balance mutations execute strictly inside PostgreSQL ACID RPC functions
+-- called by Supabase Edge Functions using service_role (Server-Side Truth).
+-- =============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- ── 1. Runtime Configuration (replaces AWS SSM Standard parameters) ──────────
+CREATE TABLE IF NOT EXISTS public.program_config (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.program_config (key, value) VALUES
+  ('kes_to_points_rate',   '1'),
+  ('pin_threshold_points', '0'),
+  ('discount_rules',       '{"defaultDiscountPct":10,"skuOverrides":{}}')
+ON CONFLICT (key) DO NOTHING;
+
+-- ── 2. Member Profile & Authoritative Points Wallet ──────────────────────────
+CREATE TABLE IF NOT EXISTS public.member_profiles (
+  member_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  auth_user_id        UUID UNIQUE,
+  phone               TEXT NOT NULL UNIQUE,
+  name                TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'FROZEN')),
+  points_balance      INTEGER NOT NULL DEFAULT 0 CHECK (points_balance >= 0),
+  pin_hash            TEXT,
+  always_require_pin  BOOLEAN NOT NULL DEFAULT TRUE,
+  failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_profiles_phone ON public.member_profiles (phone);
+CREATE INDEX IF NOT EXISTS idx_member_profiles_auth_user ON public.member_profiles (auth_user_id);
+
+-- ── 3. Bound NTAG 213 / 215 / 216 RFID Cards ─────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.member_cards (
+  card_uid            TEXT PRIMARY KEY,
+  member_id           UUID NOT NULL REFERENCES public.member_profiles(member_id) ON DELETE CASCADE,
+  chip_type           TEXT NOT NULL CHECK (chip_type IN ('NTAG213', 'NTAG215', 'NTAG216')),
+  status              TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
+  key_id              TEXT NOT NULL,
+  last_ctr            INTEGER NOT NULL DEFAULT 0 CHECK (last_ctr >= 0),
+  originality_sig_hex TEXT,
+  label               TEXT,
+  replay_attempts     INTEGER NOT NULL DEFAULT 0,
+  last_anomaly_at     TIMESTAMPTZ,
+  provisioned_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  revoked_at          TIMESTAMPTZ,
+  revoked_reason      TEXT,
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_cards_member_id ON public.member_cards (member_id);
+
+-- ── 4. Immutable Points Ledger (Append-Only) ─────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.member_ledger_txns (
+  txn_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  member_id       UUID NOT NULL REFERENCES public.member_profiles(member_id) ON DELETE RESTRICT,
+  type            TEXT NOT NULL CHECK (type IN ('TOPUP', 'REDEMPTION', 'REVERSAL')),
+  points_delta    INTEGER NOT NULL,
+  kes_equivalent  NUMERIC(12, 2) NOT NULL,
+  pos_order_id    TEXT,
+  mpesa_receipt   TEXT,
+  receipt_ref     TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  notes           TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_ledger_member_ts ON public.member_ledger_txns (member_id, created_at DESC);
+
+-- ── 5. Idempotency & M-Pesa STK Push Locks ───────────────────────────────────
+CREATE TABLE IF NOT EXISTS public.idem_locks (
+  idempotency_key     TEXT PRIMARY KEY,
+  status              TEXT NOT NULL CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED')),
+  checkout_request_id TEXT UNIQUE,
+  member_id           UUID NOT NULL REFERENCES public.member_profiles(member_id) ON DELETE RESTRICT,
+  amount_kes          NUMERIC(12, 2) NOT NULL,
+  phone               TEXT,
+  mpesa_receipt       TEXT,
+  receipt_ref         TEXT,
+  result_desc         TEXT,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_idem_locks_pending_created
+  ON public.idem_locks (status, created_at)
+  WHERE status = 'PENDING';
+
+-- ── 6. Short-Lived Server-Side POS Quotes (10-minute expiry) ─────────────────
+CREATE TABLE IF NOT EXISTS public.pos_quotes (
+  quote_id             TEXT PRIMARY KEY,
+  pos_order_id         TEXT NOT NULL,
+  regular_total_kes    NUMERIC(12, 2) NOT NULL,
+  member_total_kes     NUMERIC(12, 2) NOT NULL,
+  discount_applied_kes NUMERIC(12, 2) NOT NULL,
+  points_required      INTEGER NOT NULL CHECK (points_required >= 0),
+  created_by           TEXT NOT NULL,
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at           TIMESTAMPTZ NOT NULL
+);
+
+-- ── 7. Durable M-Pesa Daraja Callback Queue (replaces Amazon SQS) ────────────
+CREATE TABLE IF NOT EXISTS public.mpesa_callback_queue (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  checkout_request_id TEXT NOT NULL,
+  raw_payload         JSONB NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PROCESSED', 'RETRY', 'DEAD_LETTER')),
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  last_error          TEXT,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  processed_at        TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_mpesa_queue_retry
+  ON public.mpesa_callback_queue (status, created_at)
+  WHERE status IN ('PENDING', 'RETRY');
+
+-- ── 8. Row Level Security (Strict Server-Side Source of Truth) ───────────────
+-- Clients (anon / authenticated) can NEVER mutate balances, cards, locks, or ledger directly.
+-- All writes execute exclusively via Supabase Edge Functions using service_role.
+ALTER TABLE public.program_config       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.member_profiles      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.member_cards         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.member_ledger_txns   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.idem_locks           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.pos_quotes           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mpesa_callback_queue ENABLE ROW LEVEL SECURITY;
+
+-- Optional read-only self-view policies (Edge Functions remain primary API)
+DROP POLICY IF EXISTS "members_read_own_profile" ON public.member_profiles;
+CREATE POLICY "members_read_own_profile" ON public.member_profiles
+  FOR SELECT TO authenticated
+  USING (auth.uid() = auth_user_id);
+
+DROP POLICY IF EXISTS "members_read_own_ledger" ON public.member_ledger_txns;
+CREATE POLICY "members_read_own_ledger" ON public.member_ledger_txns
+  FOR SELECT TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.member_profiles mp
+      WHERE mp.member_id = member_ledger_txns.member_id
+        AND mp.auth_user_id = auth.uid()
+    )
+  );
+
+-- ── 9. Atomic ACID RPC #1: Credit M-Pesa Top-Up (Idempotent) ─────────────────
+CREATE OR REPLACE FUNCTION public.atomic_credit_mpesa_topup(
+  p_member_id           UUID,
+  p_mpesa_receipt       TEXT,
+  p_checkout_request_id TEXT,
+  p_amount_kes          NUMERIC,
+  p_points_to_credit    INTEGER
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_idem_key    TEXT := 'MPESA#' || trim(p_mpesa_receipt);
+  v_inserted    INTEGER;
+  v_new_balance INTEGER;
+  v_txn_id      UUID;
+BEGIN
+  IF p_points_to_credit <= 0 THEN
+    RAISE EXCEPTION 'points_to_credit must be positive';
+  END IF;
+
+  -- 1. Idempotency lock (equivalent to DynamoDB attribute_not_exists(PK))
+  INSERT INTO public.idem_locks (
+    idempotency_key, status, checkout_request_id, member_id, amount_kes, mpesa_receipt
+  ) VALUES (
+    v_idem_key, 'COMPLETED', NULL, p_member_id, p_amount_kes, trim(p_mpesa_receipt)
+  )
+  ON CONFLICT (idempotency_key) DO NOTHING;
+
+  GET DIAGNOSTICS v_inserted = ROW_COUNT;
+  IF v_inserted = 0 THEN
+    SELECT points_balance INTO v_new_balance
+    FROM public.member_profiles WHERE member_id = p_member_id;
+    RETURN jsonb_build_object(
+      'already_processed', true,
+      'new_balance', COALESCE(v_new_balance, 0)
+    );
+  END IF;
+
+  -- 2. Lock & credit authoritative wallet balance
+  UPDATE public.member_profiles
+  SET points_balance = points_balance + p_points_to_credit,
+      updated_at = now()
+  WHERE member_id = p_member_id
+  RETURNING points_balance INTO v_new_balance;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Member % not found', p_member_id;
+  END IF;
+
+  -- 3. Append immutable ledger entry
+  INSERT INTO public.member_ledger_txns (
+    member_id, type, points_delta, kes_equivalent, mpesa_receipt, idempotency_key
+  ) VALUES (
+    p_member_id, 'TOPUP', p_points_to_credit, p_amount_kes, trim(p_mpesa_receipt), v_idem_key
+  )
+  RETURNING txn_id INTO v_txn_id;
+
+  -- 4. Transition STK Push lock to COMPLETED (if linked)
+  IF p_checkout_request_id IS NOT NULL AND trim(p_checkout_request_id) <> '' THEN
+    UPDATE public.idem_locks
+    SET status = 'COMPLETED',
+        mpesa_receipt = trim(p_mpesa_receipt),
+        updated_at = now()
+    WHERE idempotency_key = trim(p_checkout_request_id);
+  END IF;
+
+  RETURN jsonb_build_object(
+    'already_processed', false,
+    'new_balance', v_new_balance,
+    'txn_id', v_txn_id
+  );
+END;
+$$;
+
+-- ── 10. Atomic ACID RPC #2: NTAG 21x Tap Redemption (All-or-Nothing) ─────────
+CREATE OR REPLACE FUNCTION public.atomic_redeem_ntag21x_points(
+  p_idempotency_key TEXT,
+  p_member_id       UUID,
+  p_card_uid        TEXT,
+  p_new_ctr         INTEGER,
+  p_points_cost     INTEGER,
+  p_kes_equivalent  NUMERIC,
+  p_pos_order_id    TEXT,
+  p_receipt_ref     TEXT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_existing_lock public.idem_locks%ROWTYPE;
+  v_member        public.member_profiles%ROWTYPE;
+  v_card          public.member_cards%ROWTYPE;
+  v_remaining     INTEGER;
+  v_txn_id        UUID;
+BEGIN
+  -- 1. Idempotent replay check
+  SELECT * INTO v_existing_lock
+  FROM public.idem_locks
+  WHERE idempotency_key = p_idempotency_key
+  FOR UPDATE;
+
+  IF FOUND AND v_existing_lock.status = 'COMPLETED' THEN
+    SELECT * INTO v_member FROM public.member_profiles WHERE member_id = v_existing_lock.member_id;
+    RETURN jsonb_build_object(
+      'ok', true,
+      'idempotent_replay', true,
+      'receipt_ref', v_existing_lock.receipt_ref,
+      'remaining_points', COALESCE(v_member.points_balance, 0),
+      'member_name', COALESCE(v_member.name, 'Member')
+    );
+  END IF;
+
+  -- 2. Lock member wallet row & verify ACTIVE + sufficient points
+  SELECT * INTO v_member
+  FROM public.member_profiles
+  WHERE member_id = p_member_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'MEMBER_NOT_FOUND', 'message', 'Member profile not found');
+  END IF;
+  IF v_member.status <> 'ACTIVE' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'WALLET_FROZEN', 'message', 'Member wallet is frozen');
+  END IF;
+  IF v_member.points_balance < p_points_cost THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INSUFFICIENT_POINTS',
+      'message', format('Insufficient points balance (required: %s, available: %s)', p_points_cost, v_member.points_balance)
+    );
+  END IF;
+
+  -- 3. Lock NTAG 21x card row & enforce ACTIVE + strictly increasing 24-bit counter
+  SELECT * INTO v_card
+  FROM public.member_cards
+  WHERE card_uid = p_card_uid
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'CARD_NOT_FOUND', 'message', 'Card is not registered');
+  END IF;
+  IF v_card.status <> 'ACTIVE' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'CARD_REVOKED', 'message', 'RFID card has been revoked or frozen');
+  END IF;
+  IF p_new_ctr <= v_card.last_ctr THEN
+    UPDATE public.member_cards
+    SET replay_attempts = replay_attempts + 1,
+        last_anomaly_at = now(),
+        updated_at = now()
+    WHERE card_uid = p_card_uid;
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'REPLAY_DETECTED',
+      'message', format('Replay or cloned card detected (tap counter %s <= last counter %s)', p_new_ctr, v_card.last_ctr)
+    );
+  END IF;
+
+  -- 4. Commit idempotency lock, wallet debit, counter update, and immutable ledger atomically
+  INSERT INTO public.idem_locks (
+    idempotency_key, status, member_id, amount_kes, receipt_ref
+  ) VALUES (
+    p_idempotency_key, 'COMPLETED', p_member_id, p_kes_equivalent, p_receipt_ref
+  );
+
+  UPDATE public.member_profiles
+  SET points_balance = points_balance - p_points_cost,
+      updated_at = now()
+  WHERE member_id = p_member_id
+  RETURNING points_balance INTO v_remaining;
+
+  UPDATE public.member_cards
+  SET last_ctr = p_new_ctr,
+      updated_at = now()
+  WHERE card_uid = p_card_uid;
+
+  INSERT INTO public.member_ledger_txns (
+    member_id, type, points_delta, kes_equivalent, pos_order_id, receipt_ref, idempotency_key
+  ) VALUES (
+    p_member_id, 'REDEMPTION', -p_points_cost, p_kes_equivalent, p_pos_order_id, p_receipt_ref, p_idempotency_key
+  )
+  RETURNING txn_id INTO v_txn_id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'idempotent_replay', false,
+    'receipt_ref', p_receipt_ref,
+    'remaining_points', v_remaining,
+    'member_name', v_member.name,
+    'txn_id', v_txn_id
+  );
+END;
+$$;
+
+-- Lock RPC execution strictly to service_role (Edge Functions only!)
+REVOKE ALL ON FUNCTION public.atomic_credit_mpesa_topup(UUID, TEXT, TEXT, NUMERIC, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.atomic_credit_mpesa_topup(UUID, TEXT, TEXT, NUMERIC, INTEGER) TO service_role;
+
+REVOKE ALL ON FUNCTION public.atomic_redeem_ntag21x_points(TEXT, UUID, TEXT, INTEGER, INTEGER, NUMERIC, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.atomic_redeem_ntag21x_points(TEXT, UUID, TEXT, INTEGER, INTEGER, NUMERIC, TEXT, TEXT) TO service_role;
+
+-- ── 11. 3-Minute Stale STK Push Reconciler (pg_cron + pg_net) ────────────────
+-- Run the snippet below ONCE after deploying your Edge Functions (replace placeholders):
+--
+-- CREATE EXTENSION IF NOT EXISTS pg_cron;
+-- CREATE EXTENSION IF NOT EXISTS pg_net;
+-- SELECT cron.schedule(
+--   'smeazy-members-stk-reconciler',
+--   '*/3 * * * *',
+--   $$
+--   SELECT net.http_post(
+--     url     := 'https://<YOUR-MEMBERS-PROJECT-REF>.supabase.co/functions/v1/stk-reconciler',
+--     headers := jsonb_build_object(
+--       'Content-Type',  'application/json',
+--       'x-cron-secret', '<YOUR_CRON_SECRET>'
+--     ),
+--     body    := '{}'::jsonb
+--   );
+--   $$
+-- );

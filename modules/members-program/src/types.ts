@@ -233,3 +233,17 @@ export interface RevokeCardRequest {
   card_uid: string;
   reason?: string;
 }
+
+/** GET/POST /v1/members/config — Configurable Member discount & points rules */
+export interface MembersProgramSettingsDto {
+  kes_to_points_rate: number;
+  pin_threshold_points: number;
+  require_pin_always: boolean;
+  default_discount_pct: number;
+  sku_overrides: Record<string, { memberPriceKes?: number; discountPct?: number }>;
+}
+
+/** GET /v1/members — Searchable Members Area directory */
+export interface ListMembersResponse {
+  items: MemberProfileSummary[];
+}

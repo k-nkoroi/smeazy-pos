@@ -1,6 +1,6 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.2.0.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.2.1.
 
 If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
 
@@ -34,6 +34,11 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.2.1)
+
+- **Standalone 2nd Free-Tier Supabase Backend (`supabase-members/`)**: Replaced hard AWS dependency with a standalone 2nd Free-Tier Supabase backend (`schema.sql` with PostgreSQL `FOR UPDATE` ACID RPCs + strict RLS + durable `mpesa_callback_queue` + 3-min `pg_cron` reconciler + 3 Deno Edge Functions `members-api`, `mpesa-webhook`, `stk-reconciler`) serving identical `/v1/...` HTTP contracts and byte-for-byte identical Web-Crypto NTAG 21x HMAC/PWD derivations. `supabase` is now the unconditional default provider in `modules/members-program/`, `frontend/`, and `apps/member-portal/`, while `infra/members-program/` (AWS SAM) remains available as an optional fallback.
+- **Cashier+ Dashboard Members Area & Mandatory 4-Digit PIN 2FA**: Added `'members'` capability (`frontend/src/lib/permissions.ts`) granted strictly to `entrepreneur`, `admin_staff`, and `cashier`. Cashiers+ manage members, NTAG 21x card provisioning, discount rules, and Datastream 2 cloud activation from `/members` (`MembersProgramPage.tsx`, defaulting `enabled: false` until configured/enabled). Enforced mandatory 4-digit Member PIN 2FA on **every** Member card transaction across both backends (`pin_threshold_points = 0`) with a touch-friendly Waitress → Member 4-digit masked PIN keypad in `MemberPointsModal.tsx`.
 
 ## Engineering Decisions (v3.2.0)
 

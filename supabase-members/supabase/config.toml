@@ -1,0 +1,13 @@
+# Supabase Edge Functions configuration for the 2nd Free-Tier Members Project.
+# - members-api: verifies Supabase Auth JWT inside the function (supports CORS preflight cleanly)
+# - mpesa-webhook: public Safaricom Daraja callback verified via MPESA_WEBHOOK_SECRET_TOKEN
+# - stk-reconciler: invoked every 3 minutes by pg_cron + pg_net verified via CRON_SECRET
+
+[functions.members-api]
+verify_jwt = false
+
+[functions.mpesa-webhook]
+verify_jwt = false
+
+[functions.stk-reconciler]
+verify_jwt = false

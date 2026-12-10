@@ -1,0 +1,887 @@
+/**
+ * Complete Portable HTTP Router for the 2nd Free-Tier Supabase Members Backend.
+ * Serves the exact same `/v1/...` contracts as the AWS SAM backend so
+ * `MembersApiClient`, `SmeazyPosLoyaltyAdapter`, `apps/member-portal`, and SMEazy POS
+ * work identically across both cloud providers.
+ */
+
+import {
+  deriveCardPassword,
+  deriveCardToken,
+  hashMemberPin,
+  normalizeCardUid,
+  safeEqualStrings,
+  validateOriginalitySignatureHex,
+  verifyCardToken,
+  verifyMemberPin,
+} from './crypto.ts';
+import {
+  KENYAN_MSISDN_RE,
+  parseDarajaCallbackPayload,
+  type DarajaClient,
+} from './daraja.ts';
+import { computeMemberQuote, type QuoteLineInput } from './discounts.ts';
+import {
+  buildNtag21xWritePlan,
+  parseNtag21xTapPayload,
+  type Ntag21xChipType,
+} from './ntag21x.ts';
+import type { MemberProfileRow, SupabaseMembersStore } from './store.ts';
+
+export interface SupabaseAuthUser {
+  id: string;
+  email?: string;
+  phone?: string;
+  name?: string;
+  role: 'member' | 'waitstaff';
+}
+
+export interface RouterDeps {
+  store: SupabaseMembersStore;
+  daraja: DarajaClient;
+  verifyAuthToken: (bearerToken: string) => Promise<SupabaseAuthUser | null>;
+  secrets: {
+    hmacMasterKey: string;
+    webhookSecretToken: string;
+    cronSecret: string;
+    webhookPublicBaseUrl: string;
+    tapBaseUrl: string;
+  };
+  now?: () => Date;
+}
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info, x-cron-secret',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+};
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function errJson(status: number, code: string, message: string): Response {
+  return json(status, { code, message });
+}
+
+/** Verify a Supabase Auth JWT by calling GoTrue `/auth/v1/user` on the 2nd Supabase project. */
+export function createSupabaseJwtVerifier(supabaseUrl: string, anonKey: string) {
+  const base = supabaseUrl.replace(/\/+$/, '');
+  return async function verifyAuthToken(bearerToken: string): Promise<SupabaseAuthUser | null> {
+    if (!bearerToken) return null;
+    const res = await fetch(`${base}/auth/v1/user`, {
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${bearerToken}`,
+      },
+    });
+    if (!res.ok) return null;
+    const u = (await res.json()) as {
+      id?: string;
+      email?: string;
+      phone?: string;
+      user_metadata?: Record<string, unknown>;
+      app_metadata?: Record<string, unknown>;
+    };
+    if (!u.id) return null;
+    const appRole = String(u.app_metadata?.role ?? '').toLowerCase();
+    const groups = Array.isArray(u.app_metadata?.groups)
+      ? u.app_metadata.groups.map((g) => String(g).toLowerCase())
+      : [];
+    const isWaitstaff =
+      appRole === 'waitstaff' || appRole === 'admin' || groups.includes('waitstaff');
+    return {
+      id: u.id,
+      email: u.email,
+      phone: u.phone || (u.user_metadata?.phone ? String(u.user_metadata.phone) : undefined),
+      name: u.user_metadata?.name ? String(u.user_metadata.name) : u.email,
+      role: isWaitstaff ? 'waitstaff' : 'member',
+    };
+  };
+}
+
+/** Extract logical `/v1/...` path regardless of `/functions/v1/members-api` mount prefix. */
+function extractRoutePath(url: URL): string {
+  const idx = url.pathname.lastIndexOf('/v1/');
+  return idx >= 0 ? url.pathname.slice(idx) : url.pathname;
+}
+
+async function resolveOrBootstrapMember(
+  store: SupabaseMembersStore,
+  user: SupabaseAuthUser,
+): Promise<MemberProfileRow> {
+  const byAuth = await store.getMemberByAuthUserId(user.id);
+  if (byAuth) return byAuth;
+
+  const cleanPhone = (user.phone ?? '').replace(/^\+/, '').trim();
+  if (cleanPhone && KENYAN_MSISDN_RE.test(cleanPhone)) {
+    const byPhone = await store.getMemberByPhone(cleanPhone);
+    if (byPhone) {
+      if (!byPhone.auth_user_id) {
+        await store.updateMemberProfile(byPhone.member_id, { auth_user_id: user.id });
+      }
+      return { ...byPhone, auth_user_id: user.id };
+    }
+  }
+
+  return store.createMemberProfile({
+    auth_user_id: user.id,
+    phone: cleanPhone || `2547${user.id.replace(/[^0-9]/g, '').padEnd(8, '0').slice(0, 8)}`,
+    name: user.name || user.email || 'SMEazy Member',
+  });
+}
+
+async function processDarajaCallbackRecord(
+  deps: RouterDeps,
+  rawPayload: unknown,
+): Promise<{ handled: boolean; alreadyProcessed?: boolean; failed?: boolean }> {
+  const parsed = parseDarajaCallbackPayload(rawPayload);
+  const stkLock = await deps.store.getIdemLock(parsed.checkoutRequestId);
+  if (!stkLock) return { handled: false };
+
+  if (parsed.resultCode !== 0) {
+    await deps.store.markStkLockFailed(
+      parsed.checkoutRequestId,
+      parsed.resultDesc || `Daraja ResultCode ${parsed.resultCode}`,
+    );
+    return { handled: true, failed: true };
+  }
+
+  const receipt = parsed.mpesaReceiptNumber?.trim();
+  const amountKes = parsed.amountKes ?? Number(stkLock.amount_kes);
+  if (!receipt || !Number.isFinite(amountKes) || amountKes <= 0) {
+    throw new Error('Successful Daraja callback missing MpesaReceiptNumber or positive Amount');
+  }
+
+  const settings = await deps.store.getProgramSettings();
+  const pointsToCredit = Math.round(amountKes * settings.kesToPointsRate);
+  const res = await deps.store.atomicCreditMpesaTopUp({
+    memberId: stkLock.member_id,
+    mpesaReceipt: receipt,
+    checkoutRequestId: parsed.checkoutRequestId,
+    amountKes,
+    pointsToCredit,
+  });
+
+  return { handled: true, alreadyProcessed: res.already_processed };
+}
+
+/** Main Edge Function #1: `/functions/v1/members-api/v1/...` */
+export async function handleMembersApiRequest(req: Request, deps: RouterDeps): Promise<Response> {
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  try {
+    const authHeader = req.headers.get('authorization') ?? '';
+    const bearer = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const caller = await deps.verifyAuthToken(bearer);
+    if (!caller) return errJson(401, 'UNAUTHORIZED', 'Invalid or missing Supabase JWT');
+
+    const url = new URL(req.url);
+    const route = extractRoutePath(url);
+    const method = req.method.toUpperCase();
+    const nowFn = deps.now ?? (() => new Date());
+
+    // ── MEMBER PORTAL ROUTES ───────────────────────────────────────────────
+    if (method === 'GET' && route === '/v1/member/profile') {
+      const [settings, member] = await Promise.all([
+        deps.store.getProgramSettings(),
+        resolveOrBootstrapMember(deps.store, caller),
+      ]);
+      const cards = await deps.store.listCardsByMember(member.member_id);
+      return json(200, {
+        member_id: member.member_id,
+        phone: member.phone,
+        name: member.name,
+        status: member.status,
+        points_balance: member.points_balance,
+        has_pin: Boolean(member.pin_hash),
+        always_require_pin: Boolean(member.always_require_pin),
+        pin_threshold_points: settings.pinThresholdPoints,
+        cards: cards.map((c) => ({
+          card_uid: c.card_uid,
+          chip_type: c.chip_type,
+          status: c.status,
+          last_ctr: c.last_ctr,
+          provisioned_at: c.provisioned_at,
+          revoked_at: c.revoked_at ?? undefined,
+          label: c.label ?? undefined,
+        })),
+      });
+    }
+
+    if (method === 'GET' && route === '/v1/member/ledger') {
+      const member = await resolveOrBootstrapMember(deps.store, caller);
+      const rawLimit = Number(url.searchParams.get('limit') ?? '50');
+      const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 50));
+      const txns = await deps.store.listLedgerByMember(member.member_id, limit);
+      return json(200, {
+        member_id: member.member_id,
+        points_balance: member.points_balance,
+        items: txns.map((t) => ({
+          txn_id: t.txn_id,
+          timestamp: t.created_at,
+          type: t.type,
+          points_delta: t.points_delta,
+          kes_equivalent: Number(t.kes_equivalent),
+          pos_order_id: t.pos_order_id ?? undefined,
+          mpesa_receipt: t.mpesa_receipt ?? undefined,
+          idempotency_key: t.idempotency_key,
+          notes: t.notes ?? undefined,
+        })),
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/wallet/topup') {
+      const body = (await req.json()) as { amount_kes?: unknown; phone?: unknown };
+      const amountKes = Number(body.amount_kes);
+      const phone = String(body.phone ?? '').trim();
+      if (!Number.isInteger(amountKes) || amountKes <= 0 || amountKes > 150_000) {
+        return errJson(400, 'BAD_REQUEST', 'amount_kes must be a positive integer between 1 and 150,000');
+      }
+      if (!KENYAN_MSISDN_RE.test(phone)) {
+        return errJson(400, 'BAD_REQUEST', 'phone must be a 12-digit Kenyan number (2547XXXXXXXX / 2541XXXXXXXX)');
+      }
+
+      const member = await resolveOrBootstrapMember(deps.store, caller);
+      if (member.status !== 'ACTIVE') {
+        return errJson(403, 'WALLET_FROZEN', 'Wallet is currently frozen; unfreeze before topping up');
+      }
+
+      const callbackUrl = `${deps.secrets.webhookPublicBaseUrl.replace(/\/+$/, '')}?token=${encodeURIComponent(deps.secrets.webhookSecretToken)}`;
+      const stkResp = await deps.daraja.initiateStkPush({
+        phone,
+        amountKes,
+        accountReference: `MBR-${member.member_id.slice(0, 8).toUpperCase()}`,
+        transactionDesc: 'SMEazy TopUp',
+        callbackUrl,
+      });
+
+      await deps.store.createPendingStkLock({
+        checkout_request_id: stkResp.CheckoutRequestID,
+        member_id: member.member_id,
+        amount_kes: amountKes,
+        phone,
+      });
+
+      return json(200, {
+        checkout_request_id: stkResp.CheckoutRequestID,
+        status: 'PENDING',
+        amount_kes: amountKes,
+        message: stkResp.CustomerMessage || 'M-Pesa prompt sent — enter PIN to complete top-up.',
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/member/cards/freeze') {
+      const body = (await req.json().catch(() => ({}))) as {
+        card_uid?: string;
+        freeze_wallet?: boolean;
+        reason?: string;
+      };
+      const member = await resolveOrBootstrapMember(deps.store, caller);
+      const cards = await deps.store.listCardsByMember(member.member_id);
+      const targetUid = body.card_uid ? normalizeCardUid(body.card_uid) : null;
+      const toRevoke = cards.filter(
+        (c) => c.status === 'ACTIVE' && (!targetUid || c.card_uid === targetUid),
+      );
+      const reason = body.reason?.trim() || 'Member reported lost/stolen card via Member Portal';
+      const revokedUids: string[] = [];
+      for (const c of toRevoke) {
+        await deps.store.revokeCard(c.card_uid, reason);
+        revokedUids.push(c.card_uid);
+      }
+
+      let walletStatus = member.status;
+      if (body.freeze_wallet) {
+        await deps.store.updateMemberProfile(member.member_id, { status: 'FROZEN' });
+        walletStatus = 'FROZEN';
+      }
+      return json(200, {
+        status: 'FROZEN',
+        revoked_card_uids: revokedUids,
+        wallet_status: walletStatus,
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/member/pin') {
+      const body = (await req.json()) as { pin?: string; always_require_pin?: boolean };
+      const pinHash = await hashMemberPin(String(body.pin ?? '').trim());
+      const member = await resolveOrBootstrapMember(deps.store, caller);
+      await deps.store.updateMemberProfile(member.member_id, {
+        pin_hash: pinHash,
+        always_require_pin: Boolean(body.always_require_pin),
+        failed_pin_attempts: 0,
+      });
+      return json(200, { ok: true });
+    }
+
+    // ── WAITSTAFF / POS / FRONT-DESK ROUTES ────────────────────────────────
+    if (caller.role !== 'waitstaff') {
+      return errJson(403, 'FORBIDDEN', 'Waitstaff role required for POS & card operations');
+    }
+
+    if (method === 'POST' && route === '/v1/pos/quote') {
+      const body = (await req.json()) as {
+        pos_order_id?: unknown;
+        regular_total_kes?: unknown;
+        line_items?: QuoteLineInput[];
+      };
+      const posOrderId = String(body.pos_order_id ?? '').trim();
+      const regularTotalKes = Number(body.regular_total_kes);
+      if (!posOrderId || !Number.isFinite(regularTotalKes) || regularTotalKes <= 0) {
+        return errJson(400, 'BAD_REQUEST', 'pos_order_id and positive regular_total_kes are required');
+      }
+
+      const settings = await deps.store.getProgramSettings();
+      const computed = computeMemberQuote(
+        regularTotalKes,
+        Array.isArray(body.line_items) ? body.line_items : undefined,
+        settings.discountRules,
+        settings.kesToPointsRate,
+      );
+      const now = nowFn();
+      const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+      const quoteId = `QT-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+
+      await deps.store.createQuote({
+        quote_id: quoteId,
+        pos_order_id: posOrderId,
+        regular_total_kes: computed.regularTotalKes,
+        member_total_kes: computed.memberTotalKes,
+        discount_applied_kes: computed.discountAppliedKes,
+        points_required: computed.pointsRequired,
+        created_by: caller.id,
+        expires_at: expiresAt,
+      });
+
+      return json(200, {
+        quote_id: quoteId,
+        member_total_kes: computed.memberTotalKes,
+        points_required: computed.pointsRequired,
+        discount_applied_kes: computed.discountAppliedKes,
+        pin_required_above_points: settings.pinThresholdPoints,
+        expires_at: expiresAt,
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/pos/redeem') {
+      const body = (await req.json()) as {
+        quote_id?: unknown;
+        pos_order_id?: unknown;
+        idempotency_key?: unknown;
+        nfc_tap_payload?: unknown;
+        nfc_sun_payload?: unknown;
+        hardware_uid?: unknown;
+        hardware_ctr?: unknown;
+        member_pin?: unknown;
+      };
+      const quoteId = String(body.quote_id ?? '').trim();
+      const posOrderId = String(body.pos_order_id ?? '').trim();
+      const idempotencyKey = String(body.idempotency_key ?? '').trim();
+      const rawTap = String(body.nfc_tap_payload ?? body.nfc_sun_payload ?? '').trim();
+      const memberPin = body.member_pin !== undefined ? String(body.member_pin).trim() : undefined;
+
+      if (!quoteId || !posOrderId || !idempotencyKey || !rawTap) {
+        return errJson(400, 'BAD_REQUEST', 'quote_id, pos_order_id, idempotency_key, and nfc_tap_payload are required');
+      }
+
+      const quote = await deps.store.getQuote(quoteId);
+      if (!quote) return errJson(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+      if (quote.pos_order_id !== posOrderId) return errJson(400, 'QUOTE_MISMATCH', 'Quote does not match pos_order_id');
+      const now = nowFn();
+      if (now.getTime() > new Date(quote.expires_at).getTime()) {
+        return errJson(400, 'QUOTE_EXPIRED', 'Quote has expired');
+      }
+
+      const hardwareUid =
+        typeof body.hardware_uid === 'string' && body.hardware_uid.trim()
+          ? normalizeCardUid(body.hardware_uid)
+          : undefined;
+      const hardwareCounter =
+        typeof body.hardware_ctr === 'number' && Number.isInteger(body.hardware_ctr)
+          ? body.hardware_ctr
+          : undefined;
+
+      let tap;
+      try {
+        tap = parseNtag21xTapPayload(rawTap, { hardwareUid, hardwareCounter });
+      } catch (err) {
+        return errJson(400, 'INVALID_NFC_PAYLOAD', err instanceof Error ? err.message : 'Invalid tap payload');
+      }
+
+      if (tap.hardwareUid && tap.hardwareUid !== tap.uid) {
+        return errJson(403, 'UID_MISMATCH', 'Card hardware UID does not match NDEF mirror UID');
+      }
+
+      const card = await deps.store.getCardByUid(tap.uid);
+      if (!card) return errJson(404, 'CARD_NOT_FOUND', 'RFID card is not registered');
+      if (card.status !== 'ACTIVE') return errJson(403, 'CARD_REVOKED', 'RFID card has been revoked or frozen');
+
+      const member = await deps.store.getMemberById(card.member_id);
+      if (!member) return errJson(404, 'MEMBER_NOT_FOUND', 'Member profile not found');
+      if (member.status !== 'ACTIVE') return errJson(403, 'WALLET_FROZEN', 'Member wallet is frozen');
+
+      const tokenValid = await verifyCardToken(
+        deps.secrets.hmacMasterKey,
+        card.card_uid,
+        card.key_id,
+        card.member_id,
+        tap.cardToken,
+      );
+      if (!tokenValid) {
+        return errJson(403, 'INVALID_CARD_TOKEN', 'Invalid NTAG 21x card authentication token');
+      }
+
+      // Mandatory 2FA: ALL Member NTAG 21x card transactions require the Member's 4-digit PIN!
+      if (!member.pin_hash) {
+        return errJson(
+          400,
+          'PIN_NOT_SET',
+          'Member has not set a 4-digit transaction PIN yet — set PIN in Members Area or Member Portal first',
+        );
+      }
+      if (member.failed_pin_attempts >= 5) {
+        return errJson(423, 'PIN_LOCKED', 'Member PIN locked after 5 failed attempts — reset in Members Area or Member Portal');
+      }
+      if (!memberPin) {
+        return errJson(
+          400,
+          'PIN_REQUIRED',
+          'Member must enter their 4-digit PIN to authorize this card transaction',
+        );
+      }
+      const pinOk = await verifyMemberPin(memberPin, member.pin_hash);
+      if (!pinOk) {
+        await deps.store.updateMemberProfile(member.member_id, {
+          failed_pin_attempts: member.failed_pin_attempts + 1,
+        });
+        return errJson(403, 'INVALID_PIN', 'Incorrect 4-digit Member PIN');
+      }
+      if (member.failed_pin_attempts > 0) {
+        await deps.store.updateMemberProfile(member.member_id, { failed_pin_attempts: 0 });
+      }
+
+      const receiptRef = `MBR-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      const rpcRes = await deps.store.atomicRedeemNtag21xPoints({
+        idempotencyKey,
+        memberId: member.member_id,
+        cardUid: card.card_uid,
+        newCounter: tap.ctr,
+        pointsCost: quote.points_required,
+        kesEquivalent: Number(quote.member_total_kes),
+        posOrderId,
+        receiptRef,
+      });
+
+      if (!rpcRes.ok) {
+        if (rpcRes.code === 'REPLAY_DETECTED') return errJson(409, 'REPLAY_DETECTED', rpcRes.message || 'Replay detected');
+        if (rpcRes.code === 'CARD_REVOKED' || rpcRes.code === 'WALLET_FROZEN') {
+          return errJson(403, rpcRes.code, rpcRes.message || 'Card or wallet frozen');
+        }
+        return errJson(400, rpcRes.code || 'BAD_REQUEST', rpcRes.message || 'Redemption failed');
+      }
+
+      return json(200, {
+        status: 'APPROVED',
+        receipt_ref: rpcRes.receipt_ref,
+        remaining_points: rpcRes.remaining_points,
+        member_name: rpcRes.member_name,
+        points_deducted: quote.points_required,
+        member_total_kes: Number(quote.member_total_kes),
+        discount_applied_kes: Number(quote.discount_applied_kes),
+        idempotent_replay: rpcRes.idempotent_replay || undefined,
+      });
+    }
+
+    if (method === 'GET' && route === '/v1/members') {
+      const q = url.searchParams.get('search') ?? undefined;
+      const limit = Number(url.searchParams.get('limit') ?? '100');
+      const [settings, rows] = await Promise.all([
+        deps.store.getProgramSettings(),
+        deps.store.listMembers(q, Number.isFinite(limit) ? limit : 100),
+      ]);
+      const items = await Promise.all(
+        rows.map(async (m) => {
+          const cards = await deps.store.listCardsByMember(m.member_id);
+          return {
+            member_id: m.member_id,
+            phone: m.phone,
+            name: m.name,
+            status: m.status,
+            points_balance: m.points_balance,
+            has_pin: Boolean(m.pin_hash),
+            always_require_pin: true,
+            pin_threshold_points: settings.pinThresholdPoints,
+            cards: cards.map((c) => ({
+              card_uid: c.card_uid,
+              chip_type: c.chip_type,
+              status: c.status,
+              last_ctr: c.last_ctr,
+              provisioned_at: c.provisioned_at,
+              revoked_at: c.revoked_at ?? undefined,
+              label: c.label ?? undefined,
+            })),
+          };
+        }),
+      );
+      return json(200, { items });
+    }
+
+    if (method === 'GET' && route === '/v1/members/ledger') {
+      const memberId = String(url.searchParams.get('member_id') ?? '').trim();
+      if (!memberId) return errJson(400, 'BAD_REQUEST', 'member_id query parameter is required');
+      const member = await deps.store.getMemberById(memberId);
+      if (!member) return errJson(404, 'NOT_FOUND', 'Member not found');
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') ?? '50') || 50));
+      const txns = await deps.store.listLedgerByMember(memberId, limit);
+      return json(200, {
+        member_id: member.member_id,
+        points_balance: member.points_balance,
+        items: txns.map((t) => ({
+          txn_id: t.txn_id,
+          timestamp: t.created_at,
+          type: t.type,
+          points_delta: t.points_delta,
+          kes_equivalent: Number(t.kes_equivalent),
+          pos_order_id: t.pos_order_id ?? undefined,
+          mpesa_receipt: t.mpesa_receipt ?? undefined,
+          idempotency_key: t.idempotency_key,
+          notes: t.notes ?? undefined,
+        })),
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/members/pin-reset') {
+      const body = (await req.json()) as { member_id?: string; pin?: string };
+      const memberId = String(body.member_id ?? '').trim();
+      const pin = String(body.pin ?? '').trim();
+      if (!memberId || !/^\d{4}$/.test(pin)) {
+        return errJson(400, 'BAD_REQUEST', 'member_id and a 4-digit numeric PIN are required');
+      }
+      const member = await deps.store.getMemberById(memberId);
+      if (!member) return errJson(404, 'NOT_FOUND', 'Member not found');
+      const pinHash = await hashMemberPin(pin);
+      await deps.store.updateMemberProfile(memberId, {
+        pin_hash: pinHash,
+        always_require_pin: true,
+        failed_pin_attempts: 0,
+      });
+      return json(200, { ok: true });
+    }
+
+    if (method === 'GET' && route === '/v1/members/config') {
+      const settings = await deps.store.getProgramSettings();
+      return json(200, {
+        kes_to_points_rate: settings.kesToPointsRate,
+        pin_threshold_points: 0,
+        require_pin_always: true,
+        default_discount_pct: settings.discountRules.defaultDiscountPct,
+        sku_overrides: settings.discountRules.skuOverrides,
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/members/config') {
+      const body = (await req.json()) as {
+        kes_to_points_rate?: number;
+        default_discount_pct?: number;
+        sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
+      };
+      const current = await deps.store.getProgramSettings();
+      const nextRate =
+        body.kes_to_points_rate !== undefined && Number.isFinite(body.kes_to_points_rate) && body.kes_to_points_rate > 0
+          ? body.kes_to_points_rate
+          : current.kesToPointsRate;
+      const nextPct =
+        body.default_discount_pct !== undefined && Number.isFinite(body.default_discount_pct)
+          ? Math.max(0, Math.min(100, body.default_discount_pct))
+          : current.discountRules.defaultDiscountPct;
+      const updated = await deps.store.updateProgramSettings({
+        kesToPointsRate: nextRate,
+        pinThresholdPoints: 0,
+        discountRules: {
+          defaultDiscountPct: nextPct,
+          skuOverrides: body.sku_overrides ?? current.discountRules.skuOverrides,
+        },
+      });
+      return json(200, {
+        kes_to_points_rate: updated.kesToPointsRate,
+        pin_threshold_points: 0,
+        require_pin_always: true,
+        default_discount_pct: updated.discountRules.defaultDiscountPct,
+        sku_overrides: updated.discountRules.skuOverrides,
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/members/register') {
+      const body = (await req.json()) as { name?: string; phone?: string; initial_pin?: string };
+      const name = String(body.name ?? '').trim();
+      const phone = String(body.phone ?? '').trim();
+      if (!name || !KENYAN_MSISDN_RE.test(phone)) {
+        return errJson(400, 'BAD_REQUEST', 'Valid name and 12-digit Kenyan phone (2547XXXXXXXX) required');
+      }
+      if (await deps.store.getMemberByPhone(phone)) {
+        return errJson(409, 'PHONE_EXISTS', `Member with phone ${phone} already exists`);
+      }
+      const pinHash = body.initial_pin?.trim()
+        ? await hashMemberPin(body.initial_pin.trim())
+        : null;
+      const created = await deps.store.createMemberProfile({ name, phone, pin_hash: pinHash });
+      return json(201, {
+        member_id: created.member_id,
+        name: created.name,
+        phone: created.phone,
+        status: created.status,
+        points_balance: created.points_balance,
+      });
+    }
+
+    if (method === 'GET' && route === '/v1/members/lookup') {
+      const phone = String(url.searchParams.get('phone') ?? '').trim();
+      if (!KENYAN_MSISDN_RE.test(phone)) {
+        return errJson(400, 'BAD_REQUEST', 'phone must be 12-digit Kenyan format (2547XXXXXXXX)');
+      }
+      const member = await deps.store.getMemberByPhone(phone);
+      if (!member) return errJson(404, 'NOT_FOUND', 'No member registered with that phone');
+      const [settings, cards] = await Promise.all([
+        deps.store.getProgramSettings(),
+        deps.store.listCardsByMember(member.member_id),
+      ]);
+      return json(200, {
+        member_id: member.member_id,
+        phone: member.phone,
+        name: member.name,
+        status: member.status,
+        points_balance: member.points_balance,
+        has_pin: Boolean(member.pin_hash),
+        always_require_pin: Boolean(member.always_require_pin),
+        pin_threshold_points: settings.pinThresholdPoints,
+        cards: cards.map((c) => ({
+          card_uid: c.card_uid,
+          chip_type: c.chip_type,
+          status: c.status,
+          last_ctr: c.last_ctr,
+          provisioned_at: c.provisioned_at,
+          revoked_at: c.revoked_at ?? undefined,
+          label: c.label ?? undefined,
+        })),
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/cards/provision') {
+      const body = (await req.json()) as {
+        member_id?: string;
+        card_uid?: string;
+        chip_type?: string;
+        originality_sig_hex?: string;
+        label?: string;
+        lock_config_permanently?: boolean;
+      };
+      const memberId = String(body.member_id ?? '').trim();
+      const cardUid = normalizeCardUid(String(body.card_uid ?? ''));
+      const rawChip = String(body.chip_type ?? 'NTAG215').toUpperCase();
+      if (rawChip !== 'NTAG213' && rawChip !== 'NTAG215' && rawChip !== 'NTAG216') {
+        return errJson(400, 'BAD_REQUEST', 'chip_type must be NTAG213, NTAG215, or NTAG216');
+      }
+      const chipType = rawChip as Ntag21xChipType;
+      const sigHex = validateOriginalitySignatureHex(body.originality_sig_hex);
+
+      const member = await deps.store.getMemberById(memberId);
+      if (!member) return errJson(404, 'NOT_FOUND', 'Member not found');
+      if (member.status !== 'ACTIVE') return errJson(403, 'WALLET_FROZEN', 'Member wallet is frozen');
+
+      const existing = await deps.store.getCardByUid(cardUid);
+      if (existing && existing.status === 'ACTIVE' && existing.member_id !== memberId) {
+        return errJson(409, 'CARD_ALREADY_BOUND', 'Card is already bound to another active member');
+      }
+
+      const keyId = `k-${nowFn().toISOString().slice(0, 10)}-v1`;
+      const cardToken = await deriveCardToken(deps.secrets.hmacMasterKey, cardUid, keyId, memberId);
+      const { pwdHex, packHex } = await deriveCardPassword(deps.secrets.hmacMasterKey, cardUid);
+      const writePlan = buildNtag21xWritePlan({
+        chipType,
+        tapBaseUrl: deps.secrets.tapBaseUrl,
+        cardToken,
+        pwdHex,
+        packHex,
+        expectedUid: cardUid,
+        existingPwdHex: existing ? pwdHex : undefined,
+        lockConfigPermanently: Boolean(body.lock_config_permanently),
+      });
+
+      await deps.store.upsertCard({
+        card_uid: cardUid,
+        member_id: memberId,
+        chip_type: chipType,
+        status: 'ACTIVE',
+        key_id: keyId,
+        last_ctr: existing?.last_ctr ?? 0,
+        originality_sig_hex: sigHex ?? existing?.originality_sig_hex ?? null,
+        label: body.label?.trim() || `${chipType} Member Card`,
+      });
+
+      return json(201, {
+        card_uid: cardUid,
+        member_id: memberId,
+        chip_type: chipType,
+        status: 'ACTIVE',
+        key_id: keyId,
+        write_plan: writePlan,
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/cards/revoke') {
+      const body = (await req.json()) as { card_uid?: string; reason?: string };
+      const cardUid = normalizeCardUid(String(body.card_uid ?? ''));
+      const existing = await deps.store.getCardByUid(cardUid);
+      if (!existing) return errJson(404, 'NOT_FOUND', 'Card not found');
+      await deps.store.revokeCard(cardUid, body.reason?.trim() || 'Revoked at front desk');
+      return json(200, { status: 'REVOKED', card_uid: cardUid });
+    }
+
+    return errJson(404, 'NOT_FOUND', `Unknown route: ${method} ${route}`);
+  } catch (err) {
+    console.error('members-api error:', err);
+    return errJson(500, 'INTERNAL_ERROR', err instanceof Error ? err.message : 'Internal server error');
+  }
+}
+
+/** Edge Function #2: Public Safaricom Daraja M-Pesa STK Push Webhook (`/functions/v1/mpesa-webhook`) */
+export async function handleMpesaWebhookRequest(req: Request, deps: RouterDeps): Promise<Response> {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  try {
+    const url = new URL(req.url);
+    const queryToken = url.searchParams.get('token') ?? '';
+    const pathParts = url.pathname.split('/').filter(Boolean);
+    const tailToken = pathParts[pathParts.length - 1] !== 'mpesa-webhook' ? pathParts[pathParts.length - 1] : '';
+    const presentedToken = queryToken || tailToken;
+
+    if (!deps.secrets.webhookSecretToken || !safeEqualStrings(deps.secrets.webhookSecretToken, presentedToken)) {
+      return errJson(403, 'FORBIDDEN', 'Invalid webhook secret token');
+    }
+
+    let rawBody: unknown;
+    let parsed;
+    try {
+      rawBody = await req.json();
+      parsed = parseDarajaCallbackPayload(rawBody);
+    } catch (err) {
+      return errJson(400, 'BAD_REQUEST', err instanceof Error ? err.message : 'Invalid Daraja callback');
+    }
+
+    // 1. Persist durably in Postgres callback queue (replaces SQS buffer)
+    const queueId = await deps.store.enqueueMpesaCallback(parsed.checkoutRequestId, rawBody);
+
+    // 2. Process immediately via atomic ACID RPC; if transient failure occurs, mark RETRY for 3-min reconciler
+    try {
+      await processDarajaCallbackRecord(deps, rawBody);
+      await deps.store.updateCallbackQueueRow(queueId, { status: 'PROCESSED', attempts: 1, last_error: null });
+    } catch (err) {
+      await deps.store.updateCallbackQueueRow(queueId, {
+        status: 'RETRY',
+        attempts: 1,
+        last_error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return json(200, { ResultCode: 0, ResultDesc: 'Accepted' });
+  } catch (err) {
+    console.error('mpesa-webhook error:', err);
+    return errJson(500, 'INTERNAL_ERROR', 'Failed to process M-Pesa callback');
+  }
+}
+
+/** Edge Function #3: 3-Minute pg_cron Reconciler (`/functions/v1/stk-reconciler`) */
+export async function handleStkReconcilerRequest(req: Request, deps: RouterDeps): Promise<Response> {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  try {
+    const presented = req.headers.get('x-cron-secret') ?? '';
+    if (!deps.secrets.cronSecret || !safeEqualStrings(deps.secrets.cronSecret, presented)) {
+      return errJson(403, 'FORBIDDEN', 'Invalid cron secret');
+    }
+
+    const now = (deps.now ?? (() => new Date()))();
+    let retriedCallbacks = 0;
+
+    // 1. Drain any PENDING/RETRY callbacks from mpesa_callback_queue first
+    const pendingCallbacks = await deps.store.listPendingCallbacks(25);
+    for (const row of pendingCallbacks) {
+      const nextAttempts = row.attempts + 1;
+      try {
+        await processDarajaCallbackRecord(deps, row.raw_payload);
+        await deps.store.updateCallbackQueueRow(row.id, {
+          status: 'PROCESSED',
+          attempts: nextAttempts,
+          last_error: null,
+        });
+        retriedCallbacks += 1;
+      } catch (err) {
+        await deps.store.updateCallbackQueueRow(row.id, {
+          status: nextAttempts >= 5 ? 'DEAD_LETTER' : 'RETRY',
+          attempts: nextAttempts,
+          last_error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // 2. Query stale PENDING STK Push locks older than 3 minutes via Daraja stkpushquery
+    const cutoffIso = new Date(now.getTime() - 3 * 60 * 1000).toISOString();
+    const staleLocks = await deps.store.listStalePendingStkLocks(cutoffIso, 50);
+    const settings = await deps.store.getProgramSettings();
+
+    let credited = 0;
+    let failed = 0;
+    let stillPending = 0;
+
+    for (const lock of staleLocks) {
+      const checkoutId = lock.checkout_request_id || lock.idempotency_key;
+      try {
+        const q = await deps.daraja.queryStkStatus(checkoutId);
+        if (q.ResultCode === '0') {
+          const receipt = q.MpesaReceiptNumber?.trim() || `RECON-${checkoutId}`;
+          const res = await deps.store.atomicCreditMpesaTopUp({
+            memberId: lock.member_id,
+            mpesaReceipt: receipt,
+            checkoutRequestId: checkoutId,
+            amountKes: Number(lock.amount_kes),
+            pointsToCredit: Math.round(Number(lock.amount_kes) * settings.kesToPointsRate),
+          });
+          if (!res.already_processed) credited += 1;
+        } else if (q.ResultCode && q.ResultCode !== '') {
+          await deps.store.markStkLockFailed(checkoutId, q.ResultDesc || `ResultCode=${q.ResultCode}`);
+          failed += 1;
+        } else {
+          const ageMs = now.getTime() - new Date(lock.created_at).getTime();
+          if (ageMs > 15 * 60 * 1000) {
+            await deps.store.markStkLockFailed(checkoutId, 'Expired after 15 minutes with no M-Pesa confirmation');
+            failed += 1;
+          } else {
+            stillPending += 1;
+          }
+        }
+      } catch {
+        stillPending += 1;
+      }
+    }
+
+    return json(200, {
+      checked: staleLocks.length,
+      credited,
+      failed,
+      stillPending,
+      retriedCallbacks,
+    });
+  } catch (err) {
+    console.error('stk-reconciler error:', err);
+    return errJson(500, 'INTERNAL_ERROR', 'STK reconciliation failed');
+  }
+}

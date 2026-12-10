@@ -29,12 +29,15 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
       new MembersApiClient({
         config: {
           enabled: true,
+          provider: cfg.provider,
           awsApiBaseUrl: cfg.apiBaseUrl,
+          supabaseUrl: cfg.supabaseUrl || undefined,
+          supabaseAnonKey: cfg.supabaseAnonKey || undefined,
           allowInsecureLocalApi: cfg.apiBaseUrl.startsWith('http://localhost'),
         },
         getCognitoJwt: () => session.idToken,
       }),
-    [cfg.apiBaseUrl, session.idToken],
+    [cfg.apiBaseUrl, cfg.provider, cfg.supabaseAnonKey, cfg.supabaseUrl, session.idToken],
   );
 
   const [profile, setProfile] = useState<MemberProfileSummary | null>(null);
@@ -69,7 +72,7 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
       if (p.phone) setTopupPhone(p.phone);
       setAlwaysPin(p.always_require_pin);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load wallet from AWS');
+      setError(err instanceof Error ? err.message : 'Could not load wallet from Members Cloud');
     } finally {
       setLoading(false);
     }
@@ -378,21 +381,21 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
           <h2 className="text-base font-bold text-white">NTAG 21x Redemption PIN Protection</h2>
         </div>
         <p className="text-xs text-slate-400 mb-4">
-          Required automatically when redeeming above{' '}
-          <strong className="text-white">{profile?.pin_threshold_points ?? 500} pts</strong>, or on every tap if enabled below.
+          Your <strong>4-digit PIN</strong> is required as 2nd-factor authentication on <strong>every</strong> NTAG 21x card transaction at the POS.
         </p>
         <form onSubmit={handleSavePin} className="flex flex-col sm:flex-row gap-3 items-start sm:items-end">
           <div className="w-full sm:w-48">
             <label className="block text-xs text-slate-400 mb-1">
-              {profile?.has_pin ? 'New 4–6 Digit PIN' : 'Set 4–6 Digit PIN'}
+              {profile?.has_pin ? 'New 4-Digit PIN' : 'Set 4-Digit PIN'}
             </label>
             <input
               type="password"
               inputMode="numeric"
-              pattern="\d{4,6}"
+              pattern="\d{4}"
+              maxLength={4}
               required
               value={newPin}
-              onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
               placeholder="••••"
               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest"
             />

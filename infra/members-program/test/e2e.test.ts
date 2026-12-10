@@ -648,6 +648,7 @@ test('E2E NTAG 21x Provision -> PosLoyaltyAdapter (Feature Flag + MANUAL_BRIDGE 
         idempotency_key: 'idem-ord-556',
         nfc_tap_payload: tap1.ndefUri,
         hardware_uid: tap1.uid,
+        member_pin: '4321',
       },
       caller: { sub: 'waiter-1', groups: ['Waitstaff'] },
     }),

@@ -1,14 +1,22 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDownLeft,
+  ArrowUpRight,
   CheckCircle2,
+  Cloud,
   CreditCard,
+  KeyRound,
   LogOut,
   Nfc,
+  Percent,
   Radio,
+  RefreshCw,
   Search,
+  ShieldCheck,
   ShieldOff,
   Smartphone,
   UserPlus,
+  Users,
   XCircle,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -21,34 +29,62 @@ import {
   getWaitstaffAwsSession,
   loadMembersProgramConfig,
   readNtag21xCard,
+  saveMembersRuntimeConfig,
   signInWaitstaffAws,
   writeNtag21xCard,
+  type MembersBridgeMode,
+  type MembersCloudProvider,
 } from '../lib/membersBridge';
 import type {
+  MemberLedgerEntry,
   MemberProfileSummary,
+  MembersProgramSettingsDto,
   NfcCardReadEvent,
   NfcCardWriteResult,
   Ntag21xChipType,
 } from '@members-program/index';
 
-export default function MembersProgramPage() {
-  const cfg = useMemo(() => loadMembersProgramConfig(), []);
-  const nfcCaps = useMemo(() => detectNfcCapabilities(), []);
+type TabId = 'members' | 'cards' | 'discounts' | 'setup';
 
+export default function MembersProgramPage() {
+  const nfcCaps = useMemo(() => detectNfcCapabilities(), []);
+  const [cfg, setCfg] = useState(() => loadMembersProgramConfig());
   const [awsSession, setAwsSession] = useState(() => getWaitstaffAwsSession());
-  const [awsEmail, setAwsEmail] = useState('');
-  const [awsPassword, setAwsPassword] = useState('');
+  const [activeTab, setActiveTab] = useState<TabId>(() =>
+    loadMembersProgramConfig().enabled ? 'members' : 'setup',
+  );
+
+  // Setup & Cloud Config form state
+  const [setupEnabled, setSetupEnabled] = useState(cfg.enabled);
+  const [setupProvider, setSetupProvider] = useState<MembersCloudProvider>(cfg.provider);
+  const [setupSupaUrl, setSetupSupaUrl] = useState(cfg.supabaseUrl ?? '');
+  const [setupSupaAnon, setSetupSupaAnon] = useState(cfg.supabaseAnonKey ?? '');
+  const [setupAwsApi, setSetupAwsApi] = useState(cfg.provider === 'aws' ? cfg.awsApiBaseUrl : '');
+  const [setupBridge, setSetupBridge] = useState<MembersBridgeMode>(
+    cfg.bridgeMode === 'MANUAL_BRIDGE' && !cfg.enabled ? 'PROGRAMMATIC' : cfg.bridgeMode,
+  );
+
+  // Waitstaff sign-in state
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
   const [signingIn, setSigningIn] = useState(false);
 
-  // Member lookup & registration
-  const [lookupPhone, setLookupPhone] = useState('2547');
-  const [member, setMember] = useState<MemberProfileSummary | null>(null);
+  // Members Directory & Selected Member
+  const [directory, setDirectory] = useState<MemberProfileSummary[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [loadingDirectory, setLoadingDirectory] = useState(false);
+  const [selectedMember, setSelectedMember] = useState<MemberProfileSummary | null>(null);
+  const [memberLedger, setMemberLedger] = useState<MemberLedgerEntry[]>([]);
+  const [loadingLedger, setLoadingLedger] = useState(false);
+
+  // Enrollment (requires mandatory 4-digit 2FA PIN)
   const [regName, setRegName] = useState('');
   const [regPhone, setRegPhone] = useState('2547');
   const [regPin, setRegPin] = useState('');
+  const [resetPinValue, setResetPinValue] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // Smartphone NFC read/write state
+  // NFC Card Provisioning state
   const [scannedCard, setScannedCard] = useState<NfcCardReadEvent | null>(null);
   const [manualUid, setManualUid] = useState('');
   const [chipType, setChipType] = useState<Ntag21xChipType>('NTAG215');
@@ -57,56 +93,156 @@ export default function MembersProgramPage() {
   const [lastWrite, setLastWrite] = useState<NfcCardWriteResult | null>(null);
   const [testRead, setTestRead] = useState<NfcCardReadEvent | null>(null);
 
-  async function handleAwsSignIn(e: React.FormEvent) {
+  // Discount & Points Program Config
+  const [rules, setRules] = useState<MembersProgramSettingsDto | null>(null);
+  const [discountPctInput, setDiscountPctInput] = useState('10');
+  const [pointsRateInput, setPointsRateInput] = useState('1');
+  const [skuOverridesJson, setSkuOverridesJson] = useState('{}');
+  const [savingRules, setSavingRules] = useState(false);
+
+  const loadDirectory = useCallback(async (query?: string) => {
+    if (!getWaitstaffAwsSession() || !loadMembersProgramConfig().enabled) return;
+    setLoadingDirectory(true);
+    try {
+      const client = createMembersApiClient();
+      const res = await client.listMembers(query);
+      setDirectory(res.items);
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not load members directory');
+    } finally {
+      setLoadingDirectory(false);
+    }
+  }, []);
+
+  const loadRules = useCallback(async () => {
+    if (!getWaitstaffAwsSession() || !loadMembersProgramConfig().enabled) return;
+    try {
+      const client = createMembersApiClient();
+      const data = await client.getProgramConfig();
+      setRules(data);
+      setDiscountPctInput(String(data.default_discount_pct));
+      setPointsRateInput(String(data.kes_to_points_rate));
+      setSkuOverridesJson(JSON.stringify(data.sku_overrides ?? {}, null, 2));
+    } catch {
+      // Optional on legacy AWS stacks without /v1/members/config
+    }
+  }, []);
+
+  useEffect(() => {
+    if (awsSession && cfg.enabled) {
+      loadDirectory();
+      loadRules();
+    }
+  }, [awsSession, cfg.enabled, loadDirectory, loadRules]);
+
+  async function selectMember(m: MemberProfileSummary) {
+    setSelectedMember(m);
+    setResetPinValue('');
+    setLoadingLedger(true);
+    try {
+      const client = createMembersApiClient();
+      const ledger = await client.getMemberLedgerAdmin(m.member_id, 50);
+      setMemberLedger(ledger.items);
+    } catch {
+      setMemberLedger([]);
+    } finally {
+      setLoadingLedger(false);
+    }
+  }
+
+  function handleSaveCloudSetup(e: React.FormEvent) {
     e.preventDefault();
+    if (setupEnabled && setupProvider === 'supabase' && (!setupSupaUrl.trim() || !setupSupaAnon.trim())) {
+      toast.error('Enter your 2nd Supabase Project URL and Anon Key before enabling');
+      return;
+    }
+    if (setupEnabled && setupProvider === 'aws' && !setupAwsApi.trim()) {
+      toast.error('Enter your AWS API Gateway HTTPS URL before enabling');
+      return;
+    }
+    saveMembersRuntimeConfig({
+      enabled: setupEnabled,
+      provider: setupProvider,
+      supabaseUrl: setupProvider === 'supabase' ? setupSupaUrl : undefined,
+      supabaseAnonKey: setupProvider === 'supabase' ? setupSupaAnon : undefined,
+      awsApiBaseUrl: setupProvider === 'aws' ? setupAwsApi : undefined,
+      bridgeMode: setupBridge,
+    });
+    const updated = loadMembersProgramConfig();
+    setCfg(updated);
+    toast.success(
+      updated.enabled
+        ? `Members Program ENABLED (${updated.provider === 'supabase' ? '2nd Supabase Project' : 'AWS Serverless'})`
+        : 'Members Program disabled (offline-only mode)',
+    );
+  }
+
+  async function handleStaffSignIn(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cfg.enabled) {
+      toast.error('Save and enable Members Program in Cloud Setup first');
+      return;
+    }
     setSigningIn(true);
     try {
-      const s = await signInWaitstaffAws(awsEmail, awsPassword);
+      const s = await signInWaitstaffAws(staffEmail, staffPassword);
       setAwsSession(s);
-      setAwsPassword('');
-      toast.success('Connected to AWS Members Program');
+      setStaffPassword('');
+      toast.success('Connected to Members Cloud');
+      setActiveTab('members');
     } catch (err: any) {
-      toast.error(err?.message || 'AWS Cognito sign-in failed');
+      toast.error(err?.message || 'Sign-in failed');
     } finally {
       setSigningIn(false);
     }
   }
 
-  async function handleLookupMember(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const client = createMembersApiClient();
-      const m = await client.lookupMemberByPhone(lookupPhone.trim());
-      setMember(m);
-      setLastWrite(null);
-      toast.success(`Loaded ${m.name} (${m.points_balance.toLocaleString()} pts)`);
-    } catch (err: any) {
-      setMember(null);
-      toast.error(err?.message || 'Member not found');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleRegisterMember(e: React.FormEvent) {
     e.preventDefault();
+    if (!/^\d{4}$/.test(regPin.trim())) {
+      toast.error('Member must choose a 4-digit numeric 2FA PIN for card transactions');
+      return;
+    }
     setBusy(true);
     try {
       const client = createMembersApiClient();
       const created = await client.registerMember({
         name: regName.trim(),
         phone: regPhone.trim(),
-        initial_pin: regPin.trim() || undefined,
+        initial_pin: regPin.trim(),
       });
-      setLookupPhone(created.phone);
       const loaded = await client.lookupMemberByPhone(created.phone);
-      setMember(loaded);
       setRegName('');
+      setRegPhone('2547');
       setRegPin('');
-      toast.success(`Registered ${created.name} — ready to provision NTAG 21x card`);
+      toast.success(`Enrolled ${created.name} — ready to provision NTAG 21x card`);
+      await loadDirectory(searchQuery);
+      await selectMember(loaded);
     } catch (err: any) {
-      toast.error(err?.message || 'Could not register member');
+      toast.error(err?.message || 'Could not enroll member');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetPin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedMember) return;
+    if (!/^\d{4}$/.test(resetPinValue.trim())) {
+      toast.error('Enter a 4-digit numeric PIN');
+      return;
+    }
+    setBusy(true);
+    try {
+      const client = createMembersApiClient();
+      await client.resetMemberPin(selectedMember.member_id, resetPinValue.trim());
+      setResetPinValue('');
+      toast.success(`Updated 4-digit 2FA PIN for ${selectedMember.name}`);
+      const fresh = await client.lookupMemberByPhone(selectedMember.phone);
+      setSelectedMember(fresh);
+      await loadDirectory(searchQuery);
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not reset PIN');
     } finally {
       setBusy(false);
     }
@@ -129,8 +265,8 @@ export default function MembersProgramPage() {
   }
 
   async function handleProvisionAndWrite() {
-    if (!member) {
-      toast.error('Look up or register a member first');
+    if (!selectedMember) {
+      toast.error('Select a registered member first');
       return;
     }
     const uid = (scannedCard?.uid || manualUid).trim();
@@ -143,7 +279,7 @@ export default function MembersProgramPage() {
     try {
       const client = createMembersApiClient();
       const provisioned = await client.provisionCard({
-        member_id: member.member_id,
+        member_id: selectedMember.member_id,
         card_uid: uid,
         chip_type: chipType,
         originality_sig_hex: scannedCard?.originalitySigHex,
@@ -153,7 +289,7 @@ export default function MembersProgramPage() {
       if (nfcCaps.supported && nfcCaps.enabled) {
         setBusy(false);
         setNfcBusy('writing');
-        toast('Hold the NTAG 21x card flat against the back of this smartphone to write…', { icon: '📱' });
+        toast('Hold the NTAG 21x card flat against the back of this device to write…', { icon: '📱' });
         const writeRes = await writeNtag21xCard(provisioned.write_plan, { timeoutMs: 45_000 });
         setLastWrite(writeRes);
         toast.success(writeRes.message);
@@ -165,16 +301,16 @@ export default function MembersProgramPage() {
           chipType: provisioned.chip_type,
           verifiedUri: provisioned.write_plan.ndefUri,
           hardwareMirrorLocked: false,
-          message: 'Card bound in DynamoDB. Open SMEazy POS on an NFC Android smartphone to write the card.',
+          message: 'Card bound in cloud database. Open SMEazy POS on an NFC Android smartphone to write the card.',
         });
-        toast.success('Card bound in AWS DynamoDB (use NFC Android phone to write chip)');
+        toast.success('Card bound in database (use an NFC Android terminal to write physical card)');
       }
 
-      // Refresh member card list
-      const refreshed = await client.lookupMemberByPhone(member.phone);
-      setMember(refreshed);
+      const fresh = await client.lookupMemberByPhone(selectedMember.phone);
+      setSelectedMember(fresh);
+      await loadDirectory(searchQuery);
     } catch (err: any) {
-      toast.error(err?.message || 'Provisioning failed');
+      toast.error(err?.message || 'Card provisioning failed');
     } finally {
       setBusy(false);
       setNfcBusy('idle');
@@ -199,11 +335,12 @@ export default function MembersProgramPage() {
     setBusy(true);
     try {
       const client = createMembersApiClient();
-      await client.revokeCard({ card_uid: uid, reason: 'Revoked via SMEazy POS front desk' });
+      await client.revokeCard({ card_uid: uid, reason: 'Revoked from SMEazy POS Members Area' });
       toast.success(`Card ${uid} revoked`);
-      if (member) {
-        setMember(await client.lookupMemberByPhone(member.phone));
+      if (selectedMember) {
+        setSelectedMember(await client.lookupMemberByPhone(selectedMember.phone));
       }
+      await loadDirectory(searchQuery);
     } catch (err: any) {
       toast.error(err?.message || 'Revoke failed');
     } finally {
@@ -211,34 +348,68 @@ export default function MembersProgramPage() {
     }
   }
 
+  async function handleSaveRules(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingRules(true);
+    try {
+      const parsedOverrides = JSON.parse(skuOverridesJson || '{}');
+      const client = createMembersApiClient();
+      const updated = await client.updateProgramConfig({
+        default_discount_pct: Number(discountPctInput),
+        kes_to_points_rate: Number(pointsRateInput),
+        sku_overrides: parsedOverrides,
+      });
+      setRules(updated);
+      toast.success(`Saved Member rules (${updated.default_discount_pct}% discount, 1 KES = ${updated.kes_to_points_rate} pt)`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not save discount rules');
+    } finally {
+      setSavingRules(false);
+    }
+  }
+
+  const tabs: Array<{ id: TabId; label: string; icon: any }> = [
+    { id: 'members', label: 'Members Directory', icon: Users },
+    { id: 'cards', label: 'NFC Card Provisioner', icon: CreditCard },
+    { id: 'discounts', label: 'Discounts & 2FA', icon: Percent },
+    { id: 'setup', label: 'Cloud Setup', icon: Cloud },
+  ];
+
   return (
     <Layout>
-      <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-6">
+      <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-5">
+        {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-              <Nfc className="w-6 h-6 text-indigo-400" /> Members &amp; Smartphone NFC Cards
+              <Nfc className="w-6 h-6 text-indigo-400" /> Members Area
             </h1>
             <p className="text-xs text-slate-400 mt-1">
-              Datastream 2 (AWS Serverless · NTAG 213/215/216) · Bridge Mode:{' '}
-              <span className="font-mono text-indigo-300">{cfg.bridgeMode}</span>
+              Cashiers &amp; Management ·{' '}
+              {cfg.enabled ? (
+                <span className="text-emerald-400 font-semibold">
+                  Active ({cfg.provider === 'supabase' ? '2nd Supabase Project' : 'AWS Serverless'} · {cfg.bridgeMode})
+                </span>
+              ) : (
+                <span className="text-amber-400 font-semibold">Inactive — configure in Cloud Setup to enable</span>
+              )}
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 ${
                 nfcCaps.supported && nfcCaps.enabled
                   ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
-                  : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                  : 'bg-slate-800 text-slate-300 border border-slate-700'
               }`}
             >
               <Smartphone className="w-3.5 h-3.5" />
               {nfcCaps.driver === 'android-tauri'
-                ? 'Android Native NFC (Read + Hardware Write/Lock)'
+                ? 'Android NFC Ready (Read + Write/Lock)'
                 : nfcCaps.driver === 'web-nfc'
-                  ? 'Web NFC (Read + NDEF Write)'
-                  : 'No Built-in NFC (Desktop Mode)'}
+                  ? 'Web NFC Ready'
+                  : 'Desktop Terminal (No NFC Antenna)'}
             </span>
             {awsSession && (
               <button
@@ -246,93 +417,247 @@ export default function MembersProgramPage() {
                 onClick={() => {
                   clearWaitstaffAwsSession();
                   setAwsSession(null);
-                  setMember(null);
+                  setDirectory([]);
+                  setSelectedMember(null);
                 }}
                 className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs inline-flex items-center gap-1.5"
               >
-                <LogOut className="w-3.5 h-3.5" /> Disconnect AWS
+                <LogOut className="w-3.5 h-3.5" /> Sign Out ({awsSession.email})
               </button>
             )}
           </div>
         </div>
 
-        {!awsSession ? (
-          <form
-            onSubmit={handleAwsSignIn}
-            className="max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4"
-          >
-            <div>
-              <h2 className="text-base font-bold text-white">Connect Waitstaff AWS Account</h2>
-              <p className="text-xs text-slate-400 mt-1">
-                Sign in with your Cognito <code className="font-mono">Waitstaff</code> account to register members and provision NTAG 21x cards.
-              </p>
-            </div>
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Cognito Waitstaff Email</label>
-              <input
-                type="email"
-                required
-                value={awsEmail}
-                onChange={(e) => setAwsEmail(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Password</label>
-              <input
-                type="password"
-                required
-                value={awsPassword}
-                onChange={(e) => setAwsPassword(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
-              />
-            </div>
+        {/* Mandatory 2FA Security Banner */}
+        <div className="p-3.5 rounded-xl bg-indigo-950/50 border border-indigo-700/40 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-200">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-indigo-400 shrink-0" />
+            <span>
+              <strong>2-Factor Card Security Active:</strong> Waitstaff tap the Member&apos;s NTAG 21x card on the open order tab, and the Member enters their <strong>4-digit PIN</strong> on the POS terminal to authorize every bill settlement.
+            </span>
+          </div>
+          {rules && (
+            <span className="font-mono font-bold text-emerald-300">
+              Member Discount: {rules.default_discount_pct}%
+            </span>
+          )}
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="flex flex-wrap gap-1.5 bg-slate-900 p-1.5 rounded-xl border border-slate-800">
+          {tabs.map(({ id, label, icon: Icon }) => (
             <button
-              type="submit"
-              disabled={signingIn}
-              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold"
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`flex-1 min-w-[140px] flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                activeTab === id
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
+              }`}
             >
-              {signingIn ? 'Signing in…' : 'Sign In to Members Cloud'}
+              <Icon className="w-4 h-4" />
+              {label}
             </button>
-          </form>
-        ) : (
+          ))}
+        </div>
+
+        {/* TAB 4: CLOUD SETUP & ACTIVATION (Accessible even before enabling!) */}
+        {activeTab === 'setup' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Left Column: Lookup / Register Member */}
-            <div className="space-y-6">
-              <form
-                onSubmit={handleLookupMember}
-                className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3"
-              >
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Search className="w-4 h-4 text-indigo-400" /> Lookup Existing Member
+            <form
+              onSubmit={handleSaveCloudSetup}
+              className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+            >
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Cloud className="w-5 h-5 text-indigo-400" /> Datastream 2 — Cloud Configuration
                 </h2>
-                <div className="flex gap-2">
+                <p className="text-xs text-slate-400 mt-1">
+                  Connect a dedicated <strong>2nd Free-Tier Supabase project</strong> (recommended, \$0/mo) or AWS Serverless stack. Your existing POS Supabase sync (Datastream 1) remains completely separate.
+                </p>
+              </div>
+
+              <label className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950 border border-slate-800 cursor-pointer">
+                <div>
+                  <p className="text-sm font-bold text-white">Enable Members Program on this Terminal</p>
+                  <p className="text-xs text-slate-400">Shows &ldquo;Pay with Member Points (NFC)&rdquo; in POS Checkout</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={setupEnabled}
+                  onChange={(e) => setSetupEnabled(e.target.checked)}
+                  className="w-5 h-5 accent-indigo-600"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSetupProvider('supabase')}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-bold border ${
+                    setupProvider === 'supabase'
+                      ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  2nd Free-Tier Supabase (Recommended)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupProvider('aws')}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-bold border ${
+                    setupProvider === 'aws'
+                      ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  AWS Serverless (SAM)
+                </button>
+              </div>
+
+              {setupProvider === 'supabase' ? (
+                <>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">2nd Supabase Project URL</label>
+                    <input
+                      type="url"
+                      value={setupSupaUrl}
+                      onChange={(e) => setSetupSupaUrl(e.target.value)}
+                      placeholder="https://xxxxxxxxxxxx.supabase.co"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">2nd Supabase Publishable / Anon Key</label>
+                    <input
+                      type="password"
+                      value={setupSupaAnon}
+                      onChange={(e) => setSetupSupaAnon(e.target.value)}
+                      placeholder="eyJhbGciOiJIUzI1NiIs..."
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">AWS API Gateway Base URL</label>
                   <input
-                    type="tel"
-                    required
-                    value={lookupPhone}
-                    onChange={(e) => setLookupPhone(e.target.value)}
-                    placeholder="254712345678"
-                    className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono"
+                    type="url"
+                    value={setupAwsApi}
+                    onChange={(e) => setSetupAwsApi(e.target.value)}
+                    placeholder="https://xxxxxxxx.execute-api.eu-west-1.amazonaws.com"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                   />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">POS Order Settlement Mode</label>
+                <select
+                  value={setupBridge}
+                  onChange={(e) => setSetupBridge(e.target.value as MembersBridgeMode)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                >
+                  <option value="PROGRAMMATIC">Automatic POS Settlement (Recommended — applies discount &amp; closes bill)</option>
+                  <option value="MANUAL_BRIDGE">Manual Bridge (displays receipt ref for manual closure)</option>
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold"
+              >
+                Save Cloud Configuration
+              </button>
+            </form>
+
+            {/* Waitstaff Cloud Auth Card */}
+            <form
+              onSubmit={handleStaffSignIn}
+              className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 h-fit"
+            >
+              <div>
+                <h2 className="text-base font-bold text-white">Sign In Waitstaff Cloud Account</h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Sign in once per shift with a {cfg.provider === 'supabase' ? 'Members Supabase' : 'Cognito'} account granted the <code className="font-mono">waitstaff</code> role to manage members, provision NTAG 21x cards, and settle POS bills.
+                </p>
+              </div>
+              {awsSession ? (
+                <div className="p-4 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200 space-y-1">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Signed in as {awsSession.email}
+                  </p>
+                  <p>Provider: {awsSession.provider.toUpperCase()}</p>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Waitstaff Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={staffEmail}
+                      onChange={(e) => setStaffEmail(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Password</label>
+                    <input
+                      type="password"
+                      required
+                      value={staffPassword}
+                      onChange={(e) => setStaffPassword(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                    />
+                  </div>
                   <button
                     type="submit"
-                    disabled={busy}
-                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold"
+                    disabled={signingIn || !cfg.enabled}
+                    className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-sm font-bold"
                   >
-                    Find
+                    {signingIn ? 'Signing in…' : 'Sign In to Members Cloud'}
                   </button>
-                </div>
-              </form>
+                </>
+              )}
+            </form>
+          </div>
+        )}
 
+        {/* Guard prompt for non-setup tabs when disconnected */}
+        {activeTab !== 'setup' && (!cfg.enabled || !awsSession) && (
+          <div className="bg-slate-900 border border-amber-600/40 rounded-2xl p-6 text-center space-y-3">
+            <p className="text-white font-bold text-base">
+              {!cfg.enabled ? 'Members Program is Not Enabled Yet' : 'Sign In to Members Cloud to Continue'}
+            </p>
+            <p className="text-xs text-slate-400 max-w-md mx-auto">
+              Configure your 2nd Free-Tier Supabase project (or AWS endpoint) and sign in with your Waitstaff cloud credentials in the <strong>Cloud Setup</strong> tab.
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveTab('setup')}
+              className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold"
+            >
+              Open Cloud Setup
+            </button>
+          </div>
+        )}
+
+        {/* TAB 1: MEMBERS DIRECTORY & ENROLLMENT */}
+        {activeTab === 'members' && cfg.enabled && awsSession && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Left: Directory + Enroll */}
+            <div className="lg:col-span-7 space-y-5">
+              {/* Enroll New Member with Mandatory 4-Digit 2FA PIN */}
               <form
                 onSubmit={handleRegisterMember}
                 className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3"
               >
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <UserPlus className="w-4 h-4 text-emerald-400" /> Enroll New Member
+                  <UserPlus className="w-4 h-4 text-emerald-400" /> Enroll New Member (Mandatory 4-Digit 2FA PIN)
                 </h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <input
                     type="text"
                     required
@@ -349,205 +674,469 @@ export default function MembersProgramPage() {
                     placeholder="2547XXXXXXXX"
                     className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono"
                   />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    required
+                    pattern="\d{4}"
+                    maxLength={4}
+                    value={regPin}
+                    onChange={(e) => setRegPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="4-Digit PIN"
+                    className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest"
+                  />
                 </div>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  value={regPin}
-                  onChange={(e) => setRegPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="Optional 4–6 digit redemption PIN"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono"
-                />
                 <button
                   type="submit"
                   disabled={busy}
                   className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
                 >
-                  Register Member
+                  {busy ? 'Enrolling…' : 'Enroll Member'}
                 </button>
               </form>
 
-              {member && (
-                <div className="bg-slate-900 border border-indigo-500/40 rounded-2xl p-5 space-y-3">
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <p className="text-base font-bold text-white">{member.name}</p>
-                      <p className="text-xs font-mono text-slate-400">{member.phone}</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-lg font-black text-indigo-300">
-                        {member.points_balance.toLocaleString()} pts
-                      </p>
-                      <span className="text-[11px] text-slate-400">{member.status}</span>
-                    </div>
+              {/* Searchable Directory */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-white">Registered Members ({directory.length})</h2>
+                  <button
+                    type="button"
+                    onClick={() => loadDirectory(searchQuery)}
+                    disabled={loadingDirectory}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingDirectory ? 'animate-spin' : ''}`} /> Refresh
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    loadDirectory(searchQuery);
+                  }}
+                  className="flex gap-2"
+                >
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search by member name or 2547 phone…"
+                      className="w-full pl-9 pr-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                    />
                   </div>
-                  <div className="space-y-2 pt-2 border-t border-slate-800">
-                    <p className="text-xs font-semibold text-slate-300">Bound NTAG 21x Cards</p>
-                    {member.cards.length === 0 ? (
-                      <p className="text-xs text-slate-500">No cards provisioned yet.</p>
-                    ) : (
-                      member.cards.map((c) => (
-                        <div
-                          key={c.card_uid}
-                          className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-slate-800"
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold"
+                  >
+                    Search
+                  </button>
+                </form>
+
+                {directory.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-6 text-center">No members found.</p>
+                ) : (
+                  <div className="divide-y divide-slate-800 max-h-[420px] overflow-y-auto">
+                    {directory.map((m) => {
+                      const activeCount = m.cards.filter((c) => c.status === 'ACTIVE').length;
+                      const isSel = selectedMember?.member_id === m.member_id;
+                      return (
+                        <button
+                          key={m.member_id}
+                          type="button"
+                          onClick={() => selectMember(m)}
+                          className={`w-full text-left py-3 px-3 rounded-lg flex items-center justify-between gap-3 transition-colors ${
+                            isSel ? 'bg-indigo-950/70 border border-indigo-600/50' : 'hover:bg-slate-800/60'
+                          }`}
                         >
-                          <div>
-                            <p className="text-xs font-semibold text-white">
-                              {c.label || c.chip_type} ({c.chip_type})
-                            </p>
-                            <p className="text-[11px] font-mono text-slate-400">
-                              {c.card_uid} · Ctr #{c.last_ctr} · {c.status}
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-white truncate">{m.name}</p>
+                            <p className="text-xs font-mono text-slate-400">
+                              {m.phone} · {activeCount} active card(s) ·{' '}
+                              {m.has_pin ? (
+                                <span className="text-emerald-400">PIN Set</span>
+                              ) : (
+                                <span className="text-amber-400">PIN Missing</span>
+                              )}
                             </p>
                           </div>
-                          {c.status === 'ACTIVE' && (
-                            <button
-                              type="button"
-                              onClick={() => handleRevokeCard(c.card_uid)}
-                              className="px-2.5 py-1 rounded bg-rose-950 hover:bg-rose-900 text-rose-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                          <div className="text-right shrink-0">
+                            <p className="text-sm font-black text-indigo-300">
+                              {m.points_balance.toLocaleString()} pts
+                            </p>
+                            <span
+                              className={`text-[10px] font-bold ${
+                                m.status === 'ACTIVE' ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
                             >
-                              <ShieldOff className="w-3 h-3" /> Revoke
-                            </button>
-                          )}
-                        </div>
-                      ))
+                              {m.status}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right: Selected Member Detail, PIN Reset, Cards & Ledger */}
+            <div className="lg:col-span-5 space-y-5">
+              {!selectedMember ? (
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-400">
+                  Select a member from the directory to view their wallet balance, provision or revoke NTAG 21x cards, reset their 4-digit PIN, or inspect their ledger.
+                </div>
+              ) : (
+                <>
+                  <div className="bg-slate-900 border border-indigo-500/40 rounded-2xl p-5 space-y-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="text-lg font-bold text-white">{selectedMember.name}</h3>
+                        <p className="text-xs font-mono text-slate-400">{selectedMember.phone}</p>
+                      </div>
+                      <div className="text-right">
+                        <p className="text-xl font-black text-indigo-300">
+                          {selectedMember.points_balance.toLocaleString()} pts
+                        </p>
+                        <span className="text-[11px] text-emerald-400 font-semibold">
+                          {selectedMember.status}
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('cards')}
+                      className="w-full py-2.5 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/50 text-sky-200 text-xs font-bold inline-flex items-center justify-center gap-2"
+                    >
+                      <CreditCard className="w-4 h-4" /> Provision NTAG 21x Card for {selectedMember.name}
+                    </button>
+
+                    {/* Reset 4-Digit 2FA PIN */}
+                    <form onSubmit={handleResetPin} className="pt-3 border-t border-slate-800 space-y-2">
+                      <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+                        {selectedMember.has_pin ? 'Reset 4-Digit 2FA PIN' : 'Set Mandatory 4-Digit 2FA PIN'}
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          pattern="\d{4}"
+                          maxLength={4}
+                          required
+                          value={resetPinValue}
+                          onChange={(e) => setResetPinValue(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                          placeholder="••••"
+                          className="w-32 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest text-center"
+                        />
+                        <button
+                          type="submit"
+                          disabled={busy || resetPinValue.length !== 4}
+                          className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-bold"
+                        >
+                          Save PIN
+                        </button>
+                      </div>
+                    </form>
+
+                    {/* Bound Cards */}
+                    <div className="pt-3 border-t border-slate-800 space-y-2">
+                      <p className="text-xs font-semibold text-slate-300">Linked NTAG 21x Cards</p>
+                      {selectedMember.cards.length === 0 ? (
+                        <p className="text-xs text-slate-500">No RFID cards provisioned yet.</p>
+                      ) : (
+                        selectedMember.cards.map((c) => (
+                          <div
+                            key={c.card_uid}
+                            className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-slate-800"
+                          >
+                            <div>
+                              <p className="text-xs font-semibold text-white">
+                                {c.label || c.chip_type} ({c.chip_type})
+                              </p>
+                              <p className="text-[11px] font-mono text-slate-400">
+                                {c.card_uid} · Ctr #{c.last_ctr} · {c.status}
+                              </p>
+                            </div>
+                            {c.status === 'ACTIVE' && (
+                              <button
+                                type="button"
+                                onClick={() => handleRevokeCard(c.card_uid)}
+                                className="px-2.5 py-1 rounded bg-rose-950 hover:bg-rose-900 text-rose-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                              >
+                                <ShieldOff className="w-3 h-3" /> Revoke
+                              </button>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Immutable Member Ledger */}
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                      Recent Points Ledger
+                    </h4>
+                    {loadingLedger ? (
+                      <p className="text-xs text-slate-400">Loading ledger…</p>
+                    ) : memberLedger.length === 0 ? (
+                      <p className="text-xs text-slate-500">No transactions yet.</p>
+                    ) : (
+                      <div className="divide-y divide-slate-800 max-h-64 overflow-y-auto">
+                        {memberLedger.map((tx) => {
+                          const pos = tx.points_delta >= 0;
+                          return (
+                            <div key={tx.txn_id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {pos ? (
+                                  <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                ) : (
+                                  <ArrowUpRight className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                )}
+                                <div className="min-w-0">
+                                  <p className="text-white font-medium truncate">
+                                    {tx.type} {tx.mpesa_receipt || tx.pos_order_id || ''}
+                                  </p>
+                                  <p className="text-[11px] text-slate-400">
+                                    {new Date(tx.timestamp).toLocaleString()}
+                                  </p>
+                                </div>
+                              </div>
+                              <span className={`font-bold shrink-0 ${pos ? 'text-emerald-400' : 'text-rose-300'}`}>
+                                {pos ? '+' : ''}
+                                {tx.points_delta} pts
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: SMARTPHONE NFC CARD PROVISIONER */}
+        {activeTab === 'cards' && cfg.enabled && awsSession && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-sky-400" /> Provision NTAG 213/215/216 Card
+                </h2>
+                {nfcBusy !== 'idle' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelNfcOperation();
+                      setNfcBusy('idle');
+                    }}
+                    className="text-xs text-rose-300 underline inline-flex items-center gap-1"
+                  >
+                    <XCircle className="w-3.5 h-3.5" /> Cancel NFC
+                  </button>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Assign Card to Member</label>
+                <select
+                  value={selectedMember?.member_id ?? ''}
+                  onChange={(e) => {
+                    const found = directory.find((m) => m.member_id === e.target.value) ?? null;
+                    if (found) selectMember(found);
+                  }}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                >
+                  <option value="">— Select registered member —</option>
+                  {directory.map((m) => (
+                    <option key={m.member_id} value={m.member_id}>
+                      {m.name} ({m.phone}) — {m.points_balance} pts
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {nfcCaps.supported && nfcCaps.enabled && (
+                <button
+                  type="button"
+                  onClick={handleScanBlankCard}
+                  disabled={nfcBusy !== 'idle'}
+                  className="w-full py-3.5 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border-2 border-dashed border-sky-400 text-sky-200 font-bold text-xs flex items-center justify-center gap-2"
+                >
+                  <Radio className={`w-4 h-4 ${nfcBusy === 'reading' ? 'animate-ping' : ''}`} />
+                  {nfcBusy === 'reading'
+                    ? 'Hold blank NTAG 21x card against phone…'
+                    : 'Step 1: Tap Blank NTAG 21x Card to Read UID & Chip'}
+                </button>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Card 7-Byte UID</label>
+                  <input
+                    type="text"
+                    value={manualUid}
+                    onChange={(e) => setManualUid(e.target.value.toUpperCase())}
+                    placeholder="04A1B2C3D4E5F6"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">NTAG 21x Variant</label>
+                  <select
+                    value={chipType}
+                    onChange={(e) => setChipType(e.target.value as Ntag21xChipType)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                  >
+                    <option value="NTAG213">NTAG 213 (144 bytes)</option>
+                    <option value="NTAG215">NTAG 215 (504 bytes)</option>
+                    <option value="NTAG216">NTAG 216 (888 bytes)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Card Label</label>
+                <input
+                  type="text"
+                  value={cardLabel}
+                  onChange={(e) => setCardLabel(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleProvisionAndWrite}
+                disabled={!selectedMember || !manualUid.trim() || busy || nfcBusy !== 'idle'}
+                className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-bold"
+              >
+                {nfcBusy === 'writing'
+                  ? 'Hold Card Flat Against Device — Writing & Locking…'
+                  : busy
+                    ? 'Registering in Cloud…'
+                    : 'Step 2: Bind to Member & Write Card via Built-In NFC'}
+              </button>
+
+              {lastWrite && (
+                <div className="p-3.5 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200 space-y-1">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" /> {lastWrite.message}
+                  </p>
+                  <p className="font-mono text-[11px]">
+                    UID: {lastWrite.uid} · Chip: {lastWrite.chipType} · Hardware Lock:{' '}
+                    {lastWrite.hardwareMirrorLocked ? 'ACTIVE' : 'NDEF Only'}
+                  </p>
                 </div>
               )}
             </div>
 
-            {/* Right Column: Built-In Smartphone NFC Provisioner & Card Reader */}
-            <div className="space-y-6">
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                    <CreditCard className="w-4 h-4 text-sky-400" /> Smartphone NTAG 21x Card Provisioner
-                  </h2>
-                  {nfcBusy !== 'idle' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        cancelNfcOperation();
-                        setNfcBusy('idle');
-                      }}
-                      className="text-xs text-rose-300 underline inline-flex items-center gap-1"
-                    >
-                      <XCircle className="w-3.5 h-3.5" /> Cancel NFC
-                    </button>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 h-fit">
+              <h2 className="text-sm font-bold text-white">Test Read Any NTAG 21x Card</h2>
+              <p className="text-xs text-slate-400">
+                Verify a newly provisioned card before handing it to the member — confirms live 7-byte UID, incrementing 24-bit counter, and NDEF mirror.
+              </p>
+              <button
+                type="button"
+                onClick={handleTestReadCard}
+                disabled={!nfcCaps.supported || !nfcCaps.enabled || nfcBusy !== 'idle'}
+                className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white text-xs font-semibold"
+              >
+                Tap Card to Inspect Counter &amp; NDEF Mirror
+              </button>
+              {testRead && (
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono space-y-1 text-slate-300">
+                  <div>UID: {testRead.uid} ({testRead.chipType || 'NTAG 21x'})</div>
+                  <div>Hardware Counter: {testRead.hardwareCounter ?? 'N/A'}</div>
+                  <div className="break-all">NDEF URI: {testRead.ndefUri || '(blank)'}</div>
+                  {testRead.parsedTap && (
+                    <div className="text-emerald-400">
+                      Parsed Mirror OK · Ctr #{testRead.parsedTap.ctr} · Token {testRead.parsedTap.cardToken.slice(0, 10)}…
+                    </div>
                   )}
                 </div>
-
-                <p className="text-xs text-slate-400">
-                  Use this smartphone&apos;s built-in NFC antenna to read a blank NTAG 213/215/216 card, register it in AWS DynamoDB, and write the hardware UID+Counter mirror &amp; 32-bit PWD lock — no ACR122U required.
-                </p>
-
-                {nfcCaps.supported && nfcCaps.enabled && (
-                  <button
-                    type="button"
-                    onClick={handleScanBlankCard}
-                    disabled={nfcBusy !== 'idle'}
-                    className="w-full py-3.5 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border-2 border-dashed border-sky-400 text-sky-200 font-bold text-xs flex items-center justify-center gap-2"
-                  >
-                    <Radio className={`w-4 h-4 ${nfcBusy === 'reading' ? 'animate-ping' : ''}`} />
-                    {nfcBusy === 'reading'
-                      ? 'Hold NTAG 21x card against back of phone…'
-                      : 'Step 1: Tap Blank NTAG 21x Card to Read UID & Chip'}
-                  </button>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Card 7-Byte UID</label>
-                    <input
-                      type="text"
-                      value={manualUid}
-                      onChange={(e) => setManualUid(e.target.value.toUpperCase())}
-                      placeholder="04A1B2C3D4E5F6"
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">NTAG 21x Chip</label>
-                    <select
-                      value={chipType}
-                      onChange={(e) => setChipType(e.target.value as Ntag21xChipType)}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
-                    >
-                      <option value="NTAG213">NTAG 213 (144 bytes)</option>
-                      <option value="NTAG215">NTAG 215 (504 bytes)</option>
-                      <option value="NTAG216">NTAG 216 (888 bytes)</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Card Label</label>
-                  <input
-                    type="text"
-                    value={cardLabel}
-                    onChange={(e) => setCardLabel(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
-                  />
-                </div>
-
-                {scannedCard?.originalitySigHex && (
-                  <p className="text-[11px] font-mono text-emerald-300 truncate">
-                    NXP ECC Signature captured: {scannedCard.originalitySigHex.slice(0, 24)}…
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  onClick={handleProvisionAndWrite}
-                  disabled={!member || !manualUid.trim() || busy || nfcBusy !== 'idle'}
-                  className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-bold"
-                >
-                  {nfcBusy === 'writing'
-                    ? 'Hold Card Flat on Smartphone — Writing & Locking…'
-                    : busy
-                      ? 'Provisioning in AWS…'
-                      : 'Step 2: Bind to Member & Write Card via Smartphone NFC'}
-                </button>
-
-                {lastWrite && (
-                  <div className="p-3.5 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200 space-y-1">
-                    <p className="font-bold flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400" /> {lastWrite.message}
-                    </p>
-                    <p className="font-mono text-[11px]">
-                      UID: {lastWrite.uid} · Chip: {lastWrite.chipType} · Hardware Lock:{' '}
-                      {lastWrite.hardwareMirrorLocked ? 'ACTIVE' : 'Web NFC NDEF Only'}
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              {/* Quick Card Diagnostic Reader */}
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
-                <h2 className="text-sm font-bold text-white">Test Read Any NTAG 21x Card</h2>
-                <button
-                  type="button"
-                  onClick={handleTestReadCard}
-                  disabled={!nfcCaps.supported || !nfcCaps.enabled || nfcBusy !== 'idle'}
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white text-xs font-semibold"
-                >
-                  Tap Card to Inspect Counter &amp; NDEF Mirror
-                </button>
-                {testRead && (
-                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono space-y-1 text-slate-300">
-                    <div>UID: {testRead.uid} ({testRead.chipType || 'Unknown chip'})</div>
-                    <div>Hardware Counter: {testRead.hardwareCounter ?? 'N/A'}</div>
-                    <div className="break-all">NDEF URI: {testRead.ndefUri || '(blank)'}</div>
-                    {testRead.parsedTap && (
-                      <div className="text-emerald-400">
-                        Parsed Mirror OK · Ctr #{testRead.parsedTap.ctr} · Token {testRead.parsedTap.cardToken.slice(0, 8)}…
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              )}
             </div>
           </div>
+        )}
+
+        {/* TAB 3: DISCOUNT & POINTS RULES */}
+        {activeTab === 'discounts' && cfg.enabled && awsSession && (
+          <form
+            onSubmit={handleSaveRules}
+            className="max-w-xl bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"
+          >
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Percent className="w-5 h-5 text-emerald-400" /> Member Discount Rates &amp; Points Conversion
+              </h2>
+              <p className="text-xs text-slate-400 mt-1">
+                Registered Members automatically receive these discounted rates whenever settling a POS order with purchased points.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Default Member Discount (%)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  required
+                  value={discountPctInput}
+                  onChange={(e) => setDiscountPctInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Points per 1 KES (Exchange Rate)</label>
+                <input
+                  type="number"
+                  min={0.01}
+                  step="0.01"
+                  required
+                  value={pointsRateInput}
+                  onChange={(e) => setPointsRateInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-bold"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Optional Per-SKU Member Price / Discount Overrides (JSON)
+              </label>
+              <textarea
+                rows={5}
+                value={skuOverridesJson}
+                onChange={(e) => setSkuOverridesJson(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                placeholder='{"TUSKER-500": {"memberPriceKes": 250}}'
+              />
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>
+                <strong>2FA Policy:</strong> Mandatory <strong>4-digit Member PIN</strong> is enforced on 100% of Member card redemptions (threshold = 0 pts).
+              </span>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingRules}
+              className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold"
+            >
+              {savingRules ? 'Saving…' : 'Save Discount & Points Rules'}
+            </button>
+          </form>
         )}
       </div>
     </Layout>

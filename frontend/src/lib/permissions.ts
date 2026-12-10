@@ -36,6 +36,7 @@ export type Capability =
   | 'settings'            // Business settings (clock, VAT, Supabase, receipts)
   | 'accommodation'       // Room status board
   | 'customers'           // Customer directory + tab settlement
+  | 'members'             // Members' Loyalty & RFID Points Wallet Area (Cashiers and up)
   | 'orders'              // Orders history, detail, receipt reprint
   | 'refund_request'      // Cashier & up (except Executives): request refunds / reversals
   | 'refund_approve'      // Admin & Owner only: authorize / reject refund requests
@@ -44,13 +45,13 @@ const ROLE_CAPS: Record<string, Capability[]> = {
   entrepreneur: [
     'executive_dashboard',
     'dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics',
-    'staff','registers','logs','settings','accommodation','customers','orders',
+    'staff','registers','logs','settings','accommodation','customers','members','orders',
     'refund_request','refund_approve',
   ],
   admin_staff: [
     // All operational & management views, EXCLUDING executive_dashboard
     'dashboard','pos','kitchen','inventory','inventory_edit','analytics','staff_analytics',
-    'staff','registers','logs','settings','accommodation','customers','orders',
+    'staff','registers','logs','settings','accommodation','customers','members','orders',
     'refund_request','refund_approve',
   ],
   executive_staff: [
@@ -59,7 +60,7 @@ const ROLE_CAPS: Record<string, Capability[]> = {
   ],
   cashier: [
     'dashboard','pos','kitchen','analytics','staff_analytics','inventory','inventory_edit',
-    'registers','staff','logs','settings','accommodation','customers','orders',
+    'registers','staff','logs','settings','accommodation','customers','members','orders',
     'refund_request',
   ],
   storekeeper:       ['dashboard','inventory','inventory_edit','accommodation'],

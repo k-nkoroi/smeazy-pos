@@ -1,6 +1,16 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v3.2.0)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v3.2.1)
 
 A modular, production-grade point-of-sale platform built for hospitality businesses (bars, restaurants, pools, accommodation). **Fully offline-first**: the Rust binary embeds SQLite and auto-creates the database on first run — no Docker, no PostgreSQL, no network required. Ships as a native Windows & Android app via Tauri 2, with LAN Network Pairing and full Supabase Cloud database sync.
+
+## What's new in 3.2.1
+
+**Standalone 2nd Free-Tier Supabase Backend for Members Program (No AWS Account Required).** Added `supabase-members/` with 100% functional parity on a second free-tier Supabase project (completely isolated from Project 1's 34-table POS sync, with AWS Serverless in `infra/members-program/` kept as an optional fallback):
+- **PostgreSQL ACID RPCs + Strict RLS (`supabase-members/schema.sql`):** `atomic_credit_mpesa_topup` and `atomic_redeem_ntag21x_points` lock wallet & NTAG 21x card rows (`FOR UPDATE`), enforce unique idempotency keys and `last_ctr < new_ctr` anti-replay protection atomically, and prevent direct client balance edits.
+- **3 Supabase Edge Functions (`members-api`, `mpesa-webhook`, `stk-reconciler`):** Serve the exact `/v1/...` contracts using Supabase Auth (`waitstaff` / `member` roles), durable Postgres `mpesa_callback_queue`, and a 3-minute `pg_cron` Daraja STK reconciler (which also prevents Supabase Free Tier's 7-day inactivity pause).
+
+**Dashboard Members Area (Cashiers & Up) + Mandatory 4-Digit PIN 2FA POS Checkout.**
+- Added a dedicated **Members** area (`/members`) in the operational dashboard accessible strictly to **Cashiers and up** (Owner, Admin Staff, Cashier) featuring a searchable Members Directory, Member Enrollment (requiring a 4-digit PIN), Immutable Points Ledger, 4-Digit PIN Reset, built-in Smartphone NFC NTAG 21x Card Provisioning & Revoke, configurable Member Discount % & SKU overrides, and an in-app **Cloud Setup** tab to connect and enable the 2nd Supabase project without rebuilding the app.
+- Upgraded POS Checkout (`MemberPointsModal.tsx`) to a clean 2-step **Waitress → Member Handoff** flow: waitress taps the member's NTAG 21x card on the open order tab, then hands the terminal to the member to enter their **mandatory 4-digit PIN** on a masked touch keypad (required as 2FA on **100% of Member card transactions**) before settling the discounted bill with purchased points.
 
 ## What's new in 3.2.0
 

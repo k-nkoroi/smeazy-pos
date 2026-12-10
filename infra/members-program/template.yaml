@@ -180,8 +180,8 @@ Resources:
     Properties:
       Name: !Sub ${SsmPrefix}/pin-threshold-points
       Type: String
-      Value: '500'
-      Description: Point threshold above which NTAG 21x redemption requires Member PIN
+      Value: '0'
+      Description: Point threshold (0 = mandatory 4-digit Member PIN 2FA on all card transactions)
 
   SsmDiscountRules:
     Type: AWS::SSM::Parameter

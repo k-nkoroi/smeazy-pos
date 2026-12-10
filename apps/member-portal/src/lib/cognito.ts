@@ -1,11 +1,18 @@
 /**
- * Lightweight Amazon Cognito IDP HTTP client (no heavyweight Amplify bundle).
- * Stores ONLY the Cognito auth session in sessionStorage — NEVER caches point balances.
+ * Dual-Provider Auth Client for Member Portal & Waitstaff NFC PWA.
+ * Supports:
+ * - `supabase` (Recommended Free-Tier): 2nd Supabase project GoTrue Auth + Edge Functions
+ * - `aws`: Amazon Cognito IDP + API Gateway
+ *
+ * Stores ONLY the auth session in sessionStorage — NEVER caches point balances.
  */
 
-export interface CognitoConfig {
+export interface PortalCloudConfig {
+  provider: 'supabase' | 'aws';
   region: string;
   userPoolClientId: string;
+  supabaseUrl: string;
+  supabaseAnonKey: string;
   apiBaseUrl: string;
 }
 
@@ -16,16 +23,31 @@ export interface AuthSession {
   email: string;
   name?: string;
   groups: string[];
+  provider: 'supabase' | 'aws';
   expiresAt: number;
 }
 
-const SESSION_KEY = 'smeazy_members_cognito_session';
+const SESSION_KEY = 'smeazy_members_portal_session';
 
-export function getPortalConfig(): CognitoConfig {
+export function getPortalConfig(): PortalCloudConfig {
+  const supabaseUrl = ((import.meta.env.VITE_MEMBERS_SUPABASE_URL as string) || '').replace(/\/+$/, '');
+  const supabaseAnonKey = (import.meta.env.VITE_MEMBERS_SUPABASE_ANON_KEY as string) || '';
+  const rawProvider = ((import.meta.env.VITE_MEMBERS_PROVIDER as string) || '').trim().toLowerCase();
+  const provider: 'supabase' | 'aws' = rawProvider === 'aws' ? 'aws' : 'supabase';
+
+  const explicitApi = ((import.meta.env.VITE_MEMBERS_API_URL as string) || '').replace(/\/+$/, '');
+  const apiBaseUrl =
+    provider === 'supabase' && supabaseUrl && !explicitApi
+      ? `${supabaseUrl}/functions/v1/members-api`
+      : explicitApi;
+
   return {
+    provider,
     region: (import.meta.env.VITE_AWS_REGION as string) || 'eu-west-1',
     userPoolClientId: (import.meta.env.VITE_COGNITO_CLIENT_ID as string) || '',
-    apiBaseUrl: ((import.meta.env.VITE_MEMBERS_API_URL as string) || '').replace(/\/+$/, ''),
+    supabaseUrl,
+    supabaseAnonKey,
+    apiBaseUrl,
   };
 }
 
@@ -69,6 +91,26 @@ export async function cognitoSignUp(params: {
   phone: string;
 }): Promise<void> {
   const cfg = getPortalConfig();
+  if (cfg.provider === 'supabase') {
+    if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+      throw new Error('Configure VITE_MEMBERS_SUPABASE_URL and VITE_MEMBERS_SUPABASE_ANON_KEY');
+    }
+    const res = await fetch(`${cfg.supabaseUrl}/auth/v1/signup`, {
+      method: 'POST',
+      headers: { apikey: cfg.supabaseAnonKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: params.email.trim().toLowerCase(),
+        password: params.password,
+        data: { name: params.name.trim(), phone: params.phone.trim() },
+      }),
+    });
+    const json = (await res.json()) as { msg?: string; error_description?: string };
+    if (!res.ok) {
+      throw new Error(json.error_description || json.msg || `Supabase sign-up failed (${res.status})`);
+    }
+    return;
+  }
+
   const e164Phone = params.phone.startsWith('+') ? params.phone : `+${params.phone}`;
   await cognitoCall('SignUp', {
     ClientId: cfg.userPoolClientId,
@@ -84,6 +126,23 @@ export async function cognitoSignUp(params: {
 
 export async function cognitoConfirmSignUp(email: string, code: string): Promise<void> {
   const cfg = getPortalConfig();
+  if (cfg.provider === 'supabase') {
+    const res = await fetch(`${cfg.supabaseUrl}/auth/v1/verify`, {
+      method: 'POST',
+      headers: { apikey: cfg.supabaseAnonKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'signup',
+        email: email.trim().toLowerCase(),
+        token: code.trim(),
+      }),
+    });
+    const json = (await res.json()) as { msg?: string; error_description?: string };
+    if (!res.ok) {
+      throw new Error(json.error_description || json.msg || `Verification failed (${res.status})`);
+    }
+    return;
+  }
+
   await cognitoCall('ConfirmSignUp', {
     ClientId: cfg.userPoolClientId,
     Username: email.trim().toLowerCase(),
@@ -93,6 +152,52 @@ export async function cognitoConfirmSignUp(email: string, code: string): Promise
 
 export async function cognitoSignIn(email: string, password: string): Promise<AuthSession> {
   const cfg = getPortalConfig();
+  if (cfg.provider === 'supabase') {
+    if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
+      throw new Error('Configure VITE_MEMBERS_SUPABASE_URL and VITE_MEMBERS_SUPABASE_ANON_KEY');
+    }
+    const res = await fetch(`${cfg.supabaseUrl}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers: { apikey: cfg.supabaseAnonKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: email.trim().toLowerCase(),
+        password,
+      }),
+    });
+    const json = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      user?: {
+        email?: string;
+        user_metadata?: { name?: string };
+        app_metadata?: { role?: string; groups?: string[] };
+      };
+      error_description?: string;
+      msg?: string;
+    };
+    if (!res.ok || !json.access_token) {
+      throw new Error(json.error_description || json.msg || 'Supabase sign-in failed');
+    }
+    const appRole = String(json.user?.app_metadata?.role ?? '').toLowerCase();
+    const isWaitstaff =
+      appRole === 'waitstaff' ||
+      appRole === 'admin' ||
+      (json.user?.app_metadata?.groups ?? []).some((g) => g.toLowerCase() === 'waitstaff');
+    const session: AuthSession = {
+      idToken: json.access_token,
+      accessToken: json.access_token,
+      refreshToken: json.refresh_token,
+      email: json.user?.email || email.trim().toLowerCase(),
+      name: json.user?.user_metadata?.name,
+      groups: isWaitstaff ? ['Waitstaff', 'Members'] : ['Members'],
+      provider: 'supabase',
+      expiresAt: Date.now() + ((json.expires_in ?? 3600) - 60) * 1000,
+    };
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    return session;
+  }
+
   const resp = await cognitoCall<{
     AuthenticationResult?: {
       IdToken: string;
@@ -125,6 +230,7 @@ export async function cognitoSignIn(email: string, password: string): Promise<Au
     email: String(claims.email ?? email),
     name: claims.name ? String(claims.name) : undefined,
     groups,
+    provider: 'aws',
     expiresAt: Date.now() + (auth.ExpiresIn - 60) * 1000,
   };
   sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));

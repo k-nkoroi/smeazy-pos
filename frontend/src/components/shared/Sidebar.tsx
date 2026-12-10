@@ -7,7 +7,6 @@ import {
 import { useAuthStore, useDeviceStore } from '../../hooks/useAuth'
 import { can, isExecutiveOnly } from '../../lib/permissions'
 import { refundsApi } from '../../lib/api'
-import { isMembersProgramEnabled } from '../../lib/membersBridge'
 import clsx from 'clsx'
 
 interface SidebarProps {
@@ -42,7 +41,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
     { href: '/inventory',     label: 'Inventory',          icon: Package,         show: !isRemoteExec && can(roles, 'inventory') },
     { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: !isRemoteExec && can(roles, 'accommodation') },
     { href: '/customers',     label: 'Customers',          icon: Wallet,          show: !isRemoteExec && can(roles, 'customers') },
-    { href: '/members',       label: 'Members NFC',        icon: Nfc,             show: isMembersProgramEnabled() && !isRemoteExec && can(roles, 'pos') },
+    { href: '/members',       label: 'Members',            icon: Nfc,             show: !isRemoteExec && can(roles, 'members') },
     { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: !isRemoteExec && can(roles, 'analytics') },
     { href: '/registers',     label: 'Registers',          icon: CreditCard,      show: !isRemoteExec && can(roles, 'registers') },
     { href: '/staff',         label: 'Staff',              icon: Users,           show: !isRemoteExec && can(roles, 'staff') },
@@ -64,7 +63,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Exec · v3.2.0' : execOnly ? 'Executive Suite · v3.2.0' : 'SMEazy POS · v3.2.0'}
+              {isRemoteExec ? 'Remote Exec · v3.2.1' : execOnly ? 'Executive Suite · v3.2.1' : 'SMEazy POS · v3.2.1'}
             </p>
           </div>
         </div>

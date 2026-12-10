@@ -1,0 +1,159 @@
+/**
+ * Pure Web Crypto (Deno + Node 20/24 compatible) NTAG 21x HMAC, PWD/PACK, and PIN crypto.
+ * Uses identical derivation strings to `infra/members-program/src/lib/ntag21x.ts` so
+ * physical cards work identically across Supabase or AWS deployments.
+ */
+
+const encoder = new TextEncoder();
+
+function toHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0').toUpperCase();
+  }
+  return out;
+}
+
+function fromHex(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+/** Constant-time byte array comparison to prevent timing side-channels. */
+export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+export function safeEqualStrings(expected: string, actual: string): boolean {
+  if (!expected || !actual) return false;
+  return constantTimeEqualBytes(encoder.encode(expected), encoder.encode(actual));
+}
+
+async function hmacSha256(secret: string, message: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
+  return new Uint8Array(sig);
+}
+
+/** Normalize 4-, 7-, or 10-byte NFC UID to uppercase hex without separators. */
+export function normalizeCardUid(raw: string): string {
+  const cleaned = raw.replace(/[:\s-]/g, '').toUpperCase();
+  if (!/^[0-9A-F]{8}$|^[0-9A-F]{14}$|^[0-9A-F]{20}$/.test(cleaned)) {
+    throw new Error(`Invalid NTAG 21x UID format: "${raw}"`);
+  }
+  return cleaned;
+}
+
+/** Per-card HMAC-SHA256 binding token (32 URL-safe chars = 192 bits) stored in NDEF. */
+export async function deriveCardToken(
+  masterKey: string,
+  cardUid: string,
+  keyId: string,
+  memberId: string,
+): Promise<string> {
+  if (!masterKey || masterKey.length < 16) {
+    throw new Error('NTAG21X_HMAC_MASTER_KEY secret is not configured');
+  }
+  const uid = normalizeCardUid(cardUid);
+  const digest = await hmacSha256(masterKey, `CARD_TOKEN:${uid}:${keyId}:${memberId}`);
+  return toBase64Url(digest).slice(0, 32);
+}
+
+/** Per-card NTAG 21x 32-bit PWD (8 hex) + 16-bit PACK (4 hex) for hardware write protection. */
+export async function deriveCardPassword(
+  masterKey: string,
+  cardUid: string,
+): Promise<{ pwdHex: string; packHex: string }> {
+  if (!masterKey || masterKey.length < 16) {
+    throw new Error('NTAG21X_HMAC_MASTER_KEY secret is not configured');
+  }
+  const uid = normalizeCardUid(cardUid);
+  const digest = await hmacSha256(masterKey, `NTAG21X_PWD:${uid}`);
+  return {
+    pwdHex: toHex(digest.subarray(0, 4)),
+    packHex: toHex(digest.subarray(4, 6)),
+  };
+}
+
+export async function verifyCardToken(
+  masterKey: string,
+  cardUid: string,
+  keyId: string,
+  memberId: string,
+  presentedToken: string,
+): Promise<boolean> {
+  try {
+    const expected = await deriveCardToken(masterKey, cardUid, keyId, memberId);
+    return safeEqualStrings(expected, presentedToken.trim());
+  } catch {
+    return false;
+  }
+}
+
+/** Salted PBKDF2-SHA256 (100,000 iterations) Member PIN hash using Web Crypto. */
+export async function hashMemberPin(pin: string): Promise<string> {
+  if (!/^\d{4,6}$/.test(pin)) {
+    throw new Error('Member PIN must be 4 to 6 digits');
+  }
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const baseKey = await crypto.subtle.importKey('raw', encoder.encode(pin), 'PBKDF2', false, [
+    'deriveBits',
+  ]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: 100_000, hash: 'SHA-256' },
+    baseKey,
+    256,
+  );
+  return `pbkdf2$${toHex(salt)}$${toHex(new Uint8Array(bits))}`;
+}
+
+export async function verifyMemberPin(pin: string, storedHash?: string | null): Promise<boolean> {
+  if (!storedHash) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'pbkdf2') return false;
+  const [, saltHex, expectedHex] = parts;
+  try {
+    const salt = fromHex(saltHex);
+    const expected = fromHex(expectedHex);
+    const baseKey = await crypto.subtle.importKey('raw', encoder.encode(pin), 'PBKDF2', false, [
+      'deriveBits',
+    ]);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: salt as BufferSource, iterations: 100_000, hash: 'SHA-256' },
+      baseKey,
+      256,
+    );
+    return constantTimeEqualBytes(new Uint8Array(bits), expected);
+  } catch {
+    return false;
+  }
+}
+
+export function validateOriginalitySignatureHex(sigHex?: string): string | undefined {
+  if (!sigHex) return undefined;
+  const clean = sigHex.replace(/[:\s-]/g, '').toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(clean)) {
+    throw new Error('originality_sig_hex must be exactly 32 bytes (64 hex chars)');
+  }
+  return clean;
+}
