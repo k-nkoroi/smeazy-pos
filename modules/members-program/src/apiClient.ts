@@ -12,8 +12,10 @@ import {
   loadMembersProgramConfig,
 } from './config.ts';
 import type {
+  ApproveMemberRequestResponse,
   FreezeLostCardRequest,
   FreezeLostCardResponse,
+  ListMemberRequestsResponse,
   ListMembersResponse,
   MemberLedgerResponse,
   MemberProfileSummary,
@@ -118,7 +120,7 @@ export class MembersApiClient {
       if (posStaff.email) headers['x-pos-staff-email'] = posStaff.email;
       if (posStaff.name) headers['x-pos-staff-name'] = posStaff.name;
       headers['x-pos-staff-roles'] = posStaff.roles.join(',');
-      if (this.config.supabaseAnonKey) {
+      if (this.config.supabaseAnonKey && this.config.supabaseAnonKey.split('.').length === 3) {
         headers.Authorization = `Bearer ${this.config.supabaseAnonKey}`;
       }
     } else {
@@ -297,5 +299,39 @@ export class MembersApiClient {
     return this.requestJson<{ synced: number; eligible_count: number }>('POST', '/v1/staff/sync-roles', {
       staff,
     });
+  }
+
+  /** GET /v1/members/requests — List website membership applications awaiting POS staff approval. */
+  async listRegistrationRequests(
+    status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'ALL' = 'PENDING',
+  ): Promise<ListMemberRequestsResponse> {
+    return this.requestJson<ListMemberRequestsResponse>(
+      'GET',
+      `/v1/members/requests?status=${encodeURIComponent(status)}`,
+    );
+  }
+
+  /** POST /v1/members/requests/:id/approve — Approve website member application and add them to active members. */
+  async approveRegistrationRequest(
+    requestId: string,
+    reviewNotes?: string,
+  ): Promise<ApproveMemberRequestResponse> {
+    return this.requestJson<ApproveMemberRequestResponse>(
+      'POST',
+      `/v1/members/requests/${encodeURIComponent(requestId)}/approve`,
+      { request_id: requestId, review_notes: reviewNotes },
+    );
+  }
+
+  /** POST /v1/members/requests/:id/reject — Reject a website member application. */
+  async rejectRegistrationRequest(
+    requestId: string,
+    reason?: string,
+  ): Promise<{ request_id: string; status: 'REJECTED' }> {
+    return this.requestJson<{ request_id: string; status: 'REJECTED' }>(
+      'POST',
+      `/v1/members/requests/${encodeURIComponent(requestId)}/reject`,
+      { request_id: requestId, reason },
+    );
   }
 }

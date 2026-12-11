@@ -46,20 +46,17 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  // M-Pesa STK Push state
   const [topupAmount, setTopupAmount] = useState('1000');
   const [topupPhone, setTopupPhone] = useState('2547');
   const [topupPending, setTopupPending] = useState<string | null>(null);
   const [submittingTopup, setSubmittingTopup] = useState(false);
 
-  // Freeze card confirmation state
   const [confirmFreeze, setConfirmFreeze] = useState(false);
   const [freezeWalletToo, setFreezeWalletToo] = useState(false);
   const [freezing, setFreezing] = useState(false);
 
-  // Redemption PIN state
   const [newPin, setNewPin] = useState('');
-  const [alwaysPin, setAlwaysPin] = useState(false);
+  const [alwaysPin, setAlwaysPin] = useState(true);
   const [savingPin, setSavingPin] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -72,7 +69,7 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
       if (p.phone) setTopupPhone(p.phone);
       setAlwaysPin(p.always_require_pin);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load wallet from Members Cloud');
+      setError(err instanceof Error ? err.message : 'Could not load wallet details');
     } finally {
       setLoading(false);
     }
@@ -82,7 +79,6 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
     refresh();
   }, [refresh]);
 
-  // Poll authoritative DynamoDB balance briefly after an M-Pesa STK Push is initiated
   useEffect(() => {
     if (!topupPending) return;
     let ticks = 0;
@@ -96,14 +92,12 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
           const l = await client.getMemberLedger(50);
           setLedger(l.items);
           setTopupPending(null);
-          setToast('M-Pesa top-up confirmed! Points credited to your wallet.');
+          setToast('M-Pesa top-up confirmed. Points have been credited to your wallet.');
         }
       } catch {
         // Ignore transient poll errors
       }
-      if (ticks >= 12) {
-        setTopupPending(null);
-      }
+      if (ticks >= 12) setTopupPending(null);
     }, 5000);
     return () => clearInterval(id);
   }, [topupPending, client, profile?.points_balance]);
@@ -152,7 +146,7 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
     try {
       await client.setMemberPin({ pin: newPin.trim(), always_require_pin: alwaysPin });
       setNewPin('');
-      setToast('Redemption PIN updated securely.');
+      setToast('Your 4-digit transaction PIN has been updated.');
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update PIN');
@@ -164,39 +158,39 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
   const activeCards = (profile?.cards ?? []).filter((c) => c.status === 'ACTIVE');
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {error && (
-        <div className="p-3.5 rounded-xl bg-rose-950/70 border border-rose-700/60 text-rose-200 text-sm">
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm">
           {error}
         </div>
       )}
       {toast && (
-        <div className="p-3.5 rounded-xl bg-emerald-950/70 border border-emerald-700/60 text-emerald-200 text-sm">
+        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm">
           {toast}
         </div>
       )}
 
-      {/* Live Authoritative Balance Card */}
-      <div className="rounded-2xl bg-gradient-to-br from-indigo-600 via-indigo-700 to-slate-900 p-6 border border-indigo-500/40 shadow-xl">
+      {/* Balance Summary Card */}
+      <div className="rounded-xl bg-neutral-900 text-white p-6 border border-neutral-800">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <p className="text-xs uppercase tracking-wider text-indigo-200 flex items-center gap-1.5">
-              <Wallet className="w-3.5 h-3.5" /> Authoritative Points Balance
+            <p className="text-[11px] font-semibold uppercase tracking-widest text-neutral-400 flex items-center gap-1.5">
+              <Wallet className="w-3.5 h-3.5" /> Available Points Balance
             </p>
-            <p className="text-4xl font-black text-white mt-2">
+            <p className="text-4xl font-semibold tracking-tight text-white mt-2">
               {loading && !profile ? '—' : profile?.points_balance.toLocaleString()}{' '}
-              <span className="text-lg font-semibold text-indigo-200">pts</span>
+              <span className="text-base font-normal text-neutral-400">pts</span>
             </p>
-            <p className="text-xs text-indigo-100/80 mt-1">
+            <p className="text-xs text-neutral-400 mt-1.5">
               {profile?.name ?? session.email} · {profile?.phone || 'Phone not set'}
             </p>
           </div>
           <div className="flex flex-col items-end gap-2">
             <span
-              className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
                 profile?.status === 'FROZEN'
-                  ? 'bg-rose-500/20 text-rose-200 border border-rose-400/50'
-                  : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50'
+                  ? 'bg-red-950/60 text-red-200 border-red-800'
+                  : 'bg-emerald-950/60 text-emerald-300 border-emerald-800'
               }`}
             >
               {profile?.status ?? 'ACTIVE'}
@@ -205,7 +199,7 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
               type="button"
               onClick={refresh}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-medium transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               Refresh
@@ -214,13 +208,12 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
         </div>
       </div>
 
-      {/* Top-Up + Freeze Lost Card Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* M-Pesa STK Push Top-Up */}
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
+      {/* Top-Up + Linked Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div className="bg-white border border-neutral-200 rounded-xl p-5">
           <div className="flex items-center gap-2 mb-4">
-            <Smartphone className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-base font-bold text-white">M-Pesa Wallet Top-Up</h2>
+            <Smartphone className="w-4 h-4 text-neutral-700" />
+            <h2 className="text-sm font-semibold text-neutral-900">M-Pesa Wallet Top-Up</h2>
           </div>
 
           <div className="grid grid-cols-4 gap-2 mb-4">
@@ -229,10 +222,10 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
                 key={amt}
                 type="button"
                 onClick={() => setTopupAmount(String(amt))}
-                className={`py-2 rounded-xl text-xs font-bold border transition-colors ${
+                className={`py-2 rounded-lg text-xs font-semibold border transition-colors ${
                   topupAmount === String(amt)
-                    ? 'bg-emerald-600 border-emerald-500 text-white'
-                    : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-slate-500'
+                    ? 'bg-neutral-900 border-neutral-900 text-white'
+                    : 'bg-neutral-50 border-neutral-200 text-neutral-700 hover:border-neutral-400'
                 }`}
               >
                 KES {amt.toLocaleString()}
@@ -242,7 +235,7 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
 
           <form onSubmit={handleTopUp} className="space-y-3">
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Amount (KES)</label>
+              <label className="block text-xs font-medium text-neutral-600 mb-1">Amount (KES)</label>
               <input
                 type="number"
                 min={10}
@@ -251,72 +244,77 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
                 required
                 value={topupAmount}
                 onChange={(e) => setTopupAmount(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-semibold focus:outline-none focus:border-emerald-500"
+                className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-medium focus:outline-none focus:border-neutral-900"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-400 mb-1">M-Pesa Phone (2547XXXXXXXX)</label>
+              <label className="block text-xs font-medium text-neutral-600 mb-1">
+                M-Pesa Phone (2547XXXXXXXX)
+              </label>
               <input
                 type="tel"
                 required
                 value={topupPhone}
                 onChange={(e) => setTopupPhone(e.target.value)}
                 placeholder="254712345678"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-mono focus:outline-none focus:border-emerald-500"
+                className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono focus:outline-none focus:border-neutral-900"
               />
             </div>
             <button
               type="submit"
               disabled={submittingTopup || profile?.status === 'FROZEN'}
-              className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm"
+              style={{ backgroundColor: cfg.accentColor }}
+              className="w-full py-2.5 rounded-lg hover:opacity-90 disabled:opacity-45 text-white font-semibold text-sm transition-opacity"
             >
-              {submittingTopup ? 'Sending STK Push…' : `Top Up KES ${Number(topupAmount || 0).toLocaleString()} via M-Pesa`}
+              {submittingTopup
+                ? 'Sending M-Pesa Prompt...'
+                : `Top Up KES ${Number(topupAmount || 0).toLocaleString()}`}
             </button>
           </form>
 
           {topupPending && (
-            <p className="mt-3 text-xs text-amber-300">
-              Awaiting M-Pesa PIN confirmation ({topupPending})… checking balance automatically.
+            <p className="mt-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+              Awaiting M-Pesa PIN confirmation ({topupPending}). Your balance will refresh automatically.
             </p>
           )}
         </div>
 
-        {/* Bound NTAG 21x Cards + Instant Freeze */}
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4">
+        {/* Linked Member Cards */}
+        <div className="bg-white border border-neutral-200 rounded-xl p-5 flex flex-col justify-between gap-4">
           <div>
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2">
-                <CreditCard className="w-5 h-5 text-indigo-400" />
-                <h2 className="text-base font-bold text-white">Linked NTAG 21x RFID Cards</h2>
+                <CreditCard className="w-4 h-4 text-neutral-700" />
+                <h2 className="text-sm font-semibold text-neutral-900">Linked Member Cards</h2>
               </div>
-              <span className="text-xs text-slate-400">{activeCards.length} active</span>
+              <span className="text-xs text-neutral-500">{activeCards.length} active</span>
             </div>
 
             {(profile?.cards ?? []).length === 0 ? (
-              <p className="text-xs text-slate-400 bg-slate-950 rounded-xl p-4 border border-slate-800">
-                No RFID card bound yet. Visit reception/front desk to tap &amp; bind an NTAG 21x member card.
+              <p className="text-xs text-neutral-600 bg-neutral-50 rounded-lg p-4 border border-neutral-200">
+                No RFID card is linked to your account yet. Visit reception to issue and link your member card.
               </p>
             ) : (
               <div className="space-y-2">
                 {profile!.cards.map((card) => (
                   <div
                     key={card.card_uid}
-                    className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800"
+                    className="flex items-center justify-between p-3 rounded-lg bg-neutral-50 border border-neutral-200"
                   >
                     <div>
-                      <p className="text-sm font-semibold text-white">
+                      <p className="text-sm font-semibold text-neutral-900">
                         {card.label || card.chip_type}{' '}
-                        <span className="text-[11px] font-mono text-slate-400">({card.chip_type})</span>
+                        <span className="text-[11px] font-mono text-neutral-500">({card.chip_type})</span>
                       </p>
-                      <p className="text-xs font-mono text-slate-400">
-                        UID: {card.card_uid} · Tap Ctr: #{card.last_ctr}
+                      <p className="text-xs font-mono text-neutral-500">
+                        UID: {card.card_uid} · Tap #{card.last_ctr}
                       </p>
                     </div>
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
                         card.status === 'ACTIVE'
-                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
-                          : 'bg-rose-950 text-rose-300 border border-rose-700/60'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-red-50 text-red-700 border-red-200'
                       }`}
                     >
                       {card.status}
@@ -327,43 +325,43 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
             )}
           </div>
 
-          <div className="pt-3 border-t border-slate-800">
+          <div className="pt-3 border-t border-neutral-200">
             {!confirmFreeze ? (
               <button
                 type="button"
                 onClick={() => setConfirmFreeze(true)}
                 disabled={activeCards.length === 0}
-                className="w-full py-3 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 disabled:opacity-40 border border-rose-500/50 text-rose-200 font-bold text-sm inline-flex items-center justify-center gap-2"
+                className="w-full py-2.5 rounded-lg bg-white hover:bg-red-50 disabled:opacity-40 border border-red-300 text-red-700 font-semibold text-xs inline-flex items-center justify-center gap-2 transition-colors"
               >
-                <ShieldAlert className="w-4 h-4" /> Freeze Lost Card Immediately
+                <ShieldAlert className="w-4 h-4" /> Freeze Lost Card
               </button>
             ) : (
-              <div className="p-3.5 rounded-xl bg-rose-950/60 border border-rose-700 space-y-3">
-                <p className="text-xs text-rose-200 font-medium">
-                  This immediately revokes all active RFID cards so nobody can tap them at the POS.
+              <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 space-y-3">
+                <p className="text-xs text-red-900 font-medium">
+                  This immediately revokes all active RFID cards so they cannot be used at the POS.
                 </p>
-                <label className="flex items-center gap-2 text-xs text-rose-100">
+                <label className="flex items-center gap-2 text-xs text-red-800">
                   <input
                     type="checkbox"
                     checked={freezeWalletToo}
                     onChange={(e) => setFreezeWalletToo(e.target.checked)}
                     className="rounded"
                   />
-                  Also freeze my entire wallet until front-desk verification
+                  Also freeze my wallet balance until reception verification
                 </label>
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={handleFreezeLostCard}
                     disabled={freezing}
-                    className="flex-1 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+                    className="flex-1 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold"
                   >
-                    {freezing ? 'Freezing…' : 'Confirm Freeze'}
+                    {freezing ? 'Freezing...' : 'Confirm Freeze'}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmFreeze(false)}
-                    className="px-4 py-2 rounded-lg bg-slate-800 text-slate-200 text-xs font-medium"
+                    className="px-4 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-700 text-xs font-medium"
                   >
                     Cancel
                   </button>
@@ -374,18 +372,18 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
         </div>
       </div>
 
-      {/* Redemption PIN Security */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-        <div className="flex items-center gap-2 mb-2">
-          <KeyRound className="w-5 h-5 text-sky-400" />
-          <h2 className="text-base font-bold text-white">NTAG 21x Redemption PIN Protection</h2>
+      {/* 4-Digit Transaction PIN */}
+      <div className="bg-white border border-neutral-200 rounded-xl p-5">
+        <div className="flex items-center gap-2 mb-1.5">
+          <KeyRound className="w-4 h-4 text-neutral-700" />
+          <h2 className="text-sm font-semibold text-neutral-900">4-Digit Card Transaction PIN</h2>
         </div>
-        <p className="text-xs text-slate-400 mb-4">
-          Your <strong>4-digit PIN</strong> is required as 2nd-factor authentication on <strong>every</strong> NTAG 21x card transaction at the POS.
+        <p className="text-xs text-neutral-500 mb-4">
+          Your 4-digit PIN is required as second-factor verification whenever your member card is tapped at the POS.
         </p>
         <form onSubmit={handleSavePin} className="flex flex-col sm:flex-row gap-3 items-start sm:items-end">
           <div className="w-full sm:w-48">
-            <label className="block text-xs text-slate-400 mb-1">
+            <label className="block text-xs font-medium text-neutral-600 mb-1">
               {profile?.has_pin ? 'New 4-Digit PIN' : 'Set 4-Digit PIN'}
             </label>
             <input
@@ -397,42 +395,45 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
               value={newPin}
               onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
               placeholder="••••"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest"
+              className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono tracking-widest focus:outline-none focus:border-neutral-900"
             />
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-300 py-2.5">
+          <label className="flex items-center gap-2 text-xs text-neutral-600 py-2">
             <input
               type="checkbox"
               checked={alwaysPin}
               onChange={(e) => setAlwaysPin(e.target.checked)}
             />
-            Require PIN on every tap
+            Require PIN on every card transaction
           </label>
           <button
             type="submit"
             disabled={savingPin}
-            className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold"
+            style={{ backgroundColor: cfg.accentColor }}
+            className="px-5 py-2.5 rounded-lg hover:opacity-90 text-white text-xs font-semibold transition-opacity"
           >
-            {savingPin ? 'Saving…' : 'Save PIN'}
+            {savingPin ? 'Saving...' : 'Update PIN'}
           </button>
         </form>
       </div>
 
-      {/* Immutable Ledger History */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-        <h2 className="text-base font-bold text-white mb-4">Immutable Points Ledger</h2>
+      {/* Points Ledger */}
+      <div className="bg-white border border-neutral-200 rounded-xl p-5">
+        <h2 className="text-sm font-semibold text-neutral-900 mb-4">Points Transaction History</h2>
         {ledger.length === 0 ? (
-          <p className="text-xs text-slate-400">No wallet transactions recorded yet.</p>
+          <p className="text-xs text-neutral-500">No wallet transactions recorded yet.</p>
         ) : (
-          <div className="divide-y divide-slate-800">
+          <div className="divide-y divide-neutral-200">
             {ledger.map((txn) => {
               const isCredit = txn.points_delta >= 0;
               return (
                 <div key={txn.txn_id} className="py-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <div
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                        isCredit ? 'bg-emerald-950 text-emerald-400' : 'bg-indigo-950 text-indigo-300'
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border ${
+                        isCredit
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-neutral-50 border-neutral-200 text-neutral-700'
                       }`}
                     >
                       {isCredit ? (
@@ -442,21 +443,21 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
                       )}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-sm font-semibold text-white truncate">
+                      <p className="text-sm font-medium text-neutral-900 truncate">
                         {txn.type === 'TOPUP'
                           ? `M-Pesa Top-Up${txn.mpesa_receipt ? ` · ${txn.mpesa_receipt}` : ''}`
                           : txn.type === 'REDEMPTION'
                             ? `POS Redemption${txn.pos_order_id ? ` · Order ${txn.pos_order_id.slice(0, 8)}` : ''}`
                             : 'Reversal'}
                       </p>
-                      <p className="text-xs text-slate-400">
+                      <p className="text-xs text-neutral-500">
                         {new Date(txn.timestamp).toLocaleString()} · KES {txn.kes_equivalent.toLocaleString()}
                       </p>
                     </div>
                   </div>
                   <span
-                    className={`text-sm font-black shrink-0 ${
-                      isCredit ? 'text-emerald-400' : 'text-rose-300'
+                    className={`text-sm font-semibold shrink-0 ${
+                      isCredit ? 'text-emerald-700' : 'text-neutral-900'
                     }`}
                   >
                     {isCredit ? '+' : ''}

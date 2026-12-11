@@ -1,6 +1,6 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.0.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.1.
 
 If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
 
@@ -34,6 +34,12 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.3.1)
+
+- **Zero-CORS Rust Members Cloud Proxy (`crates/smeazy-api/src/members_proxy.rs`, `frontend/src/lib/membersBridge.ts`)**: Added `POST /members-cloud/proxy` (authenticated `is_pos_staff_or_above`, restricted to HTTPS `/v1/`/`/functions/v1/`/`/auth/v1/` endpoints) so Tauri WebViews never hit CORS preflight `Failed to fetch` errors when calling Datastream 2 Edge Functions.
+- **Website Member Registration → POS Staff Approval (`supabase-members/schema.sql`, `router.ts`, `MembersProgramPage.tsx`, `apps/member-portal/`)**: Added `public.member_registration_requests` (AES-256-GCM encrypted password wiped immediately on approval/rejection), removed the 6-digit email verification step on the website portal, and added a Cashier+ **Pending Website Membership Applications** approval queue + Sidebar badge inside SMEazy POS. Approving creates a pre-confirmed Supabase Auth account (`email_confirm: true`) and active `member_profiles` record with the member's 4-digit POS PIN ready.
+- **WordPress 7.2 Shadow DOM & REST Fallback Hardening (`wordpress-plugins/`)**: Migrated `smeazy-members-portal` from `template_redirect` + `<iframe>` + root Service Worker to an isolated **Shadow DOM** host (`attachShadow({ mode: 'open' })`) with automatic legacy SW unregistration. Hardened `smeazy-bookings` with URL normalization, dual JWT/`sb_publishable_` headers, automatic PostgREST table fallback when RPCs return 404, case-insensitive `Accommodation`/`Accomodation` matching, and emoji-free editorial styling.
 
 ## Engineering Decisions (v3.3.0)
 

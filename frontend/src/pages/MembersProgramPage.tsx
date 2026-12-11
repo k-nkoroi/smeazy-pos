@@ -43,6 +43,7 @@ import { authApi } from '../lib/api';
 import type {
   MemberLedgerEntry,
   MemberProfileSummary,
+  MemberRegistrationRequestSummary,
   MembersProgramSettingsDto,
   NfcCardReadEvent,
   NfcCardWriteResult,
@@ -80,8 +81,11 @@ export default function MembersProgramPage() {
   const [staffPassword, setStaffPassword] = useState('');
   const [signingIn, setSigningIn] = useState(false);
 
-  // Members Directory & Selected Member
+  // Members Directory, Pending Website Applications & Selected Member
   const [directory, setDirectory] = useState<MemberProfileSummary[]>([]);
+  const [pendingRequests, setPendingRequests] = useState<MemberRegistrationRequestSummary[]>([]);
+  const [loadingRequests, setLoadingRequests] = useState(false);
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [loadingDirectory, setLoadingDirectory] = useState(false);
   const [selectedMember, setSelectedMember] = useState<MemberProfileSummary | null>(null);
@@ -125,6 +129,20 @@ export default function MembersProgramPage() {
     }
   }, []);
 
+  const loadPendingRequests = useCallback(async () => {
+    if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
+    setLoadingRequests(true);
+    try {
+      const client = createMembersApiClient();
+      const res = await client.listRegistrationRequests('PENDING');
+      setPendingRequests(res.items ?? []);
+    } catch {
+      // Optional until member_registration_requests table is applied in Project 2
+    } finally {
+      setLoadingRequests(false);
+    }
+  }, []);
+
   const loadRules = useCallback(async () => {
     if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
     try {
@@ -160,9 +178,43 @@ export default function MembersProgramPage() {
   useEffect(() => {
     if (isCloudAuthorized && cfg.enabled) {
       loadDirectory();
+      loadPendingRequests();
       loadRules();
     }
-  }, [isCloudAuthorized, cfg.enabled, loadDirectory, loadRules]);
+  }, [isCloudAuthorized, cfg.enabled, loadDirectory, loadPendingRequests, loadRules]);
+
+  async function handleApproveRequest(req: MemberRegistrationRequestSummary) {
+    setReviewBusyId(req.request_id);
+    try {
+      const client = createMembersApiClient();
+      const res = await client.approveRegistrationRequest(req.request_id);
+      toast.success(`Approved ${req.name} — added to Registered Members!`);
+      await Promise.all([loadDirectory(searchQuery), loadPendingRequests()]);
+      if (res.member) {
+        await selectMember(res.member);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not approve member application');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  async function handleRejectRequest(req: MemberRegistrationRequestSummary) {
+    const reason = prompt(`Optional reason for declining ${req.name}'s application:`);
+    if (reason === null) return;
+    setReviewBusyId(req.request_id);
+    try {
+      const client = createMembersApiClient();
+      await client.rejectRegistrationRequest(req.request_id, reason.trim() || undefined);
+      toast.success(`Declined application from ${req.name}`);
+      await loadPendingRequests();
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not decline application');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
 
   async function selectMember(m: MemberProfileSummary) {
     setSelectedMember(m);
@@ -450,17 +502,22 @@ export default function MembersProgramPage() {
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-              <Nfc className="w-6 h-6 text-indigo-400" /> Members Area
+            <h1 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
+              <Nfc className="w-6 h-6 text-indigo-600" /> Members Area
+              {pendingRequests.length > 0 && (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500 text-slate-950">
+                  {pendingRequests.length} Pending Approval
+                </span>
+              )}
             </h1>
-            <p className="text-xs text-slate-400 mt-1">
+            <p className="text-xs text-slate-600 mt-1">
               Cashiers &amp; Management ·{' '}
               {cfg.enabled ? (
-                <span className="text-emerald-400 font-semibold">
+                <span className="text-emerald-700 font-semibold">
                   Active ({cfg.provider === 'supabase' ? '2nd Supabase Project' : 'AWS Serverless'} · {cfg.bridgeMode})
                 </span>
               ) : (
-                <span className="text-amber-400 font-semibold">Inactive — configure in Cloud Setup to enable</span>
+                <span className="text-amber-700 font-semibold">Inactive — configure in Cloud Setup to enable</span>
               )}
             </p>
           </div>
@@ -543,7 +600,7 @@ export default function MembersProgramPage() {
                   <Cloud className="w-5 h-5 text-indigo-400" /> Datastream 2 — Cloud Configuration
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Connect a dedicated <strong>2nd Free-Tier Supabase project</strong> (recommended, \$0/mo) or AWS Serverless stack. Your existing POS Supabase sync (Datastream 1) remains completely separate.
+                  Connect a dedicated <strong>2nd Free-Tier Supabase project</strong> (recommended, $0/mo) or AWS Serverless stack. Your existing POS Supabase sync (Datastream 1) remains completely separate.
                 </p>
               </div>
 
@@ -751,6 +808,70 @@ export default function MembersProgramPage() {
 
         {/* TAB 1: MEMBERS DIRECTORY & ENROLLMENT */}
         {activeTab === 'members' && cfg.enabled && isCloudAuthorized && (
+          <div className="space-y-5">
+            {/* Pending Website Membership Applications (Staff Approval Queue) */}
+            {pendingRequests.length > 0 && (
+              <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-amber-950">
+                      Pending Website Membership Applications ({pendingRequests.length})
+                    </h2>
+                    <p className="text-xs text-amber-800">
+                      Approve to activate the member&apos;s website login and add them to Registered Members ready for an NTAG 21x card.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadPendingRequests}
+                    disabled={loadingRequests}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingRequests ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {pendingRequests.map((req) => (
+                    <div
+                      key={req.request_id}
+                      className="bg-white border border-amber-200 rounded-xl p-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 truncate">{req.name}</p>
+                        <p className="text-xs font-mono text-slate-600 truncate">
+                          {req.phone} · {req.email}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Submitted {new Date(req.created_at).toLocaleString()}
+                          {req.has_pin ? ' · 4-Digit PIN Set' : ''}
+                        </p>
+                      </div>
+                      <div className="flex flex-col gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === req.request_id}
+                          onClick={() => handleApproveRequest(req)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold"
+                        >
+                          {reviewBusyId === req.request_id ? 'Approving…' : 'Approve & Add'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewBusyId === req.request_id}
+                          onClick={() => handleRejectRequest(req)}
+                          className="px-3 py-1 rounded-lg bg-white border border-rose-200 hover:bg-rose-50 text-rose-700 text-xs font-semibold"
+                        >
+                          Decline
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left: Directory + Enroll */}
             <div className="lg:col-span-7 space-y-5">
@@ -1023,6 +1144,7 @@ export default function MembersProgramPage() {
                 </>
               )}
             </div>
+          </div>
           </div>
         )}
 

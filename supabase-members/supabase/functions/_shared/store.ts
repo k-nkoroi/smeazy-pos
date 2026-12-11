@@ -85,6 +85,23 @@ export interface MpesaCallbackQueueRow {
   created_at: string;
 }
 
+export interface MemberRegistrationRequestRow {
+  request_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  pin_hash?: string | null;
+  password_encrypted?: string | null;
+  notes?: string | null;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  member_id?: string | null;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  review_notes?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ProgramSettings {
   kesToPointsRate: number;
   pinThresholdPoints: number;
@@ -170,6 +187,31 @@ export interface SupabaseMembersStore {
     posOrderId: string;
     receiptRef: string;
   }): Promise<AtomicRedeemResult>;
+
+  createRegistrationRequest(input: {
+    name: string;
+    email: string;
+    phone: string;
+    pin_hash?: string | null;
+    password_encrypted?: string | null;
+    notes?: string | null;
+  }): Promise<MemberRegistrationRequestRow>;
+  listRegistrationRequests(
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED',
+    limit?: number,
+  ): Promise<MemberRegistrationRequestRow[]>;
+  getRegistrationRequestById(requestId: string): Promise<MemberRegistrationRequestRow | null>;
+  findLatestRegistrationRequestByEmail(email: string): Promise<MemberRegistrationRequestRow | null>;
+  findPendingRegistrationRequest(email: string, phone: string): Promise<MemberRegistrationRequestRow | null>;
+  updateRegistrationRequest(
+    requestId: string,
+    patch: Partial<
+      Pick<
+        MemberRegistrationRequestRow,
+        'status' | 'member_id' | 'reviewed_by' | 'reviewed_at' | 'review_notes' | 'password_encrypted'
+      >
+    >,
+  ): Promise<MemberRegistrationRequestRow>;
 }
 
 /**
@@ -493,5 +535,89 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
       p_pos_order_id: params.posOrderId,
       p_receipt_ref: params.receiptRef,
     });
+  }
+
+  async createRegistrationRequest(input: {
+    name: string;
+    email: string;
+    phone: string;
+    pin_hash?: string | null;
+    password_encrypted?: string | null;
+    notes?: string | null;
+  }): Promise<MemberRegistrationRequestRow> {
+    const rows = await this.rest<MemberRegistrationRequestRow[]>(
+      'POST',
+      'member_registration_requests',
+      {
+        name: input.name,
+        email: input.email.toLowerCase(),
+        phone: input.phone,
+        pin_hash: input.pin_hash ?? null,
+        password_encrypted: input.password_encrypted ?? null,
+        notes: input.notes ?? null,
+        status: 'PENDING',
+      },
+      'return=representation',
+    );
+    return rows[0];
+  }
+
+  async listRegistrationRequests(
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED',
+    limit = 100,
+  ): Promise<MemberRegistrationRequestRow[]> {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const filter = status ? `status=eq.${encodeURIComponent(status)}&` : '';
+    return this.rest<MemberRegistrationRequestRow[]>(
+      'GET',
+      `member_registration_requests?${filter}order=created_at.desc&limit=${safeLimit}`,
+    );
+  }
+
+  async getRegistrationRequestById(requestId: string): Promise<MemberRegistrationRequestRow | null> {
+    const rows = await this.rest<MemberRegistrationRequestRow[]>(
+      'GET',
+      `member_registration_requests?request_id=eq.${encodeURIComponent(requestId)}&limit=1`,
+    );
+    return rows[0] ?? null;
+  }
+
+  async findLatestRegistrationRequestByEmail(
+    email: string,
+  ): Promise<MemberRegistrationRequestRow | null> {
+    const rows = await this.rest<MemberRegistrationRequestRow[]>(
+      'GET',
+      `member_registration_requests?email=ilike.${encodeURIComponent(email.trim())}&order=created_at.desc&limit=1`,
+    );
+    return rows[0] ?? null;
+  }
+
+  async findPendingRegistrationRequest(
+    email: string,
+    phone: string,
+  ): Promise<MemberRegistrationRequestRow | null> {
+    const rows = await this.rest<MemberRegistrationRequestRow[]>(
+      'GET',
+      `member_registration_requests?status=eq.PENDING&or=(email.ilike.${encodeURIComponent(email.trim())},phone.eq.${encodeURIComponent(phone.trim())})&limit=1`,
+    );
+    return rows[0] ?? null;
+  }
+
+  async updateRegistrationRequest(
+    requestId: string,
+    patch: Partial<
+      Pick<
+        MemberRegistrationRequestRow,
+        'status' | 'member_id' | 'reviewed_by' | 'reviewed_at' | 'review_notes' | 'password_encrypted'
+      >
+    >,
+  ): Promise<MemberRegistrationRequestRow> {
+    const rows = await this.rest<MemberRegistrationRequestRow[]>(
+      'PATCH',
+      `member_registration_requests?request_id=eq.${encodeURIComponent(requestId)}`,
+      { ...patch, updated_at: new Date().toISOString() },
+      'return=representation',
+    );
+    return rows[0];
   }
 }

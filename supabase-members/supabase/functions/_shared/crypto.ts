@@ -157,3 +157,41 @@ export function validateOriginalitySignatureHex(sigHex?: string): string | undef
   }
   return clean;
 }
+
+async function deriveAesKeyFromMaster(masterKey: string): Promise<CryptoKey> {
+  if (!masterKey || masterKey.length < 16) {
+    throw new Error('NTAG21X_HMAC_MASTER_KEY secret is not configured');
+  }
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(`MEMBER_REG_PWD:${masterKey}`));
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+/** Encrypts a pending applicant's chosen password at rest until POS staff approves or rejects. */
+export async function encryptPendingPassword(masterKey: string, plaintext: string): Promise<string> {
+  const key = await deriveAesKeyFromMaster(masterKey);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    encoder.encode(plaintext),
+  );
+  return `aesgcm$${toHex(iv)}$${toHex(new Uint8Array(ct))}`;
+}
+
+/** Decrypts a pending applicant's password during POS staff approval (wiped to NULL immediately after). */
+export async function decryptPendingPassword(masterKey: string, stored: string): Promise<string> {
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'aesgcm') {
+    throw new Error('Invalid encrypted password format');
+  }
+  const key = await deriveAesKeyFromMaster(masterKey);
+  const iv = fromHex(parts[1]);
+  const ct = fromHex(parts[2]);
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    ct as BufferSource,
+  );
+  return new TextDecoder().decode(pt);
+}

@@ -7,6 +7,7 @@ import {
 import { useAuthStore, useDeviceStore } from '../../hooks/useAuth'
 import { can, isExecutiveOnly } from '../../lib/permissions'
 import { bookingsApi, refundsApi } from '../../lib/api'
+import { createMembersApiClient, hasMembersCloudAuth, isMembersProgramEnabled } from '../../lib/membersBridge'
 import clsx from 'clsx'
 
 interface SidebarProps {
@@ -23,9 +24,11 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   const execOnly = isExecutiveOnly(roles) || isRemoteExec
   const [pendingRefunds, setPendingRefunds] = useState(0)
   const [unreadBookings, setUnreadBookings] = useState(0)
+  const [pendingMembers, setPendingMembers] = useState(0)
 
   const canApproveRefunds = can(roles, 'refund_approve') && !isRemoteExec
   const canViewBookings = can(roles, 'accommodation') && !isRemoteExec
+  const canManageMembers = can(roles, 'members') && !isRemoteExec
   useEffect(() => {
     if (!canApproveRefunds) return
     refundsApi.list({ status: 'pending' })
@@ -44,6 +47,20 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
     return () => clearInterval(timer)
   }, [canViewBookings, location.pathname])
 
+  useEffect(() => {
+    if (!canManageMembers) return
+    const fetchPendingMembers = () => {
+      if (!isMembersProgramEnabled() || !hasMembersCloudAuth()) return
+      createMembersApiClient()
+        .listRegistrationRequests('PENDING')
+        .then(r => setPendingMembers(r.pending_count ?? 0))
+        .catch(() => {})
+    }
+    fetchPendingMembers()
+    const timer = setInterval(fetchPendingMembers, 45000)
+    return () => clearInterval(timer)
+  }, [canManageMembers, location.pathname])
+
   const nav: { href: string; label: string; icon: any; show: boolean; badge?: number; accent?: boolean }[] = [
     { href: '/executive',     label: 'Executive Insights', icon: Sparkles,        show: can(roles, 'executive_dashboard'), accent: true },
     { href: '/dashboard',     label: 'Dashboard',          icon: LayoutDashboard, show: !isRemoteExec && can(roles, 'dashboard') },
@@ -55,7 +72,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
     { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: !isRemoteExec && can(roles, 'accommodation') },
     { href: '/bookings',      label: 'Bookings',           icon: CalendarDays,    show: !isRemoteExec && can(roles, 'accommodation'), badge: unreadBookings },
     { href: '/customers',     label: 'Customers',          icon: Wallet,          show: !isRemoteExec && can(roles, 'customers') },
-    { href: '/members',       label: 'Members',            icon: Nfc,             show: !isRemoteExec && can(roles, 'members') },
+    { href: '/members',       label: 'Members',            icon: Nfc,             show: !isRemoteExec && can(roles, 'members'), badge: pendingMembers },
     { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: !isRemoteExec && can(roles, 'analytics') },
     { href: '/registers',     label: 'Registers',          icon: CreditCard,      show: !isRemoteExec && can(roles, 'registers') },
     { href: '/staff',         label: 'Staff',              icon: Users,           show: !isRemoteExec && can(roles, 'staff') },
@@ -77,7 +94,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Exec · v3.3.0' : execOnly ? 'Executive Suite · v3.3.0' : 'SMEazy POS · v3.3.0'}
+              {isRemoteExec ? 'Remote Exec · v3.3.1' : execOnly ? 'Executive Suite · v3.3.1' : 'SMEazy POS · v3.3.1'}
             </p>
           </div>
         </div>

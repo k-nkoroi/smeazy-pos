@@ -137,6 +137,36 @@ ALTER TABLE public.idem_locks           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.pos_quotes           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mpesa_callback_queue ENABLE ROW LEVEL SECURITY;
 
+-- ── 8b. Website Member Registration Requests (Approved by POS Staff) ─────────
+-- Visitors submit applications on the website without email verification.
+-- Authorized POS staff (Cashiers+) approve or reject requests directly inside
+-- SMEazy POS; approval creates the confirmed Supabase Auth user + active wallet.
+CREATE TABLE IF NOT EXISTS public.member_registration_requests (
+  request_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name               TEXT NOT NULL,
+  email              TEXT NOT NULL,
+  phone              TEXT NOT NULL CHECK (phone ~ '^254[17][0-9]{8}$'),
+  pin_hash           TEXT,
+  password_encrypted TEXT,
+  notes              TEXT,
+  status             TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+  member_id          UUID REFERENCES public.member_profiles(member_id) ON DELETE SET NULL,
+  reviewed_by        TEXT,
+  reviewed_at        TIMESTAMPTZ,
+  review_notes       TEXT,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_reg_req_status
+  ON public.member_registration_requests(status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_member_reg_req_pending_email
+  ON public.member_registration_requests(LOWER(email)) WHERE status = 'PENDING';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_member_reg_req_pending_phone
+  ON public.member_registration_requests(phone) WHERE status = 'PENDING';
+
+ALTER TABLE public.member_registration_requests ENABLE ROW LEVEL SECURITY;
+
 -- Optional read-only self-view policies (Edge Functions remain primary API)
 DROP POLICY IF EXISTS "members_read_own_profile" ON public.member_profiles;
 CREATE POLICY "members_read_own_profile" ON public.member_profiles

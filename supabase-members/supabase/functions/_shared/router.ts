@@ -6,8 +6,10 @@
  */
 
 import {
+  decryptPendingPassword,
   deriveCardPassword,
   deriveCardToken,
+  encryptPendingPassword,
   hashMemberPin,
   normalizeCardUid,
   safeEqualStrings,
@@ -41,6 +43,13 @@ export interface RouterDeps {
   store: SupabaseMembersStore;
   daraja: DarajaClient;
   verifyAuthToken: (bearerToken: string) => Promise<SupabaseAuthUser | null>;
+  /** Optional hook (used in tests) to create a confirmed Supabase Auth user upon POS approval. */
+  createAuthUser?: (input: {
+    email: string;
+    password: string;
+    name: string;
+    phone: string;
+  }) => Promise<string>;
   secrets: {
     hmacMasterKey: string;
     webhookSecretToken: string;
@@ -60,6 +69,7 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers':
     'authorization, apikey, content-type, x-client-info, x-cron-secret, x-pos-staff-key, x-pos-staff-id, x-pos-staff-email, x-pos-staff-name, x-pos-staff-roles',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Max-Age': '86400',
 };
 
 const POS_CASHIER_PLUS_ROLES = new Set([
@@ -251,6 +261,88 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
   }
 
   try {
+    const url = new URL(req.url);
+    const route = extractRoutePath(url);
+    const method = req.method.toUpperCase();
+    const nowFn = deps.now ?? (() => new Date());
+
+    // ── PUBLIC WEBSITE MEMBER REGISTRATION ROUTES (No JWT — Sent for POS Staff Approval) ──
+    if (method === 'POST' && route === '/v1/public/member-requests') {
+      const body = (await req.json().catch(() => ({}))) as {
+        name?: string;
+        email?: string;
+        phone?: string;
+        password?: string;
+        initial_pin?: string;
+        notes?: string;
+      };
+      const name = String(body.name ?? '').trim();
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const phone = String(body.phone ?? '').trim();
+      const password = String(body.password ?? '');
+      const initialPin = String(body.initial_pin ?? '').trim();
+
+      if (!name) return errJson(400, 'BAD_REQUEST', 'Full name is required');
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return errJson(400, 'BAD_REQUEST', 'A valid email address is required');
+      }
+      if (!KENYAN_MSISDN_RE.test(phone)) {
+        return errJson(400, 'BAD_REQUEST', 'Phone must be 12 digits starting with 2547 or 2541');
+      }
+      if (password.length < 8) {
+        return errJson(400, 'BAD_REQUEST', 'Password must be at least 8 characters');
+      }
+      if (!/^\d{4}$/.test(initialPin)) {
+        return errJson(400, 'BAD_REQUEST', 'Please choose a 4-digit numeric PIN for POS card transactions');
+      }
+
+      if (await deps.store.getMemberByPhone(phone)) {
+        return errJson(409, 'PHONE_EXISTS', 'A member with this phone number is already registered. Please sign in.');
+      }
+      const existingPending = await deps.store.findPendingRegistrationRequest(email, phone);
+      if (existingPending) {
+        return errJson(
+          409,
+          'REQUEST_PENDING',
+          'A membership application for this email or phone is already pending staff approval.',
+        );
+      }
+
+      const [pinHash, passwordEncrypted] = await Promise.all([
+        hashMemberPin(initialPin),
+        encryptPendingPassword(deps.secrets.hmacMasterKey, password),
+      ]);
+
+      const created = await deps.store.createRegistrationRequest({
+        name,
+        email,
+        phone,
+        pin_hash: pinHash,
+        password_encrypted: passwordEncrypted,
+        notes: body.notes?.trim() || null,
+      });
+
+      return json(201, {
+        request_id: created.request_id,
+        status: created.status,
+        name: created.name,
+        email: created.email,
+        phone: created.phone,
+        message: 'Membership application submitted. Once approved by our staff, you can sign in with your email and password.',
+      });
+    }
+
+    if (method === 'GET' && route === '/v1/public/member-requests/status') {
+      const email = String(url.searchParams.get('email') ?? '').trim().toLowerCase();
+      if (!email) return json(200, { status: 'NONE' });
+      const latest = await deps.store.findLatestRegistrationRequestByEmail(email);
+      if (!latest) return json(200, { status: 'NONE' });
+      return json(200, {
+        status: latest.status,
+        review_notes: latest.review_notes ?? undefined,
+      });
+    }
+
     let caller: SupabaseAuthUser | null = null;
     const bridge = resolvePosStaffBridge(req, deps.secrets.posStaffApiKey);
     if (bridge.attempted) {
@@ -267,11 +359,6 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       if (caller) caller.authMethod = 'jwt';
     }
     if (!caller) return errJson(401, 'UNAUTHORIZED', 'Invalid or missing Supabase JWT or POS Staff Bridge Key');
-
-    const url = new URL(req.url);
-    const route = extractRoutePath(url);
-    const method = req.method.toUpperCase();
-    const nowFn = deps.now ?? (() => new Date());
 
     // ── MEMBER PORTAL ROUTES ───────────────────────────────────────────────
     if (method === 'GET' && route === '/v1/member/profile') {
@@ -638,6 +725,209 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         if (upd.ok) synced += 1;
       }
       return json(200, { synced, eligible_count: eligibleEmails.size });
+    }
+
+    if (method === 'GET' && route === '/v1/members/requests') {
+      const rawStatus = (url.searchParams.get('status') ?? 'PENDING').trim().toUpperCase();
+      const statusFilter =
+        rawStatus === 'ALL'
+          ? undefined
+          : rawStatus === 'APPROVED' || rawStatus === 'REJECTED'
+            ? (rawStatus as 'APPROVED' | 'REJECTED')
+            : ('PENDING' as const);
+      const rows = await deps.store.listRegistrationRequests(statusFilter, 100);
+      const pendingRows =
+        statusFilter === 'PENDING'
+          ? rows
+          : await deps.store.listRegistrationRequests('PENDING', 100);
+      return json(200, {
+        pending_count: pendingRows.length,
+        items: rows.map((r) => ({
+          request_id: r.request_id,
+          name: r.name,
+          email: r.email,
+          phone: r.phone,
+          has_pin: Boolean(r.pin_hash),
+          notes: r.notes ?? undefined,
+          status: r.status,
+          member_id: r.member_id ?? undefined,
+          reviewed_by: r.reviewed_by ?? undefined,
+          reviewed_at: r.reviewed_at ?? undefined,
+          review_notes: r.review_notes ?? undefined,
+          created_at: r.created_at,
+        })),
+      });
+    }
+
+    if (
+      method === 'POST' &&
+      (route === '/v1/members/requests/approve' ||
+        /^\/v1\/members\/requests\/[^/]+\/approve$/.test(route))
+    ) {
+      const body = (await req.json().catch(() => ({}))) as {
+        request_id?: string;
+        review_notes?: string;
+      };
+      const pathMatch = route.match(/^\/v1\/members\/requests\/([^/]+)\/approve$/);
+      const requestId = String(pathMatch?.[1] ?? body.request_id ?? '').trim();
+      if (!requestId) return errJson(400, 'BAD_REQUEST', 'request_id is required');
+
+      const pending = await deps.store.getRegistrationRequestById(requestId);
+      if (!pending) return errJson(404, 'NOT_FOUND', 'Registration request not found');
+      if (pending.status !== 'PENDING') {
+        return errJson(409, 'ALREADY_REVIEWED', `Request has already been ${pending.status.toLowerCase()}`);
+      }
+
+      // Create or attach a pre-confirmed Supabase Auth user (zero email verification step!)
+      let authUserId: string | null = null;
+      if (pending.password_encrypted) {
+        const plainPassword = await decryptPendingPassword(
+          deps.secrets.hmacMasterKey,
+          pending.password_encrypted,
+        );
+        if (deps.createAuthUser) {
+          authUserId = await deps.createAuthUser({
+            email: pending.email,
+            password: plainPassword,
+            name: pending.name,
+            phone: pending.phone,
+          });
+        } else if (deps.secrets.supabaseUrl && deps.secrets.supabaseServiceRoleKey) {
+          const base = deps.secrets.supabaseUrl.replace(/\/+$/, '');
+          const createRes = await fetch(`${base}/auth/v1/admin/users`, {
+            method: 'POST',
+            headers: {
+              apikey: deps.secrets.supabaseServiceRoleKey,
+              Authorization: `Bearer ${deps.secrets.supabaseServiceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              email: pending.email,
+              password: plainPassword,
+              email_confirm: true,
+              user_metadata: { name: pending.name, phone: pending.phone },
+            }),
+          });
+          const createdAuth = (await createRes.json().catch(() => ({}))) as {
+            id?: string;
+            msg?: string;
+            message?: string;
+          };
+          if (createRes.ok && createdAuth.id) {
+            authUserId = createdAuth.id;
+          } else {
+            // If an auth user with this email already existed (e.g. from an earlier attempt), locate & confirm it
+            const listRes = await fetch(`${base}/auth/v1/admin/users?per_page=1000`, {
+              headers: {
+                apikey: deps.secrets.supabaseServiceRoleKey,
+                Authorization: `Bearer ${deps.secrets.supabaseServiceRoleKey}`,
+              },
+            });
+            const listed = (await listRes.json().catch(() => ({}))) as {
+              users?: Array<{ id: string; email?: string }>;
+            };
+            const existingUser = (listed.users ?? []).find(
+              (u) => (u.email ?? '').toLowerCase() === pending.email.toLowerCase(),
+            );
+            if (existingUser) {
+              authUserId = existingUser.id;
+              await fetch(`${base}/auth/v1/admin/users/${encodeURIComponent(existingUser.id)}`, {
+                method: 'PUT',
+                headers: {
+                  apikey: deps.secrets.supabaseServiceRoleKey,
+                  Authorization: `Bearer ${deps.secrets.supabaseServiceRoleKey}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  email_confirm: true,
+                  password: plainPassword,
+                  user_metadata: { name: pending.name, phone: pending.phone },
+                }),
+              });
+            } else {
+              return errJson(
+                502,
+                'AUTH_CREATE_FAILED',
+                createdAuth.msg || createdAuth.message || 'Could not provision member login account',
+              );
+            }
+          }
+        }
+      }
+
+      // Create or update active member profile with chosen 4-digit PIN ready for POS 2FA
+      let member = await deps.store.getMemberByPhone(pending.phone);
+      if (member) {
+        await deps.store.updateMemberProfile(member.member_id, {
+          auth_user_id: authUserId ?? member.auth_user_id ?? null,
+          pin_hash: pending.pin_hash ?? member.pin_hash ?? null,
+          always_require_pin: true,
+          status: 'ACTIVE',
+        });
+        member = (await deps.store.getMemberById(member.member_id)) ?? member;
+      } else {
+        member = await deps.store.createMemberProfile({
+          auth_user_id: authUserId,
+          name: pending.name,
+          phone: pending.phone,
+          pin_hash: pending.pin_hash ?? null,
+        });
+      }
+
+      await deps.store.updateRegistrationRequest(requestId, {
+        status: 'APPROVED',
+        member_id: member.member_id,
+        reviewed_by: caller.name || caller.email || caller.id,
+        reviewed_at: nowFn().toISOString(),
+        review_notes: body.review_notes?.trim() || null,
+        password_encrypted: null, // Wipe encrypted password immediately on approval
+      });
+
+      return json(200, {
+        request_id: requestId,
+        status: 'APPROVED',
+        member: {
+          member_id: member.member_id,
+          name: member.name,
+          phone: member.phone,
+          status: member.status,
+          points_balance: member.points_balance,
+          has_pin: Boolean(member.pin_hash),
+          always_require_pin: true,
+          pin_threshold_points: 0,
+          cards: [],
+        },
+      });
+    }
+
+    if (
+      method === 'POST' &&
+      (route === '/v1/members/requests/reject' ||
+        /^\/v1\/members\/requests\/[^/]+\/reject$/.test(route))
+    ) {
+      const body = (await req.json().catch(() => ({}))) as {
+        request_id?: string;
+        reason?: string;
+      };
+      const pathMatch = route.match(/^\/v1\/members\/requests\/([^/]+)\/reject$/);
+      const requestId = String(pathMatch?.[1] ?? body.request_id ?? '').trim();
+      if (!requestId) return errJson(400, 'BAD_REQUEST', 'request_id is required');
+
+      const pending = await deps.store.getRegistrationRequestById(requestId);
+      if (!pending) return errJson(404, 'NOT_FOUND', 'Registration request not found');
+      if (pending.status !== 'PENDING') {
+        return errJson(409, 'ALREADY_REVIEWED', `Request has already been ${pending.status.toLowerCase()}`);
+      }
+
+      await deps.store.updateRegistrationRequest(requestId, {
+        status: 'REJECTED',
+        reviewed_by: caller.name || caller.email || caller.id,
+        reviewed_at: nowFn().toISOString(),
+        review_notes: body.reason?.trim() || 'Declined by reception staff',
+        password_encrypted: null, // Wipe encrypted password immediately on rejection
+      });
+
+      return json(200, { request_id: requestId, status: 'REJECTED' });
     }
 
     if (method === 'GET' && route === '/v1/members') {

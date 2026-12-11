@@ -247,3 +247,30 @@ export interface MembersProgramSettingsDto {
 export interface ListMembersResponse {
   items: MemberProfileSummary[];
 }
+
+/** Website registration application awaiting POS staff approval */
+export interface MemberRegistrationRequestSummary {
+  request_id: string;
+  name: string;
+  email: string;
+  phone: string;
+  has_pin: boolean;
+  notes?: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  member_id?: string;
+  reviewed_by?: string;
+  reviewed_at?: string;
+  review_notes?: string;
+  created_at: string;
+}
+
+export interface ListMemberRequestsResponse {
+  pending_count: number;
+  items: MemberRegistrationRequestSummary[];
+}
+
+export interface ApproveMemberRequestResponse {
+  request_id: string;
+  status: 'APPROVED';
+  member: MemberProfileSummary;
+}

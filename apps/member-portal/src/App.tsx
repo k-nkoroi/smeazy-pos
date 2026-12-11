@@ -10,44 +10,62 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(() => loadStoredSession());
   const isWaitstaff = Boolean(session?.groups.includes('Waitstaff'));
   const isMember = Boolean(session?.groups.includes('Members')) || !isWaitstaff;
-  const [view, setView] = useState<'member' | 'waitstaff'>(() => (isWaitstaff && !isMember ? 'waitstaff' : 'member'));
+  const [view, setView] = useState<'member' | 'waitstaff'>(() =>
+    isWaitstaff && !isMember ? 'waitstaff' : 'member',
+  );
 
   if (!session) {
     return (
       <AuthPage
         onAuthenticated={(s) => {
           setSession(s);
-          setView(s.groups.includes('Waitstaff') && !s.groups.includes('Members') ? 'waitstaff' : 'member');
+          setView(
+            s.groups.includes('Waitstaff') && !s.groups.includes('Members')
+              ? 'waitstaff'
+              : 'member',
+          );
         }}
       />
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="sticky top-0 z-20 bg-slate-900/95 backdrop-blur border-b border-slate-800">
-        <div className="max-w-4xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+    <div
+      className={
+        cfg.embedded
+          ? 'bg-neutral-50 text-neutral-900 rounded-xl border border-neutral-200 overflow-hidden shadow-sm'
+          : 'min-h-screen bg-neutral-50 text-neutral-900'
+      }
+    >
+      <header className="bg-white border-b border-neutral-200">
+        <div className="max-w-4xl mx-auto px-5 py-3.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <div
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-black text-sm"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-semibold text-sm shrink-0"
               style={{ backgroundColor: cfg.accentColor }}
             >
-              {cfg.clubName[0]?.toUpperCase() || 'S'}
+              {cfg.clubName[0]?.toUpperCase() || 'M'}
             </div>
-            <div>
-              <p className="text-sm font-bold text-white leading-tight">{cfg.clubName}</p>
-              <p className="text-[11px] text-slate-400 truncate max-w-[160px]">{session.name || session.email}</p>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-neutral-900 leading-tight truncate">
+                {cfg.clubName}
+              </p>
+              <p className="text-xs text-neutral-500 truncate max-w-[200px]">
+                {session.name || session.email}
+              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             {isWaitstaff && isMember && (
-              <div className="flex bg-slate-950 p-1 rounded-lg border border-slate-800">
+              <div className="flex bg-neutral-100 p-0.5 rounded-lg border border-neutral-200">
                 <button
                   type="button"
                   onClick={() => setView('member')}
-                  className={`px-2.5 py-1 rounded text-xs font-semibold inline-flex items-center gap-1 ${
-                    view === 'member' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    view === 'member'
+                      ? 'bg-white text-neutral-900 shadow-sm'
+                      : 'text-neutral-600 hover:text-neutral-900'
                   }`}
                 >
                   <Wallet className="w-3.5 h-3.5" /> Wallet
@@ -55,8 +73,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setView('waitstaff')}
-                  className={`px-2.5 py-1 rounded text-xs font-semibold inline-flex items-center gap-1 ${
-                    view === 'waitstaff' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    view === 'waitstaff'
+                      ? 'bg-white text-neutral-900 shadow-sm'
+                      : 'text-neutral-600 hover:text-neutral-900'
                   }`}
                 >
                   <Nfc className="w-3.5 h-3.5" /> NFC POS
@@ -70,16 +90,17 @@ export default function App() {
                 clearStoredSession();
                 setSession(null);
               }}
-              className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white hover:bg-neutral-50 text-neutral-700 text-xs font-medium transition-colors"
               title="Sign Out"
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
             </button>
           </div>
         </div>
       </header>
 
-      <main className="max-w-4xl mx-auto px-4 py-6">
+      <main className="max-w-4xl mx-auto px-5 py-6">
         {view === 'waitstaff' && isWaitstaff ? (
           <WaitstaffTapPage session={session} />
         ) : (

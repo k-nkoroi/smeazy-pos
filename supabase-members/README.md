@@ -1,18 +1,19 @@
 # SMEazy Members' Loyalty & NTAG 21x RFID Wallet — 2nd Free-Tier Supabase Backend
 
-Standalone, \$0/month full-parity backend running on a **second free-tier Supabase project** (completely isolated from Project 1's 35-table POS sync). No AWS account is required; `infra/members-program/` remains available only as an optional fallback.
+Standalone, $0/month full-parity backend running on a **second free-tier Supabase project** (completely isolated from Project 1's 35-table POS sync). No AWS account is required; `infra/members-program/` remains available only as an optional fallback.
 
 ## Architecture & Feature Parity
 
 - **PostgreSQL ACID RPCs (`SELECT ... FOR UPDATE`):** `atomic_credit_mpesa_topup` and `atomic_redeem_ntag21x_points` lock wallet & NTAG 21x card rows atomically, enforce unique idempotency keys and `last_ctr < new_ctr` anti-replay protection, and block direct client balance edits via strict RLS.
-- **Supabase Auth (GoTrue) + Automatic POS Staff Bridge:** Members self-register via Supabase Auth in the WordPress Member Portal PWA. Logged-in SMEazy POS staff (**Cashiers & up** for Members Area; **Waitstaff+** for POS NFC checkout) authenticate automatically via `POS_STAFF_API_KEY` + their existing POS session — **zero manual SQL promotion and zero second login required**.
+- **Website Membership Applications → POS Staff Approval (Zero Email Verification):** Visitors apply on the WordPress Members Portal with their name, M-Pesa phone, email, password, and 4-digit POS PIN (`POST /v1/public/member-requests`, stored in `member_registration_requests` with AES-256-GCM encrypted password). Applications appear in SMEazy POS under **Members → Pending Website Membership Applications** (with a live Sidebar notification badge) for Cashiers+ to **Approve & Add** or **Decline** — approval creates a pre-confirmed Supabase Auth user (`email_confirm: true`), provisions their active `member_profiles` row & 4-digit PIN, and wipes the stored password immediately.
+- **Automatic POS Staff Bridge & Zero-CORS Rust Proxy:** Logged-in SMEazy POS staff (**Cashiers & up** for Members Area; **Waitstaff+** for POS NFC checkout) authenticate automatically via `POS_STAFF_API_KEY` + their existing POS session through the local Rust `POST /members-cloud/proxy` endpoint — **zero CORS failures, zero manual SQL promotion, and zero second login required**.
 - **3 Supabase Edge Functions (`members-api`, `mpesa-webhook`, `stk-reconciler`):** Serve `/v1/...` contracts with mandatory 4-digit Member PIN 2FA on 100% of card transactions.
 - **Durable Postgres `mpesa_callback_queue` + `pg_cron` (every 3 mins):** Buffers Daraja callbacks and reconciles stale STK pushes (also keeping the free-tier project active past Supabase's 7-day inactivity window).
 - **Built-In Smartphone NFC Read/Write:** Any NFC-enabled Android device running SMEazy POS natively reads and writes/locks NTAG 213 / 215 / 216 cards (`SmeazyNfcBridge.kt` + Web NFC).
 
 ---
 
-## Quick Setup (10 Minutes, \$0/month)
+## Quick Setup (10 Minutes, $0/month)
 
 ### 1. Create a 2nd Free-Tier Supabase Project
 

@@ -627,7 +627,11 @@ BEGIN
   LEFT JOIN public.product_categories c ON c.id = i.category_id
   WHERE i.business_id = v_biz.id
     AND i.is_active = 1
-    AND (UPPER(i.sku) = 'CONF-HALL' OR c.department = 'Events')
+    AND (
+      UPPER(COALESCE(i.sku, '')) = 'CONF-HALL'
+      OR LOWER(COALESCE(c.department, '')) = 'events'
+      OR LOWER(COALESCE(i.name, '')) = 'conference hall'
+    )
   ORDER BY i.created_at ASC
   LIMIT 1;
 
@@ -645,7 +649,10 @@ BEGIN
   LEFT JOIN public.accommodation_rooms r ON r.item_id = i.id AND r.business_id = i.business_id
   WHERE i.business_id = v_biz.id
     AND i.is_active = 1
-    AND c.department = 'Accommodation';
+    AND (
+      LOWER(COALESCE(c.department, '')) = 'accommodation'
+      OR LOWER(COALESCE(c.name, '')) IN ('accommodation', 'accomodation')
+    );
 
   RETURN jsonb_build_object(
     'ok', true,
@@ -787,7 +794,11 @@ BEGIN
     FROM public.inventory_items i
     LEFT JOIN public.product_categories c ON c.id = i.category_id
     WHERE i.business_id = p_business_id AND i.is_active = 1
-      AND (UPPER(i.sku) = 'CONF-HALL' OR c.department = 'Events')
+      AND (
+        UPPER(COALESCE(i.sku, '')) = 'CONF-HALL'
+        OR LOWER(COALESCE(c.department, '')) = 'events'
+        OR LOWER(COALESCE(i.name, '')) = 'conference hall'
+      )
     ORDER BY i.created_at ASC LIMIT 1;
 
     v_space_name := 'Conference Hall';
@@ -816,7 +827,10 @@ BEGIN
     WHERE i.id = v_item_id
       AND i.business_id = p_business_id
       AND i.is_active = 1
-      AND c.department = 'Accommodation';
+      AND (
+        LOWER(COALESCE(c.department, '')) = 'accommodation'
+        OR LOWER(COALESCE(c.name, '')) IN ('accommodation', 'accomodation')
+      );
 
     IF NOT FOUND THEN
       RETURN jsonb_build_object('ok', false, 'code', 'NOT_FOUND', 'message', 'Selected room is no longer available.');

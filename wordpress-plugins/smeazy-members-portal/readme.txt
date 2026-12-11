@@ -1,31 +1,18 @@
-=== SMEazy POS — Members Loyalty Portal PWA ===
+=== SMEazy POS — Members Loyalty Portal ===
 Contributors: smeazypos
-Tags: loyalty, members, pwa, mpesa, rfid, nfc, supabase, smeazy pos
-Requires at least: 5.8
-Tested up to: 6.7
+Tags: loyalty, members, mpesa, rfid, nfc, supabase, smeazy pos
+Requires at least: 6.0
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.3.0
+Stable tag: 3.3.1
 License: GPLv2 or later
 
-Full Progressive Web App (PWA) for the SMEazy Members' Loyalty & NTAG 21x RFID Points Wallet, installable on iOS & Android and embeddable on any WordPress page via `[smeazy_members_portal]`.
+Embeds the SMEazy Members' Loyalty & NTAG 21x RFID Points Wallet directly on any WordPress page inside an isolated Shadow DOM container via `[smeazy_members_portal]`.
 
-== Installation (HostAfrica / Any WordPress Site) ==
+== Installation ==
 
-1. Zip the `smeazy-members-portal` folder (including the pre-built `assets/` folder) into `smeazy-members-portal.zip`.
-2. In WordPress Admin, go to **Plugins -> Add New -> Upload Plugin**, upload `smeazy-members-portal.zip`, and click **Activate**.
-3. Go to **Settings -> SMEazy Members Portal**:
-   - Keep provider set to **2nd Free-Tier Supabase Project (Recommended)**.
-   - Enter your **2nd Supabase Project URL** and **Publishable / Anon Key**.
-   - Customize your **Club / Portal Name** (e.g. `Adira Members Club`) and **Brand Accent Color**, then click **Save Members Portal Settings**.
-4. Create a WordPress Page (e.g. `/members`) and insert the shortcode:
-   `[smeazy_members_portal]`
-5. Update `TAP_BASE_URL` in your 2nd Supabase project secrets to `https://yourdomain.co.ke/members` (or `https://yourdomain.co.ke/?smeazy_members_app=1`) so tapping any member's NTAG 21x card opens your hosted portal.
-
-== Features ==
-
-* Member self-registration & sign-in (Supabase Auth on Datastream 2).
-* Live authoritative points balance & immutable transaction ledger.
-* M-Pesa Daraja STK Push wallet top-ups.
-* Mandatory 4-digit Member PIN management for POS card 2FA.
-* One-tap **Freeze Lost Card** protection.
-* Theme-isolated rendering + dynamic `manifest.webmanifest` & Service Worker so members can install the PWA to their phone home screen straight from HostAfrica WordPress.
+1. Set up your 2nd Free-Tier Supabase project following `supabase-members/README.md` (run `schema.sql`, set Edge Function secrets, and deploy `members-api`, `mpesa-webhook`, `stk-reconciler`).
+2. Zip the `smeazy-members-portal` folder (including the pre-built `assets/` folder) into `smeazy-members-portal.zip`.
+3. In WordPress Admin -> Plugins -> Add New -> Upload Plugin, upload `smeazy-members-portal.zip` and activate it.
+4. Go to Settings -> SMEazy Members Portal, paste your 2nd Supabase Project API URL (`https://<ref>.supabase.co`) and Anon/Publishable Key, click **Test Members Cloud Connection**, and save.
+5. Place `[smeazy_members_portal]` on your `/members` WordPress page.

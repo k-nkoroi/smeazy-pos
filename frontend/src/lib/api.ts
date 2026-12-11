@@ -166,6 +166,12 @@ export const authApi = {
     api_base_url?: string
     bridge_mode?: string
   }) => api.put('/members-config', d),
+  membersCloudProxy: (d: {
+    method: string
+    url: string
+    headers?: Record<string, string>
+    body?: unknown
+  }) => api.post('/members-cloud/proxy', d),
   updateSettings:  (d: any) => api.put('/settings', { settings: d }),
   me:              ()       => api.get('/auth/me'),
   listStaffPos:    ()       => api.get('/auth/staff'),

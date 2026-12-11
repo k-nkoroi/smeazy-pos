@@ -1,4 +1,4 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v3.3.0)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v3.3.1)
 
 A modular, production-grade point-of-sale and hospitality management platform built for bars, restaurants, pools, accommodation cottages, and conference venues. **100% offline-first**: the Rust API binary embeds SQLite and applies all schema migrations automatically on first run — no Docker, no local PostgreSQL, and no network connection required to trade. Ships natively for **Windows** and **Android** via Tauri 2, with LAN Network Pairing, dual concurrent Supabase cloud datastreams, built-in Android NFC for NTAG 21x member cards, and turnkey WordPress plugins for online bookings and the Member Portal PWA.
 

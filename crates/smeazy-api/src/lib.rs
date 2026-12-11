@@ -12,6 +12,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 mod health;
 mod discovery;
 mod sync;
+mod members_proxy;
 
 use smeazy_common::middleware::AuthState;
 use smeazy_iam::{routes::iam_routes, service::IamService};
@@ -127,6 +128,7 @@ pub async fn start_server_at(db_path: String, port: String) -> anyhow::Result<()
         .merge(kitchen_routes(kitchen_svc, auth_state.clone()))
         .merge(analytics_routes(analytics_svc, auth_state.clone()))
         .merge(accommodation_routes(accommodation_svc, auth_state.clone()))
+        .merge(members_proxy::members_proxy_routes(auth_state.clone()))
         .merge(sync::sync_routes(sync_state, auth_state))
         .layer(cors)
         .layer(tower_http::trace::TraceLayer::new_for_http());

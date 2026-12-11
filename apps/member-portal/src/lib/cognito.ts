@@ -52,18 +52,32 @@ export interface AuthSession {
 
 const SESSION_KEY = 'smeazy_members_portal_session';
 
+let runtimePortalOverride: WindowPortalRuntimeConfig | null = null;
+
+export function setPortalRuntimeConfig(cfg: WindowPortalRuntimeConfig): void {
+  runtimePortalOverride = cfg;
+}
+
+function normalizeSupabaseUrl(raw: string): string {
+  const u = raw.trim();
+  const dash = u.match(/^https?:\/\/supabase\.com\/dashboard\/project\/([a-z0-9-]+)/i);
+  if (dash) return `https://${dash[1].toLowerCase()}.supabase.co`;
+  return u.replace(/\/(rest|auth)\/v1.*$/i, '').replace(/\/+$/, '');
+}
+
 export function getPortalConfig(): PortalCloudConfig {
   const winCfg: WindowPortalRuntimeConfig =
-    typeof window !== 'undefined' && window.__SMEAZY_MEMBERS_PORTAL_CONFIG__
+    runtimePortalOverride ??
+    (typeof window !== 'undefined' && window.__SMEAZY_MEMBERS_PORTAL_CONFIG__
       ? window.__SMEAZY_MEMBERS_PORTAL_CONFIG__
-      : {};
+      : {});
 
-  const supabaseUrl = (
-    winCfg.supabaseUrl ??
-    ((import.meta.env.VITE_MEMBERS_SUPABASE_URL as string) || '')
-  ).replace(/\/+$/, '');
-  const supabaseAnonKey =
-    winCfg.supabaseAnonKey ?? ((import.meta.env.VITE_MEMBERS_SUPABASE_ANON_KEY as string) || '');
+  const supabaseUrl = normalizeSupabaseUrl(
+    winCfg.supabaseUrl ?? ((import.meta.env.VITE_MEMBERS_SUPABASE_URL as string) || ''),
+  );
+  const supabaseAnonKey = (
+    winCfg.supabaseAnonKey ?? ((import.meta.env.VITE_MEMBERS_SUPABASE_ANON_KEY as string) || '')
+  ).trim();
   const rawProvider = (
     winCfg.provider ??
     ((import.meta.env.VITE_MEMBERS_PROVIDER as string) || '')
@@ -89,8 +103,8 @@ export function getPortalConfig(): PortalCloudConfig {
     supabaseUrl,
     supabaseAnonKey,
     apiBaseUrl,
-    clubName: winCfg.clubName?.trim() || 'SMEazy Members Club',
-    accentColor: winCfg.accentColor?.trim() || '#4F46E5',
+    clubName: winCfg.clubName?.trim() || 'Members Portal',
+    accentColor: winCfg.accentColor?.trim() || '#18181B',
     embedded: Boolean(winCfg.embedded),
     swUrl: winCfg.swUrl,
   };
@@ -129,31 +143,58 @@ async function cognitoCall<T>(target: string, body: Record<string, unknown>): Pr
   return json;
 }
 
-export async function cognitoSignUp(params: {
+export async function submitMemberRegistrationRequest(params: {
   email: string;
   password: string;
   name: string;
   phone: string;
-}): Promise<void> {
+  initialPin: string;
+}): Promise<{ request_id: string; status: string; message: string }> {
   const cfg = getPortalConfig();
   if (cfg.provider === 'supabase') {
     if (!cfg.supabaseUrl || !cfg.supabaseAnonKey) {
-      throw new Error('Configure VITE_MEMBERS_SUPABASE_URL and VITE_MEMBERS_SUPABASE_ANON_KEY');
+      throw new Error('Members Supabase connection is not configured yet.');
     }
-    const res = await fetch(`${cfg.supabaseUrl}/auth/v1/signup`, {
+    const headers: Record<string, string> = {
+      apikey: cfg.supabaseAnonKey,
+      'Content-Type': 'application/json',
+    };
+    if (cfg.supabaseAnonKey.split('.').length === 3) {
+      headers.Authorization = `Bearer ${cfg.supabaseAnonKey}`;
+    }
+    const res = await fetch(`${cfg.apiBaseUrl}/v1/public/member-requests`, {
       method: 'POST',
-      headers: { apikey: cfg.supabaseAnonKey, 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
+        name: params.name.trim(),
         email: params.email.trim().toLowerCase(),
+        phone: params.phone.trim(),
         password: params.password,
-        data: { name: params.name.trim(), phone: params.phone.trim() },
+        initial_pin: params.initialPin.trim(),
       }),
     });
-    const json = (await res.json()) as { msg?: string; error_description?: string };
+    const json = (await res.json().catch(() => ({}))) as {
+      request_id?: string;
+      status?: string;
+      message?: string;
+      error?: string;
+    };
     if (!res.ok) {
-      throw new Error(json.error_description || json.msg || `Supabase sign-up failed (${res.status})`);
+      throw new Error(
+        json.message ||
+          json.error ||
+          (res.status === 404
+            ? 'Members registration endpoint is not deployed yet on Supabase Project 2.'
+            : `Registration request failed (${res.status})`),
+      );
     }
-    return;
+    return {
+      request_id: json.request_id ?? '',
+      status: json.status ?? 'PENDING',
+      message:
+        json.message ??
+        'Your membership application has been sent to reception for staff approval.',
+    };
   }
 
   const e164Phone = params.phone.startsWith('+') ? params.phone : `+${params.phone}`;
@@ -167,32 +208,37 @@ export async function cognitoSignUp(params: {
       { Name: 'phone_number', Value: e164Phone },
     ],
   });
+  return {
+    request_id: '',
+    status: 'PENDING',
+    message: 'Your membership application has been submitted.',
+  };
 }
 
-export async function cognitoConfirmSignUp(email: string, code: string): Promise<void> {
+export async function checkRegistrationRequestStatus(
+  email: string,
+): Promise<{ status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'NONE'; review_notes?: string }> {
   const cfg = getPortalConfig();
-  if (cfg.provider === 'supabase') {
-    const res = await fetch(`${cfg.supabaseUrl}/auth/v1/verify`, {
-      method: 'POST',
-      headers: { apikey: cfg.supabaseAnonKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'signup',
-        email: email.trim().toLowerCase(),
-        token: code.trim(),
-      }),
-    });
-    const json = (await res.json()) as { msg?: string; error_description?: string };
-    if (!res.ok) {
-      throw new Error(json.error_description || json.msg || `Verification failed (${res.status})`);
-    }
-    return;
+  if (cfg.provider !== 'supabase' || !cfg.apiBaseUrl || !cfg.supabaseAnonKey) {
+    return { status: 'NONE' };
   }
-
-  await cognitoCall('ConfirmSignUp', {
-    ClientId: cfg.userPoolClientId,
-    Username: email.trim().toLowerCase(),
-    ConfirmationCode: code.trim(),
-  });
+  try {
+    const headers: Record<string, string> = { apikey: cfg.supabaseAnonKey };
+    if (cfg.supabaseAnonKey.split('.').length === 3) {
+      headers.Authorization = `Bearer ${cfg.supabaseAnonKey}`;
+    }
+    const res = await fetch(
+      `${cfg.apiBaseUrl}/v1/public/member-requests/status?email=${encodeURIComponent(email.trim().toLowerCase())}`,
+      { headers },
+    );
+    if (!res.ok) return { status: 'NONE' };
+    return (await res.json()) as {
+      status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'NONE';
+      review_notes?: string;
+    };
+  } catch {
+    return { status: 'NONE' };
+  }
 }
 
 export async function cognitoSignIn(email: string, password: string): Promise<AuthSession> {
@@ -222,7 +268,20 @@ export async function cognitoSignIn(email: string, password: string): Promise<Au
       msg?: string;
     };
     if (!res.ok || !json.access_token) {
-      throw new Error(json.error_description || json.msg || 'Supabase sign-in failed');
+      const reqState = await checkRegistrationRequestStatus(email);
+      if (reqState.status === 'PENDING') {
+        throw new Error(
+          'Your membership application is awaiting staff approval at reception. You can sign in as soon as it is approved.',
+        );
+      }
+      if (reqState.status === 'REJECTED') {
+        throw new Error(
+          reqState.review_notes
+            ? `Your membership application was declined: ${reqState.review_notes}`
+            : 'Your membership application was declined. Please contact reception.',
+        );
+      }
+      throw new Error(json.error_description || json.msg || 'Invalid email or password');
     }
     const appRole = String(json.user?.app_metadata?.role ?? '').toLowerCase();
     const isWaitstaff =

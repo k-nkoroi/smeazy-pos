@@ -213,6 +213,74 @@ export async function signInWaitstaffAws(email: string, password: string): Promi
   return session;
 }
 
+/**
+ * Zero-CORS fetch adapter routing Datastream 2 requests through the local Rust
+ * SMEazy POS server (`POST /members-cloud/proxy`), completely eliminating Tauri
+ * WebView CORS preflight "Failed to fetch" errors and surfacing clear HTTP diagnostics.
+ */
+const posMembersProxyFetch: typeof fetch = async (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {};
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [k, v] of init.headers) headers[k] = v;
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+  let parsedBody: unknown = undefined;
+  if (typeof init?.body === 'string' && init.body.trim()) {
+    try {
+      parsedBody = JSON.parse(init.body);
+    } catch {
+      parsedBody = init.body;
+    }
+  }
+
+  try {
+    const res = await authApi.membersCloudProxy({
+      method,
+      url,
+      headers,
+      body: parsedBody,
+    });
+    const payload = res.data?.data as { status: number; body: string } | undefined;
+    if (!payload) {
+      throw new Error('Empty response from local Members Cloud proxy');
+    }
+    let bodyText = payload.body ?? '';
+    if (payload.status === 404 && url.includes('/functions/v1/members-api')) {
+      const hasJsonMsg = bodyText.includes('"message"');
+      if (!hasJsonMsg) {
+        bodyText = JSON.stringify({
+          code: 'EDGE_FUNCTION_NOT_DEPLOYED',
+          message:
+            'Supabase Edge Function "members-api" returned 404. Deploy it on your 2nd Supabase project: npx supabase functions deploy members-api --no-verify-jwt',
+        });
+      }
+    }
+    return new Response(bodyText, {
+      status: payload.status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  } catch (err: any) {
+    // If local proxy endpoint isn't reachable (e.g. standalone web preview), fall back to native fetch
+    const serverMsg = err?.response?.data?.error?.message;
+    if (serverMsg) {
+      throw new Error(serverMsg);
+    }
+    if (err?.response?.status === 404) {
+      return globalThis.fetch(input, init);
+    }
+    throw err;
+  }
+};
+
 export function createMembersApiClient(): MembersApiClient {
   const cfg = loadMembersProgramConfig();
   return new MembersApiClient({
@@ -226,6 +294,7 @@ export function createMembersApiClient(): MembersApiClient {
       if (!s) throw new Error('Configure POS Staff Bridge Key in Cloud Setup or sign in with your Members Waitstaff account');
       return s.idToken;
     },
+    fetchFn: posMembersProxyFetch,
   });
 }
 

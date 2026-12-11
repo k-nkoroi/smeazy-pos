@@ -28,6 +28,7 @@ import type {
   MemberCardRow,
   MemberLedgerRow,
   MemberProfileRow,
+  MemberRegistrationRequestRow,
   MpesaCallbackQueueRow,
   PosQuoteRow,
   ProgramSettings,
@@ -42,6 +43,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
   locks = new Map<string, IdemLockRow>();
   quotes = new Map<string, PosQuoteRow>();
   queue = new Map<string, MpesaCallbackQueueRow>();
+  requests = new Map<string, MemberRegistrationRequestRow>();
   settings: ProgramSettings = {
     kesToPointsRate: 1,
     pinThresholdPoints: 500,
@@ -215,6 +217,82 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
   ) {
     const row = this.queue.get(id);
     if (row) Object.assign(row, patch);
+  }
+
+  async createRegistrationRequest(input: {
+    name: string;
+    email: string;
+    phone: string;
+    pin_hash?: string | null;
+    password_encrypted?: string | null;
+    notes?: string | null;
+  }): Promise<MemberRegistrationRequestRow> {
+    const now = this.nowFn().toISOString();
+    const row: MemberRegistrationRequestRow = {
+      request_id: crypto.randomUUID(),
+      name: input.name,
+      email: input.email.toLowerCase(),
+      phone: input.phone,
+      pin_hash: input.pin_hash ?? null,
+      password_encrypted: input.password_encrypted ?? null,
+      notes: input.notes ?? null,
+      status: 'PENDING',
+      created_at: now,
+      updated_at: now,
+    };
+    this.requests.set(row.request_id, row);
+    return row;
+  }
+
+  async listRegistrationRequests(
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED',
+    limit = 100,
+  ): Promise<MemberRegistrationRequestRow[]> {
+    return Array.from(this.requests.values())
+      .filter((r) => !status || r.status === status)
+      .slice(0, limit);
+  }
+
+  async getRegistrationRequestById(requestId: string): Promise<MemberRegistrationRequestRow | null> {
+    return this.requests.get(requestId) ?? null;
+  }
+
+  async findLatestRegistrationRequestByEmail(
+    email: string,
+  ): Promise<MemberRegistrationRequestRow | null> {
+    const clean = email.trim().toLowerCase();
+    return (
+      Array.from(this.requests.values())
+        .filter((r) => r.email.toLowerCase() === clean)
+        .reverse()[0] ?? null
+    );
+  }
+
+  async findPendingRegistrationRequest(
+    email: string,
+    phone: string,
+  ): Promise<MemberRegistrationRequestRow | null> {
+    const cleanEmail = email.trim().toLowerCase();
+    return (
+      Array.from(this.requests.values()).find(
+        (r) => r.status === 'PENDING' && (r.email.toLowerCase() === cleanEmail || r.phone === phone),
+      ) ?? null
+    );
+  }
+
+  async updateRegistrationRequest(
+    requestId: string,
+    patch: Partial<
+      Pick<
+        MemberRegistrationRequestRow,
+        'status' | 'member_id' | 'reviewed_by' | 'reviewed_at' | 'review_notes' | 'password_encrypted'
+      >
+    >,
+  ): Promise<MemberRegistrationRequestRow> {
+    const cur = this.requests.get(requestId);
+    if (!cur) throw new Error('Registration request not found');
+    Object.assign(cur, patch, { updated_at: this.nowFn().toISOString() });
+    return cur;
   }
 
   async atomicCreditMpesaTopUp(params: {
@@ -748,4 +826,107 @@ test('Automatic POS Staff Bridge authorization (Cashier+ full Members Area, Wait
     fetchFn: mockFetch,
   });
   await assert.rejects(() => storekeeperClient.requestPosQuote({ pos_order_id: 'ORD-X', regular_total_kes: 500 }), /not authorized/i);
+});
+
+test('Website member registration (no email verification) -> POS Cashier+ approval -> active member with PIN', async () => {
+  const store = new InMemorySupabaseMembersStore();
+  let createdAuthPayload: { email: string; password: string; name: string; phone: string } | null = null;
+  const deps: RouterDeps = {
+    store,
+    daraja: {
+      initiateStkPush: async () => ({
+        MerchantRequestID: 'M',
+        CheckoutRequestID: 'C',
+        ResponseCode: '0',
+        ResponseDescription: 'OK',
+        CustomerMessage: 'OK',
+      }),
+      queryStkStatus: async () => ({ ResultCode: '0', ResultDesc: 'OK' }),
+    },
+    verifyAuthToken: async () => null,
+    createAuthUser: async (input) => {
+      createdAuthPayload = input;
+      return 'auth-uid-approved-001';
+    },
+    secrets: {
+      hmacMasterKey: 'b'.repeat(64),
+      webhookSecretToken: 'wh-secret',
+      cronSecret: 'cron-secret',
+      webhookPublicBaseUrl: 'https://proj2.supabase.co/functions/v1/mpesa-webhook',
+      tapBaseUrl: 'https://adira.co.ke/members',
+      posStaffApiKey: 'pos-bridge-secret-key',
+    },
+  };
+
+  // 1. Visitor submits application on website (public endpoint, no JWT, no email verification code)
+  const submitRes = await handleMembersApiRequest(
+    new Request('https://proj2.supabase.co/functions/v1/members-api/v1/public/member-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: 'anon-key' },
+      body: JSON.stringify({
+        name: 'James Brown',
+        email: 'james@adira.co.ke',
+        phone: '254758919311',
+        password: 'StrongPassword123',
+        initial_pin: '2580',
+      }),
+    }),
+    deps,
+  );
+  assert.equal(submitRes.status, 201);
+  const submitted = (await submitRes.json()) as { request_id: string; status: string };
+  assert.equal(submitted.status, 'PENDING');
+
+  // 2. Pending status endpoint reports PENDING while waiting for POS approval
+  const statusRes = await handleMembersApiRequest(
+    new Request(
+      'https://proj2.supabase.co/functions/v1/members-api/v1/public/member-requests/status?email=james%40adira.co.ke',
+      { method: 'GET', headers: { apikey: 'anon-key' } },
+    ),
+    deps,
+  );
+  const statusBody = (await statusRes.json()) as { status: string };
+  assert.equal(statusBody.status, 'PENDING');
+
+  // 3. POS Cashier sees pending request and approves it
+  const mockFetch: typeof fetch = async (input, init) => {
+    return handleMembersApiRequest(new Request(String(input), init), deps);
+  };
+  const cashierClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://proj2.supabase.co',
+      supabaseAnonKey: 'anon-key',
+      posStaffApiKey: 'pos-bridge-secret-key',
+    },
+    getPosStaffIdentity: () => ({
+      id: 'staff-1',
+      email: 'cashier@adira.co.ke',
+      name: 'CoTR Admin',
+      roles: ['entrepreneur'],
+    }),
+    fetchFn: mockFetch,
+  });
+
+  const pendingList = await cashierClient.listRegistrationRequests('PENDING');
+  assert.equal(pendingList.pending_count, 1);
+  assert.equal(pendingList.items[0].name, 'James Brown');
+
+  const approved = await cashierClient.approveRegistrationRequest(submitted.request_id);
+  assert.equal(approved.status, 'APPROVED');
+  assert.equal(approved.member.name, 'James Brown');
+  assert.equal(approved.member.has_pin, true);
+  assert.equal(createdAuthPayload?.email, 'james@adira.co.ke');
+  assert.equal(createdAuthPayload?.password, 'StrongPassword123');
+
+  // Password ciphertext must be wiped immediately after approval
+  const storedReq = await store.getRegistrationRequestById(submitted.request_id);
+  assert.equal(storedReq?.password_encrypted, null);
+
+  // Member now appears in active directory and pending queue is empty
+  const dir = await cashierClient.listMembers('James');
+  assert.equal(dir.items.length, 1);
+  const afterPending = await cashierClient.listRegistrationRequests('PENDING');
+  assert.equal(afterPending.pending_count, 0);
 });

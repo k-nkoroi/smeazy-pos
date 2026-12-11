@@ -72,9 +72,7 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
     try {
       const ev = await readNtag21xCard({ timeoutMs: 30_000 });
       setTapEvent(ev);
-      if (ev.ndefUri) {
-        setManualPayload(ev.ndefUri);
-      }
+      if (ev.ndefUri) setManualPayload(ev.ndefUri);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'NFC scan failed');
     } finally {
@@ -118,52 +116,52 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
 
   return (
     <div className="space-y-5">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-        <div className="flex items-center justify-between gap-2 mb-3">
+      <div className="bg-white border border-neutral-200 rounded-xl p-5">
+        <div className="flex items-center justify-between gap-2 mb-2">
           <div className="flex items-center gap-2">
-            <Nfc className="w-5 h-5 text-indigo-400" />
-            <h2 className="text-base font-bold text-white">Waitstaff Smartphone NFC Redemption</h2>
+            <Nfc className="w-4 h-4 text-neutral-700" />
+            <h2 className="text-sm font-semibold text-neutral-900">Waitstaff NFC Redemption</h2>
           </div>
           <span
-            className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+            className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
               nfcCaps.supported && nfcCaps.enabled
-                ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
-                : 'bg-amber-950 text-amber-300 border border-amber-700/60'
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
             }`}
           >
             NFC: {nfcCaps.driver}
           </span>
         </div>
-        <p className="text-xs text-slate-400">
-          Quote a POS order, tap the member&apos;s NTAG 21x card on the back of this smartphone, and close the POS ticket with the approved receipt reference.
+        <p className="text-xs text-neutral-500">
+          Quote a POS order, tap the member&apos;s NTAG 21x card, and confirm with their 4-digit PIN.
         </p>
       </div>
 
       {error && (
-        <div className="p-3.5 rounded-xl bg-rose-950/70 border border-rose-700 text-rose-200 text-sm flex items-center gap-2">
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm flex items-center gap-2">
           <XCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       {approved ? (
-        <div className="bg-emerald-950/50 border border-emerald-600/60 rounded-2xl p-6 space-y-4">
+        <div className="bg-white border border-emerald-300 rounded-xl p-6 space-y-4">
           <div className="flex items-center gap-3">
-            <CheckCircle2 className="w-8 h-8 text-emerald-400" />
+            <CheckCircle2 className="w-7 h-7 text-emerald-700" />
             <div>
-              <h3 className="text-lg font-black text-white">REDEMPTION APPROVED</h3>
-              <p className="text-xs text-emerald-200">
+              <h3 className="text-base font-semibold text-neutral-900">Redemption Approved</h3>
+              <p className="text-xs text-neutral-600">
                 Member: <strong>{approved.member_name}</strong> · Remaining Balance:{' '}
                 <strong>{approved.remaining_points.toLocaleString()} pts</strong>
               </p>
             </div>
           </div>
 
-          <div className="p-4 rounded-xl bg-slate-950 border border-emerald-700/50 space-y-1.5 text-sm">
-            <p className="text-slate-400 text-xs">MANUAL_BRIDGE POS Closure Reference:</p>
-            <p className="text-xl font-mono font-black text-emerald-300">{approved.receipt_ref}</p>
+          <div className="p-4 rounded-lg bg-neutral-50 border border-neutral-200 space-y-1.5 text-sm">
+            <p className="text-neutral-500 text-xs">POS Closure Reference</p>
+            <p className="text-xl font-mono font-bold text-neutral-900">{approved.receipt_ref}</p>
             {quote && (
-              <p className="text-xs text-slate-300">
+              <p className="text-xs text-neutral-600">
                 Apply member discount <strong>KES {quote.discount_applied_kes.toFixed(2)}</strong> and tender{' '}
                 <strong>KES {quote.member_total_kes.toFixed(2)}</strong> under <strong>Member Points</strong>.
               </p>
@@ -173,30 +171,30 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
           <button
             type="button"
             onClick={resetFlow}
-            className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-sm"
+            style={{ backgroundColor: cfg.accentColor }}
+            className="w-full py-2.5 rounded-lg hover:opacity-90 text-white font-semibold text-sm"
           >
             Start Next Redemption
           </button>
         </div>
       ) : (
         <>
-          {/* Step 1: Quote */}
-          <form onSubmit={handleRequestQuote} className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-bold text-white">1. Request Member Quote</h3>
+          <form onSubmit={handleRequestQuote} className="bg-white border border-neutral-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-neutral-900">1. Request Member Quote</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs text-slate-400 mb-1">POS Order ID / Ticket #</label>
+                <label className="block text-xs font-medium text-neutral-600 mb-1">POS Order ID / Ticket #</label>
                 <input
                   type="text"
                   required
                   value={posOrderId}
                   onChange={(e) => setPosOrderId(e.target.value)}
                   placeholder="ORD-1042"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-mono"
+                  className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono"
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Regular Order Total (KES)</label>
+                <label className="block text-xs font-medium text-neutral-600 mb-1">Regular Order Total (KES)</label>
                 <input
                   type="number"
                   required
@@ -205,38 +203,38 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
                   value={regularTotal}
                   onChange={(e) => setRegularTotal(e.target.value)}
                   placeholder="1500"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-semibold"
+                  className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-medium"
                 />
               </div>
             </div>
             <button
               type="submit"
               disabled={busy}
-              className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold"
+              style={{ backgroundColor: cfg.accentColor }}
+              className="px-5 py-2 rounded-lg hover:opacity-90 text-white text-xs font-semibold"
             >
-              {busy ? 'Quoting…' : 'Calculate Member Total'}
+              {busy ? 'Calculating...' : 'Calculate Member Total'}
             </button>
           </form>
 
-          {/* Step 2: Tap NTAG 21x & Redeem */}
           {quote && (
-            <form onSubmit={handleRedeem} className="bg-slate-900 border border-indigo-600/40 rounded-2xl p-5 space-y-4">
-              <div className="grid grid-cols-3 gap-3 p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-center">
+            <form onSubmit={handleRedeem} className="bg-white border border-neutral-300 rounded-xl p-5 space-y-4">
+              <div className="grid grid-cols-3 gap-3 p-3.5 rounded-lg bg-neutral-50 border border-neutral-200 text-center">
                 <div>
-                  <p className="text-[11px] text-slate-400">Member Discount</p>
-                  <p className="text-sm font-bold text-emerald-400">
+                  <p className="text-[11px] text-neutral-500">Member Discount</p>
+                  <p className="text-sm font-semibold text-emerald-700">
                     -KES {quote.discount_applied_kes.toLocaleString()}
                   </p>
                 </div>
                 <div>
-                  <p className="text-[11px] text-slate-400">Member Total</p>
-                  <p className="text-sm font-black text-white">
+                  <p className="text-[11px] text-neutral-500">Member Total</p>
+                  <p className="text-sm font-semibold text-neutral-900">
                     KES {quote.member_total_kes.toLocaleString()}
                   </p>
                 </div>
                 <div>
-                  <p className="text-[11px] text-slate-400">Points Needed</p>
-                  <p className="text-sm font-black text-indigo-300">
+                  <p className="text-[11px] text-neutral-500">Points Needed</p>
+                  <p className="text-sm font-semibold text-neutral-900">
                     {quote.points_required.toLocaleString()} pts
                   </p>
                 </div>
@@ -244,12 +242,15 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-white">2. Tap Member NTAG 21x Card</h3>
+                  <h3 className="text-sm font-semibold text-neutral-900">2. Tap Member Card</h3>
                   {scanning && (
                     <button
                       type="button"
-                      onClick={() => { cancelNfcOperation(); setScanning(false); }}
-                      className="text-xs text-rose-300 underline"
+                      onClick={() => {
+                        cancelNfcOperation();
+                        setScanning(false);
+                      }}
+                      className="text-xs text-red-700 underline"
                     >
                       Cancel scan
                     </button>
@@ -261,14 +262,14 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
                     type="button"
                     onClick={handleTapCard}
                     disabled={scanning}
-                    className="w-full py-4 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border-2 border-dashed border-indigo-400 text-indigo-200 font-bold text-sm flex items-center justify-center gap-2"
+                    className="w-full py-3.5 rounded-lg bg-neutral-50 hover:bg-neutral-100 border border-dashed border-neutral-400 text-neutral-900 font-semibold text-sm flex items-center justify-center gap-2"
                   >
-                    <Radio className={`w-5 h-5 ${scanning ? 'animate-ping' : ''}`} />
+                    <Radio className={`w-4 h-4 ${scanning ? 'animate-ping' : ''}`} />
                     {scanning
-                      ? 'Hold NTAG 21x card flat against back of phone…'
+                      ? 'Hold card flat against device...'
                       : tapEvent
-                        ? `Card Read (UID ${tapEvent.uid}) — Tap Again to Rescan`
-                        : 'Tap Member NTAG 21x Card on Smartphone'}
+                        ? `Card Read (UID ${tapEvent.uid}) — Tap Again`
+                        : 'Tap Member NTAG 21x Card'}
                   </button>
                 )}
 
@@ -276,14 +277,14 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
                   type="text"
                   value={manualPayload}
                   onChange={(e) => setManualPayload(e.target.value)}
-                  placeholder="NFC tap URI or UID:CTR:TOKEN (auto-filled on smartphone tap)"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                  placeholder="NFC tap URI or UID:CTR:TOKEN"
+                  className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-xs font-mono"
                 />
               </div>
 
               <div>
-                <label className="block text-xs text-slate-400 mb-1">
-                  Member 4-Digit 2FA PIN (Required on all card transactions)
+                <label className="block text-xs font-medium text-neutral-600 mb-1">
+                  Member 4-Digit Transaction PIN
                 </label>
                 <input
                   type="password"
@@ -294,17 +295,18 @@ export default function WaitstaffTapPage({ session }: WaitstaffTapPageProps) {
                   value={memberPin}
                   onChange={(e) => setMemberPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
                   placeholder="••••"
-                  className="w-48 px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest"
+                  className="w-48 px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono tracking-widest"
                 />
               </div>
 
               <button
                 type="submit"
                 disabled={busy || !manualPayload.trim() || memberPin.length !== 4}
-                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
+                style={{ backgroundColor: cfg.accentColor }}
+                className="w-full py-2.5 rounded-lg hover:opacity-90 disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2"
               >
                 <ShieldCheck className="w-4 h-4" />
-                {busy ? 'Verifying & Deducting Points…' : `Approve Redemption (${quote.points_required} pts)`}
+                {busy ? 'Verifying & Deducting Points...' : `Approve Redemption (${quote.points_required} pts)`}
               </button>
             </form>
           )}

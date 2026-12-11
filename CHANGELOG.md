@@ -4,6 +4,18 @@ All notable changes to SMEazy POS are documented in this file.
 
 ---
 
+## v3.3.1
+
+### Zero-CORS Members Cloud Proxy & POS Approval Workflow for Website Signups
+- **Eliminated `Failed to fetch` CORS Errors (`crates/smeazy-api/src/members_proxy.rs`, `frontend/src/lib/membersBridge.ts`):** Added authenticated server-side proxy `POST /members-cloud/proxy` so Tauri Desktop & Android WebViews route Datastream 2 requests through Rust `reqwest` with zero CORS preflight failures and clear HTTP/Edge Function diagnostics.
+- **Website Member Registration → POS Staff Approval (Zero Email Verification Stage):** Removed the 6-digit email verification stage and `Verify` tab from the website Member Portal (`apps/member-portal/` & `wordpress-plugins/smeazy-members-portal/`). Visitors submit a registration request (Name, M-Pesa Phone, Email, Password, 4-Digit POS Card PIN) to `public.member_registration_requests` (`POST /v1/public/member-requests`); authorized POS staff (Cashiers+) see a Sidebar badge and **Pending Website Membership Applications** queue in **Members Area** (`GET /v1/members/requests`, `POST /v1/members/requests/:id/approve`, `POST /v1/members/requests/:id/reject`). Approval creates the pre-confirmed Supabase Auth user (`email_confirm: true`), wipes the encrypted pending password, and adds the member immediately to the active directory.
+- **WordPress 7.2 Plugin Fixes & Editorial Redesign (`wordpress-plugins/`):**
+  - `SMEazy Bookings`: Added automatic URL normalization, dual JWT + `sb_publishable_` key support, automatic PostgREST table fallback on 404 RPCs, case-insensitive `Accommodation`/`Accomodation` room matching, fixed unresponsive Conference Hall selection, and removed all emojis and gradient styles.
+  - `SMEazy Members Portal`: Replaced `<iframe>`, `template_redirect`, and root-scoped Service Worker with an isolated **Shadow DOM** host (`attachShadow({ mode: 'open' })`), automatic cleanup of any legacy service worker, clean light/neutral styling, and WP Admin connection testing.
+- **Members Area UI Fixes:** Fixed white-on-light heading contrast (`text-slate-900`) and literal `\$0/mo` string in `MembersProgramPage.tsx`.
+
+---
+
 ## v3.3.0
 
 ### Room Double-Booking Prevention
