@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { LogOut, Nfc, Wallet } from 'lucide-react';
-import { clearStoredSession, loadStoredSession, type AuthSession } from './lib/cognito';
+import { clearStoredSession, getPortalConfig, loadStoredSession, type AuthSession } from './lib/cognito';
 import AuthPage from './pages/AuthPage';
 import MemberDashboard from './pages/MemberDashboard';
 import WaitstaffTapPage from './pages/WaitstaffTapPage';
 
 export default function App() {
+  const cfg = getPortalConfig();
   const [session, setSession] = useState<AuthSession | null>(() => loadStoredSession());
   const isWaitstaff = Boolean(session?.groups.includes('Waitstaff'));
   const isMember = Boolean(session?.groups.includes('Members')) || !isWaitstaff;
@@ -27,11 +28,14 @@ export default function App() {
       <header className="sticky top-0 z-20 bg-slate-900/95 backdrop-blur border-b border-slate-800">
         <div className="max-w-4xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-black text-sm">
-              S
+            <div
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-black text-sm"
+              style={{ backgroundColor: cfg.accentColor }}
+            >
+              {cfg.clubName[0]?.toUpperCase() || 'S'}
             </div>
             <div>
-              <p className="text-sm font-bold text-white leading-tight">SMEazy Members</p>
+              <p className="text-sm font-bold text-white leading-tight">{cfg.clubName}</p>
               <p className="text-[11px] text-slate-400 truncate max-w-[160px]">{session.name || session.email}</p>
             </div>
           </div>

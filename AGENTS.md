@@ -1,6 +1,6 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.2.1.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.0.
 
 If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
 
@@ -34,6 +34,14 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.3.0)
+
+- **Room & Conference Hall Double-Booking Prevention (`crates/smeazy-accommodation`, `crates/smeazy-pos`, `frontend/src/pages/PosOrderPage.tsx`)**: Added pre-insert `validate_space_available_for_order` guard inside `PosService::add_item` (returning `409 Conflict` if a room is already `occupied` by another order, `readying`, or reserved today for another guest, or if the Conference Hall is booked today by another guest/order; adding extra nights to the _same_ open order remains permitted). Guarded manual `set_occupied` on the Accommodation board against double-occupying `occupied`/`readying` rooms, and surfaced live availability pills + disabled states in `PosOrderPage.tsx`.
+- **Bookings Calendar, Conference Hall (KES 3,000 Flat), & Unread Web Notification Flag (`migrations/1002_v3_3_0_bookings_and_conference_hall.sql`)**: Added `bookings` table (synced as table #35 in `crates/smeazy-api/src/sync.rs`), auto-provisioned system-managed `Conference & Events` (`department = 'Events'`, `is_system = 1`) + `Conference Hall` (`CONF-HALL`, KES 3,000 flat/day, non-stocked, excluded from Inventory & Stock Takes), built interactive `/bookings` calendar (`BookingsPage.tsx`) with one-click **Check In → POS Order**, and added Sidebar unread badge polling `/bookings/unread-count` for incoming `source = 'web', is_read = 0` reservations.
+- **WordPress Plugins (`wordpress-plugins/smeazy-bookings/` & `wordpress-plugins/smeazy-members-portal/`)**: Built two self-contained, HostAfrica-ready WordPress plugins. `smeazy-bookings` (`[smeazy_bookings]`) uses 4 safe `SECURITY DEFINER` RPCs in `supabase/full_schema.sql` (`get_public_businesses`, `get_public_booking_catalog`, `get_public_booked_dates`, `create_public_web_booking` with `pg_advisory_xact_lock`) for a theme-scoped multi-step wizard. `smeazy-members-portal` (`[smeazy_members_portal]`) ships pre-built assets from `apps/member-portal` (`npm run build:wp`), serves a theme-isolated same-origin PWA (`?smeazy_members_app=1`, dynamic manifest & SW), and injects runtime config via `window.__SMEAZY_MEMBERS_PORTAL_CONFIG__`.
+- **Automatic Cashier+ & Waitstaff Members Cloud Authorization**: Added `GET/PUT /members-config` (`crates/smeazy-iam`, persisted in SQLite `business_settings`), `POS_STAFF_API_KEY` header verification in `supabase-members` Edge Functions (`x-pos-staff-key` + `x-pos-staff-roles` + `POST /v1/staff/sync-roles`), and automatic `hydrateMembersConfigFromServer()` on POS login so Cashiers+ and Waitstaff require zero second login and zero manual SQL role promotion.
+- **Supabase Project 1 Clean Reset & Documentation Split**: Added `supabase/reset_and_recreate.sql` (`DROP TABLE ... CASCADE` + full v3.3.0 schema + `NOTIFY pgrst, 'reload schema'`), moved all historical changelogs out of `README.md` into `CHANGELOG.md`, and updated `README.md` & `supabase-members/README.md`.
 
 ## Engineering Decisions (v3.2.1)
 

@@ -1,4 +1,4 @@
-use axum::{extract::{Path, State}, Extension, Json, http::StatusCode};
+use axum::{extract::{Path, Query, State}, Extension, Json, http::StatusCode};
 use std::sync::Arc;
 use smeazy_common::{ApiError, ApiResponse};
 use smeazy_domain::TenantContext;
@@ -51,4 +51,109 @@ pub async fn set_occupied(State(s): State<AccommodationState>, Extension(ctx): E
         return Err(ApiError::forbidden("Only Storekeeper role and above can check in a room manually"));
     }
     Ok(ApiResponse::ok(s.set_occupied(&ctx, &item_id, req.notes.as_deref()).await?))
+}
+
+// ── Bookings (Rooms + Conference Hall) ───────────────────────────────────────
+
+pub async fn list_bookings(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Query(filter): Query<BookingsFilter>,
+) -> Result<(StatusCode, Json<ApiResponse<BookingsListResponse>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to view bookings"));
+    }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    Ok(ApiResponse::ok(s.list_bookings(&bid, filter).await?))
+}
+
+pub async fn unread_bookings_count(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission"));
+    }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let count = s.unread_bookings_count(&bid).await?;
+    Ok(ApiResponse::ok(serde_json::json!({ "unread_count": count })))
+}
+
+pub async fn get_availability(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Query(q): Query<AvailabilityQuery>,
+) -> Result<(StatusCode, Json<ApiResponse<AvailabilityResponse>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission"));
+    }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    Ok(ApiResponse::ok(s.get_availability(&bid, q).await?))
+}
+
+pub async fn create_booking(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Json(req): Json<CreateBookingReq>,
+) -> Result<(StatusCode, Json<ApiResponse<BookingPublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to create bookings"));
+    }
+    Ok(ApiResponse::created(s.create_booking(&ctx, req).await?))
+}
+
+pub async fn update_booking(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBookingReq>,
+) -> Result<(StatusCode, Json<ApiResponse<BookingPublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to edit bookings"));
+    }
+    Ok(ApiResponse::ok(s.update_booking(&ctx, &id, req).await?))
+}
+
+pub async fn check_in_booking(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<ApiResponse<CheckInBookingResponse>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to check in bookings"));
+    }
+    Ok(ApiResponse::ok(s.check_in_booking(&ctx, &id).await?))
+}
+
+pub async fn acknowledge_booking(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<ApiResponse<BookingPublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to acknowledge bookings"));
+    }
+    Ok(ApiResponse::ok(s.acknowledge_booking(&ctx, &id).await?))
+}
+
+pub async fn acknowledge_all_bookings(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to acknowledge bookings"));
+    }
+    let count = s.acknowledge_all_bookings(&ctx).await?;
+    Ok(ApiResponse::ok(serde_json::json!({ "acknowledged": count })))
+}
+
+pub async fn cancel_booking(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<ApiResponse<BookingPublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to cancel bookings"));
+    }
+    Ok(ApiResponse::ok(s.cancel_booking(&ctx, &id).await?))
 }

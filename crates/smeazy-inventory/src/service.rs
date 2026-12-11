@@ -18,10 +18,10 @@ pub struct InventoryService { pub db: SqlitePool }
 impl InventoryService {
     pub fn new(db: SqlitePool) -> Self { Self { db } }
 
-    async fn is_accommodation_category(&self, business_id: &str, category_id: &str) -> Result<bool, ApiError> {
+    async fn is_system_space_category(&self, business_id: &str, category_id: &str) -> Result<bool, ApiError> {
         let matched: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM product_categories
-             WHERE id=? AND business_id=? AND (department='Accommodation' OR is_system=1 OR LOWER(name)='accommodation'))",
+             WHERE id=? AND business_id=? AND (department IN ('Accommodation','Events') OR is_system=1 OR LOWER(name) IN ('accommodation','conference & events')))",
         )
         .bind(category_id).bind(business_id)
         .fetch_one(&self.db).await.map_err(ApiError::from)?;
@@ -185,7 +185,7 @@ impl InventoryService {
              WHERE i.business_id=? AND i.is_active=1
                AND (? IS NULL OR i.category_id = ?)
                AND (? IS NULL OR i.item_type = ?)
-               AND (? = 0 OR (COALESCE(c.department, '') <> 'Accommodation' AND LOWER(COALESCE(c.name, '')) <> 'accommodation'))
+               AND (? = 0 OR (COALESCE(c.department, '') NOT IN ('Accommodation', 'Events') AND LOWER(COALESCE(c.name, '')) NOT IN ('accommodation', 'conference & events') AND COALESCE(c.is_system, 0) = 0))
              ORDER BY c.sort_order, i.name"
         );
         sqlx::query_as::<_, InventoryItem>(&sql)
@@ -208,8 +208,8 @@ impl InventoryService {
 
     pub async fn create_item(&self, business_id: &str, req: CreateItemReq) -> Result<InventoryItem, ApiError> {
         if let Some(ref cid) = req.category_id {
-            if self.is_accommodation_category(business_id, cid).await? {
-                return Err(ApiError::bad_request("Accommodation rooms must be created from the Accommodation tab"));
+            if self.is_system_space_category(business_id, cid).await? {
+                return Err(ApiError::bad_request("Accommodation rooms and Conference spaces are system-managed via the Accommodation & Bookings tabs"));
             }
         }
         let id = Uuid::new_v4().to_string();
@@ -258,12 +258,12 @@ impl InventoryService {
         if existing.business_id != business_id {
             return Err(ApiError::not_found("Item not found"));
         }
-        if existing.category_department.as_deref() == Some("Accommodation") {
-            return Err(ApiError::bad_request("Accommodation rooms must be edited from the Accommodation tab"));
+        if matches!(existing.category_department.as_deref(), Some("Accommodation") | Some("Events")) {
+            return Err(ApiError::bad_request("Accommodation rooms and Conference spaces must be managed from the Accommodation & Bookings tabs"));
         }
         if let Some(ref cid) = req.category_id {
-            if self.is_accommodation_category(business_id, cid).await? {
-                return Err(ApiError::bad_request("Items cannot be moved into the Accommodation category — manage rooms from the Accommodation tab"));
+            if self.is_system_space_category(business_id, cid).await? {
+                return Err(ApiError::bad_request("Items cannot be moved into system-managed Accommodation or Conference categories"));
             }
         }
 
@@ -437,8 +437,8 @@ impl InventoryService {
             "SELECT {ITEM_SELECT_COLS}
              FROM inventory_items i LEFT JOIN product_categories c ON c.id=i.category_id
              WHERE i.business_id=? AND i.is_active=1 AND i.track_inventory=1
-               AND COALESCE(c.department, '') <> 'Accommodation'
-               AND LOWER(COALESCE(c.name, '')) <> 'accommodation'
+               AND COALESCE(c.department, '') NOT IN ('Accommodation', 'Events')
+               AND LOWER(COALESCE(c.name, '')) NOT IN ('accommodation', 'conference & events')
                AND NOT (
                  i.item_type = 'product'
                  AND (c.department = 'Kitchen' OR LOWER(COALESCE(c.name, '')) = 'kitchen')
@@ -744,9 +744,9 @@ impl InventoryService {
                 .filter(|item| {
                     let is_kitchen = item.category_department.as_deref().map(|d| d.eq_ignore_ascii_case("kitchen")).unwrap_or(false)
                         || item.category_name.as_deref().map(|n| n.eq_ignore_ascii_case("kitchen")).unwrap_or(false);
-                    let is_accom = item.category_department.as_deref().map(|d| d.eq_ignore_ascii_case("accommodation")).unwrap_or(false)
-                        || item.category_name.as_deref().map(|n| n.eq_ignore_ascii_case("accommodation")).unwrap_or(false);
-                    !is_kitchen && !is_accom && item.track_inventory != 0 && (item.is_assembled == 0 || item.production_type == "staged")
+                    let is_system_space = item.category_department.as_deref().map(|d| d.eq_ignore_ascii_case("accommodation") || d.eq_ignore_ascii_case("events")).unwrap_or(false)
+                        || item.category_name.as_deref().map(|n| n.eq_ignore_ascii_case("accommodation") || n.eq_ignore_ascii_case("conference & events")).unwrap_or(false);
+                    !is_kitchen && !is_system_space && item.track_inventory != 0 && (item.is_assembled == 0 || item.production_type == "staged")
                 })
                 .collect()
         };
@@ -1160,7 +1160,7 @@ impl InventoryService {
         let mut deactivated = Vec::new();
         for id in ids {
             let item = self.get_item(id).await.ok();
-            if item.as_ref().and_then(|i| i.category_department.as_deref()) == Some("Accommodation") {
+            if matches!(item.as_ref().and_then(|i| i.category_department.as_deref()), Some("Accommodation") | Some("Events")) {
                 continue;
             }
             let res = sqlx::query("UPDATE inventory_items SET is_active=0, updated_at=datetime('now') WHERE id=? AND business_id=?")

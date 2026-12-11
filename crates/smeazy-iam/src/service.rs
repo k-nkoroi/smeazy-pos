@@ -559,6 +559,26 @@ impl IamService {
         }))
     }
 
+    /// Members Loyalty Cloud config (Datastream 2) shared automatically across all
+    /// logged-in POS terminals so Cashiers+ and Waitstaff never need a second login.
+    pub async fn members_config(&self, business_id: &str) -> Result<serde_json::Value, ApiError> {
+        let settings = self.get_settings(business_id).await?;
+        let provider = settings
+            .get("members_provider")
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| s == "supabase" || s == "aws")
+            .unwrap_or_else(|| "supabase".to_string());
+        Ok(serde_json::json!({
+            "enabled": settings.get("members_enabled").map(|v| v == "true").unwrap_or(false),
+            "provider": provider,
+            "supabase_url": settings.get("members_supabase_url").cloned().unwrap_or_default(),
+            "supabase_anon_key": settings.get("members_supabase_anon_key").cloned().unwrap_or_default(),
+            "pos_staff_api_key": settings.get("members_pos_staff_api_key").cloned().unwrap_or_default(),
+            "api_base_url": settings.get("members_api_base_url").cloned().unwrap_or_default(),
+            "bridge_mode": settings.get("members_bridge_mode").cloned().unwrap_or_else(|| "AUTOMATIC".to_string()),
+        }))
+    }
+
     // ── Receipt templates ───────────────────────────────────────────────────
     /// Seeded once at signup so a fresh business always has a working default
     /// of each type — matches the receipt's previous hardcoded look exactly,

@@ -22,7 +22,7 @@ export type {
 } from './config.ts';
 
 export { MembersApiClient, MembersApiError } from './apiClient.ts';
-export type { MembersApiClientOptions } from './apiClient.ts';
+export type { MembersApiClientOptions, PosStaffIdentity } from './apiClient.ts';
 
 export {
   SmeazyPosLoyaltyAdapter,

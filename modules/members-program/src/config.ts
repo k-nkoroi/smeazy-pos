@@ -25,6 +25,8 @@ export interface MembersProgramConfig {
   supabaseUrl?: string;
   /** 2nd Supabase project publishable anon key (sent as `apikey` header to Edge Functions). */
   supabaseAnonKey?: string;
+  /** Shared POS Staff Bridge key (`POS_STAFF_API_KEY`) for automatic Cashier+/Waitstaff auth without a 2nd login. */
+  posStaffApiKey?: string;
   /**
    * How approved redemptions integrate with the local SMEazy POS terminal:
    * - PROGRAMMATIC: applies member discount + closes order under "member_points" tender.
@@ -42,6 +44,7 @@ export interface MembersRuntimeOverride {
   provider?: MembersCloudProvider;
   supabaseUrl?: string;
   supabaseAnonKey?: string;
+  posStaffApiKey?: string;
   awsApiBaseUrl?: string;
   bridgeMode?: MembersBridgeMode;
 }
@@ -97,6 +100,7 @@ export function saveMembersRuntimeConfig(next: MembersRuntimeOverride): void {
     provider: next.provider === 'aws' ? 'aws' : 'supabase',
     supabaseUrl: next.supabaseUrl?.trim().replace(/\/+$/, '') || undefined,
     supabaseAnonKey: next.supabaseAnonKey?.trim() || undefined,
+    posStaffApiKey: next.posStaffApiKey?.trim() || undefined,
     awsApiBaseUrl: next.awsApiBaseUrl?.trim().replace(/\/+$/, '') || undefined,
     bridgeMode: next.bridgeMode === 'MANUAL_BRIDGE' ? 'MANUAL_BRIDGE' : 'PROGRAMMATIC',
   };
@@ -120,6 +124,8 @@ export function loadMembersProgramConfig(
   ).replace(/\/+$/, '');
   const envSupabaseAnon =
     readEnvFlag('MEMBERS_SUPABASE_ANON_KEY') ?? readEnvFlag('VITE_MEMBERS_SUPABASE_ANON_KEY') ?? '';
+  const envPosStaffKey =
+    readEnvFlag('MEMBERS_POS_STAFF_API_KEY') ?? readEnvFlag('VITE_MEMBERS_POS_STAFF_API_KEY') ?? '';
   const envRawProvider = (
     readEnvFlag('MEMBERS_PROVIDER') ?? readEnvFlag('VITE_MEMBERS_PROVIDER') ?? ''
   )
@@ -133,6 +139,8 @@ export function loadMembersProgramConfig(
   ).replace(/\/+$/, '');
   const supabaseAnonKey =
     overrides.supabaseAnonKey ?? stored?.supabaseAnonKey ?? envSupabaseAnon;
+  const posStaffApiKey =
+    overrides.posStaffApiKey ?? stored?.posStaffApiKey ?? envPosStaffKey;
 
   const provider: MembersCloudProvider =
     overrides.provider ??
@@ -180,6 +188,7 @@ export function loadMembersProgramConfig(
     awsApiBaseUrl: derivedApiUrl.replace(/\/+$/, ''),
     supabaseUrl: supabaseUrl || undefined,
     supabaseAnonKey: supabaseAnonKey || undefined,
+    posStaffApiKey: posStaffApiKey || undefined,
     bridgeMode,
     posTenderMethod: overrides.posTenderMethod ?? 'member_points',
     allowInsecureLocalApi: overrides.allowInsecureLocalApi ?? false,

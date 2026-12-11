@@ -37,6 +37,9 @@ export function buildDenoRouterDeps(): RouterDeps {
       cronSecret: env('CRON_SECRET'),
       webhookPublicBaseUrl: `${supabaseUrl}/functions/v1/mpesa-webhook`,
       tapBaseUrl: env('TAP_BASE_URL', 'https://members.smeazypos.app'),
+      posStaffApiKey: env('POS_STAFF_API_KEY') || undefined,
+      supabaseUrl,
+      supabaseServiceRoleKey: serviceKey,
     },
   };
 }

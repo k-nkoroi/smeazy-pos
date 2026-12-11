@@ -3,7 +3,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Search, Trash2, ChefHat, CreditCard, CheckCircle, Truck, Users, UserPlus, Printer, Minus, Plus as PlusIcon, ClipboardList, Percent, Smartphone, Nfc } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
-import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi } from '../lib/api'
+import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi, accommodationApi, bookingsApi } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
@@ -76,17 +76,38 @@ export default function PosOrderPage() {
   const vatRate = 0.16 // display rate; server is authoritative
   const [darajaEnabled, setDarajaEnabled] = useState(false)
   const [showMemberPointsModal, setShowMemberPointsModal] = useState(false)
+  const [roomStates, setRoomStates] = useState<Record<string, any>>({})
+  const [conferenceBookedToday, setConferenceBookedToday] = useState<{ customer_name: string; order_id?: string | null } | null>(null)
   const [darajaShortcode, setDarajaShortcode] = useState('')
   const [stkPhoneInput, setStkPhoneInput] = useState('')
   const [sendingStk, setSendingStk] = useState(false)
   const handledActionRef = useRef<string | null>(null)
   const canAuthorizeDirector = (user?.roles ?? []).some(r => ['entrepreneur', 'admin_staff', 'cashier'].includes(r))
 
+  const loadSpaceAvailability = useCallback(async () => {
+    const today = new Date()
+    const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+    const [roomsRes, bookingsRes] = await Promise.all([
+      accommodationApi.listRooms().catch(() => null),
+      bookingsApi.list({ start_date: todayIso, end_date: todayIso, booking_type: 'conference_hall' }).catch(() => null),
+    ])
+    if (roomsRes?.data?.data) {
+      const map: Record<string, any> = {}
+      for (const rm of roomsRes.data.data) map[rm.item_id] = rm
+      setRoomStates(map)
+    }
+    const hallBookings = (bookingsRes?.data?.data?.items ?? []).filter(
+      (b: any) => ['pending', 'confirmed', 'checked_in'].includes(b.status),
+    )
+    setConferenceBookedToday(hallBookings[0] ?? null)
+  }, [])
+
   const reload = useCallback(async () => {
     if (!orderId) return
     const res = await posApi.getOrder(orderId).catch(() => null)
     if (res) { setOrder(res.data.data); setItems(res.data.data.items ?? []) }
-  }, [orderId])
+    loadSpaceAvailability()
+  }, [orderId, loadSpaceAvailability])
 
   useEffect(() => {
     reload().then(() => setLoading(false))
@@ -166,7 +187,10 @@ export default function PosOrderPage() {
     try {
       await posApi.addItem(orderId, { item_id: product.id, name: product.name, sku: product.sku, quantity: 1, unit_price: product.sale_price ?? 0 })
       reload()
-    } catch { toast.error('Failed to add item') }
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message ?? 'Failed to add item')
+      loadSpaceAvailability()
+    }
   }
   async function removeItem(itemId: string) { await posApi.removeItem(orderId!, itemId).catch(() => null); reload() }
   async function changeQuantity(itemId: string, newQty: number) {
@@ -389,23 +413,55 @@ export default function PosOrderPage() {
                 ))}
               </div>
               <div className="flex-1 overflow-y-auto p-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 content-start">
-                {filteredProducts.map((product: any) => (
+                {filteredProducts.map((product: any) => {
+                  const isRoom = product.category_department === 'Accommodation'
+                  const isHall = product.category_department === 'Events' || product.sku?.toUpperCase() === 'CONF-HALL'
+                  const roomState = isRoom ? roomStates[product.id] : null
+                  const sameOrderRoom = roomState?.status === 'occupied' && roomState?.current_order_id === orderId
+                  const roomBlockedByStatus = isRoom && roomState && ((roomState.status === 'occupied' && !sameOrderRoom) || roomState.status === 'readying')
+                  const roomBlockedByBooking = isRoom && roomState?.today_booking && roomState.today_booking.order_id !== orderId
+                  const hallBlocked = isHall && conferenceBookedToday && conferenceBookedToday.order_id !== orderId
+                  const isBlocked = Boolean(roomBlockedByStatus || roomBlockedByBooking || hallBlocked)
+                  return (
                   <button key={product.id} onClick={() => addProduct(product)}
-                    className="bg-slate-800 border border-slate-600 rounded-xl p-3 hover:border-brand-500 hover:bg-slate-700 transition-all text-left active:scale-95">
+                    disabled={isBlocked}
+                    className={clsx(
+                      'border rounded-xl p-3 transition-all text-left',
+                      isBlocked
+                        ? 'bg-slate-900/70 border-rose-800/60 opacity-65 cursor-not-allowed'
+                        : 'bg-slate-800 border-slate-600 hover:border-brand-500 hover:bg-slate-700 active:scale-95',
+                    )}>
                     {product.image_url ? (
                       <img src={product.image_url} alt="" className="w-full h-14 object-contain rounded-lg mb-2 bg-slate-900" onError={e => (e.currentTarget.style.display = 'none')} />
-                    ) : <div className="w-full h-14 bg-slate-700 rounded-lg mb-2 flex items-center justify-center text-slate-500 text-2xl">🍽</div>}
+                    ) : <div className="w-full h-14 bg-slate-700 rounded-lg mb-2 flex items-center justify-center text-slate-500 text-2xl">{isRoom ? '🛏️' : isHall ? '🏛️' : '🍽'}</div>}
                     <p className="text-white text-xs font-medium line-clamp-2 leading-tight">{product.name}</p>
                     <p className="text-brand-400 font-bold text-sm mt-1">KES {product.sale_price?.toLocaleString()}</p>
-                    {product.category_department === 'Accommodation' ? (
-                      <p className="text-sky-400 text-[11px] font-medium">Room · Per night</p>
+                    {isRoom ? (
+                      roomState?.status === 'occupied' && !sameOrderRoom ? (
+                        <p className="text-rose-400 text-[11px] font-bold">Occupied{roomState.guest_label ? ` · ${roomState.guest_label}` : ''}</p>
+                      ) : roomState?.status === 'readying' ? (
+                        <p className="text-amber-400 text-[11px] font-bold">Readying · Housekeeping</p>
+                      ) : roomBlockedByBooking ? (
+                        <p className="text-amber-300 text-[11px] font-bold">Reserved · {roomState.today_booking.customer_name}</p>
+                      ) : sameOrderRoom ? (
+                        <p className="text-emerald-400 text-[11px] font-semibold">On this bill (+night)</p>
+                      ) : (
+                        <p className="text-sky-400 text-[11px] font-medium">Ready · Per night</p>
+                      )
+                    ) : isHall ? (
+                      hallBlocked ? (
+                        <p className="text-rose-400 text-[11px] font-bold">Booked · {conferenceBookedToday?.customer_name}</p>
+                      ) : (
+                        <p className="text-violet-300 text-[11px] font-medium">Conference · Flat rate</p>
+                      )
                     ) : product.is_unmanaged ? (
                       <p className="text-amber-400 text-[11px] font-semibold">Unmanaged</p>
                     ) : product.quantity_on_hand > 0 ? (
                       <p className="text-slate-500 text-xs">{product.quantity_on_hand} in stock</p>
                     ) : null}
                   </button>
-                ))}
+                  )
+                })}
                 {filteredProducts.length === 0 && <div className="col-span-full text-center py-12 text-slate-500">No products found</div>}
               </div>
             </div>

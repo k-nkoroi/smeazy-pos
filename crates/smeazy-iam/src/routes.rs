@@ -24,6 +24,7 @@ pub fn iam_routes(svc: Arc<IamService>, auth: AuthState) -> Router {
         .route("/audit-logs/export",    get(export_audit))
         .route("/settings",             get(get_settings).put(update_settings))
         .route("/payment-config",       get(payment_config))
+        .route("/members-config",       get(get_members_config).put(update_members_config))
         .route("/settings/receipt-templates",     get(list_receipt_templates).post(create_receipt_template))
         .route("/settings/receipt-templates/:id", put(update_receipt_template).delete(delete_receipt_template))
         .route_layer(middleware::from_fn_with_state(auth, require_auth))

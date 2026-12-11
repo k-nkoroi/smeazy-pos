@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { BedDouble, Key, Sparkles, RefreshCw, Clock, Plus, Edit2, Trash2, KeyRound, DoorOpen, X } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { BedDouble, CalendarDays, Key, Sparkles, RefreshCw, Clock, Plus, Edit2, Trash2, KeyRound, DoorOpen, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
@@ -21,6 +22,14 @@ interface Room {
   readying_at?: string
   notes?: string
   next_readying_at?: string
+  today_booking?: {
+    id: string
+    customer_name: string
+    booking_date: string
+    end_date: string
+    status: string
+    source: string
+  } | null
 }
 
 const STATUS_INFO: Record<string, { label: string; icon: any; card: string; badge: string }> = {
@@ -180,6 +189,9 @@ export default function AccommodationPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Link to="/bookings" className="btn-secondary inline-flex items-center gap-1.5 text-sm">
+            <CalendarDays className="w-4 h-4 text-brand-600" /> Bookings Calendar
+          </Link>
           <button onClick={load} className="btn-secondary p-2.5" title="Refresh rooms">
             <RefreshCw className="w-4 h-4" />
           </button>
@@ -287,6 +299,17 @@ export default function AccommodationPage() {
                     <div className="mt-2.5 text-xs text-amber-800 bg-white/70 rounded-lg p-2 border border-amber-200 space-y-0.5">
                       <p className="font-semibold">Key returned — housekeeping required</p>
                       {room.readying_at && <p className="text-amber-700/80">Since: {fmtTime(room.readying_at)}</p>}
+                    </div>
+                  )}
+
+                  {room.today_booking && room.status === 'ready' && (
+                    <div className="mt-2.5 text-xs text-sky-900 bg-sky-100/80 rounded-lg p-2 border border-sky-300 space-y-0.5">
+                      <p className="font-bold flex items-center gap-1">
+                        <CalendarDays className="w-3.5 h-3.5" /> Reserved Today: {room.today_booking.customer_name}
+                      </p>
+                      <p className="text-[11px] text-sky-800">
+                        {room.today_booking.booking_date}{room.today_booking.end_date !== room.today_booking.booking_date ? ` → ${room.today_booking.end_date}` : ''} ({room.today_booking.source.toUpperCase()})
+                      </p>
                     </div>
                   )}
 

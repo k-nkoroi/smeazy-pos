@@ -1,0 +1,127 @@
+# SMEazy POS Changelog
+
+All notable changes to SMEazy POS are documented in this file.
+
+---
+
+## v3.3.0
+
+### Room Double-Booking Prevention
+- **Strict API & POS Double-Booking Guards:** `PosService::add_item` now validates room and Conference Hall availability via `AccommodationService::validate_space_available_for_order` **before** inserting a line item (`409 Conflict` if a room is already `occupied` by another order, `readying`, or reserved today for another guest). Adding extra nights to the *same* open order remains permitted seamlessly.
+- **Manual Check-In Guard:** `PUT /accommodation/rooms/:item_id/occupied` rejects double-occupying an already `occupied` or `readying` room.
+- **Live POS Availability Indicators:** `PosOrderPage` displays live room and Conference Hall status pills (`Ready`, `Occupied`, `Readying`, `Reserved`, `On this bill (+night)`), disables unavailable spaces, and displays clear server conflict messages.
+
+### Bookings Calendar & Conference Hall (KES 3,000 Flat Rate)
+- **New `Bookings` Tab (`/bookings`) & Migration `1002_v3_3_0_bookings_and_conference_hall.sql`:**
+  - **Conference Hall:** Auto-provisions system-managed category `Conference & Events` (`department = 'Events'`, `is_system = 1`) and POS item `Conference Hall` (`CONF-HALL`, flat rate **KES 3,000/day**, non-stocked, excluded from Inventory & Stock Takes).
+  - **Accommodation Rooms:** Seamless date-range booking with atomic overlap prevention, synchronized with the existing `Ready → Occupied → Readying (Key Returned) → Ready` room lifecycle and walk-in POS orders.
+  - **Interactive Monthly Calendar:** Highlights every booked room and Conference Hall date for clear planning and availability viewing, with one-click **Check In → Open POS Order**.
+  - **Unread Web Booking Notification Flag:** Remote bookings arriving via Supabase Project 1 (`source = 'web'`, `is_read = 0`) trigger a live Sidebar badge on **Bookings** and an unread alert banner with **Confirm** / **Check In** actions.
+
+### Production-Ready WordPress Plugins (HostAfrica / Any WordPress Hosting)
+- **`wordpress-plugins/smeazy-bookings/` (`[smeazy_bookings]`):** Clean, modern, mobile-responsive multi-step booking wizard connecting to Supabase Project 1 via safe `SECURITY DEFINER` RPCs (`get_public_businesses`, `get_public_booking_catalog`, `get_public_booked_dates`, `create_public_web_booking`). Dynamically adapts fields step-by-step (Space Type → Room selection if Room → Live Availability Calendar → Guest Details) and prevents double-booking atomically with `pg_advisory_xact_lock`.
+- **`wordpress-plugins/smeazy-members-portal/` (`[smeazy_members_portal]`):** Packages the complete Member Portal PWA (pre-built assets + dynamic `manifest.webmanifest` + Service Worker + WP Admin settings) so members can register, check balances, top up via M-Pesa STK Push, manage their 4-digit PIN, freeze lost cards, and install the PWA directly from WordPress without theme CSS conflicts.
+
+### Automatic Cashier+ & Waitstaff Authorization for Members Cloud
+- Eliminated the manual SQL role-promotion step (`UPDATE auth.users ... '{"role":"waitstaff"}'`) and second staff login screen.
+- Added shared `GET /members-config` and `PUT /members-config` endpoints backed by SQLite `business_settings` plus `POS_STAFF_API_KEY` header verification in `supabase-members` Edge Functions (`x-pos-staff-key` + POS staff identity/roles). Logged-in Cashiers & up automatically operate the Members Area, Waitstaff automatically operate POS NFC checkout, and `POST /v1/staff/sync-roles` syncs matching Supabase Auth accounts automatically.
+
+### Supabase Project 1 Clean Reset Script
+- Added `supabase/reset_and_recreate.sql` to drop and recreate all 35 mirrored tables and public booking RPCs cleanly (plus `NOTIFY pgrst, 'reload schema'`) when older cloud deployments experience structural conflicts blocking POS push.
+
+---
+
+## v3.2.1
+
+- **Standalone 2nd Free-Tier Supabase Backend for Members Program (`supabase-members/`):** Full-parity Datastream 2 backend with zero AWS requirement (PostgreSQL `FOR UPDATE` ACID RPCs + strict RLS + durable `mpesa_callback_queue` + 3-minute `pg_cron` reconciler + 3 Deno Edge Functions `members-api`, `mpesa-webhook`, `stk-reconciler`). AWS Serverless (`infra/members-program/`) remains available as an optional fallback.
+- **Dashboard Members Area (Cashiers & Up) + Mandatory 4-Digit PIN 2FA POS Checkout:** Added `/members` (`MembersProgramPage.tsx`) gated to Owner, Admin Staff, and Cashier, plus a 2-step **Waitress → Member Handoff** masked 4-digit PIN touch keypad in `MemberPointsModal.tsx` enforced on **100% of Member card transactions** (`pin_threshold_points = 0`).
+
+---
+
+## v3.2.0
+
+- **Complete System-Wide Audit Logging:** Added structured `audit_logs` entries across every remaining mutation path (`order.open`, `order.add_item`, `order.update_item_qty`, `order.remove_item`, `order.item_status`, `order.discount`, `order.assign_waitstaff`, `kitchen.send`, `kitchen.acknowledge`, `kitchen.dispatch_item`, `table.transfer`, `table.merge`, `auth.register`, `auth.login`, `auth.pin_login`, `profile.update`, `stock.stocktake_count`, category deactivation/deletion, and all accommodation room actions).
+- **Departments Retained & Fixed:** Fixed category editing (`clear_department` flag) and ensured categories with `department = NULL` stay visible across all POS registers.
+- **System-Managed Accommodation Rooms:** `Accommodation` category carries `is_system = 1` and is managed exclusively via `/accommodation`. Rooms store `track_inventory = 0, quantity_on_hand = 0`, are excluded from Inventory lists and Stock Takes, and preserve/enhance the **Ready → Occupied → Readying (Key Returned) → Ready** lifecycle with timezone-safe 11:00 AM checkout sweeps.
+- **Ingredients Cost / Per Unit → CoG per Unit:** Removed Sale Price from Ingredients (`item_type = 'assembly'`), computing `cost_price = round_money(purchase_cost / units_per_cost)`.
+- **Deactivate & Delete Categories:** Added deactivate, reactivate, and permanent delete (safely unassigning items) in **Inventory → Categories**, with system categories protected.
+- **Scoped Counter & Kitchen Stock Takes + Unmanaged Kitchen Products:** Added `counter` and `kitchen` stock-take scopes (Kitchen updates ingredients and cascades through recipes to recalculate Kitchen products). Kitchen products with 0 recipe components render an **Unmanaged** badge.
+- **Members' Loyalty & NTAG 21x RFID Points Wallet (Phases 1–5) + Built-In Smartphone NFC:** Added `modules/members-program/`, `infra/members-program/`, `apps/member-portal/`, `tools/card-provisioner/`, and native Android ISO 14443-3A (`NfcA`) read/write (`SmeazyNfcBridge.kt`, `MainActivity.kt`) behind `ENABLE_MEMBERS_PROGRAM=false`.
+
+---
+
+## v3.1.2
+
+- **Rename / Edit Floor Tables:** Rename floor tables (and edit area/capacity) directly from the Floor Plan context menu (`⋮` or right-click) on available and occupied tables, atomically updating open POS orders and active Kitchen tickets with `table.renamed` audit logging.
+- **Remote Executive Portal (Pull-Only JSON Storage):** Remote Supabase clients (Windows & Android) pull read-only across the 17 executive/auth tables into a local `remote_exec_data.json` snapshot, verify Argon2 hashes natively in Rust, auto-sync every 2 minutes, and display live Online/Offline indicators.
+- **Android App Icon Parity:** Replaced placeholder Android launcher & adaptive icons with the Windows blue `#4F46E5` **S** icon across all densities.
+
+---
+
+## v3.1.0
+
+- **POS Clock Fix & Settings Override:** Fixed UTC vs local timezone mismatch; added live ticking POS clock header and Settings override (system/offset/timezone/12h-24h).
+- **Delete Pending Draft Stock Takes:** Allowed deleting `draft` stock takes (audited under `stock.stocktake_delete`); completed stock takes remain locked.
+- **Audit Log Export & Enhanced Filtering:** Added date-range filtering, keyword search, and CSV/JSON export (`logs.export`).
+- **Refund & Transaction Reversal Approval Workflow:** Cashiers/Admins/Owners submit refund requests (`/refunds` or `/orders`); Admins & Owners approve/reject atomically with optional restock and negative payment entries.
+- **Refactored Roles & Executive Insights Dashboard (`/executive`):** Dedicated executive intelligence suite (KPI growth, gross margin, hourly/DOW demand, Menu Engineering BCG Matrix, staff productivity, operational risk radar) scoped to Executives & Owners; operational management scoped to Admins & Owners.
+- **Full Supabase Cloud Database Sync:** Dynamic bidirectional PostgREST mirror (`crates/smeazy-api/src/sync.rs`) alongside LAN Network Pairing.
+- **Adaptive Cross-Device Responsiveness:** Mobile drawer, role-aware bottom nav bar, safe-area insets, and mobile POS Menu/Bill switcher.
+
+---
+
+## v2.7.1
+
+- **Orders History & Receipt Reprints (`/orders`):** Server-side paginated order history with filters, full order detail, and audited `COPY / DUPLICATE` receipt reprints.
+- **Customer Tabs Item-Level & Custom Settlement:** Tab detail screen with item-level paid tracking (`paid_quantity`), idempotent settlement (`tab_settlements`), cash change calculation, and non-cash overpayment protection.
+- **Audit, FEFO & Transactional Integrity Fixes:** Transactional FEFO batch drawdown on negative stock-take variances, duplicate PO receipt prevention, atomic `process_batch`, customer profile editing, and expanded audit logs.
+
+---
+
+## v2.6.2
+
+- **Clearer Thermal Receipts:** Forced crisp true-black printing across all primary and secondary receipt lines.
+- **Print Bill (Proforma):** Pre-payment proforma bill printing from open POS orders.
+- **Per-Item Discounts:** KES or percentage discounts per line item with audit logging.
+- **Inline Inventory Price Editing:** Click-to-edit sale and cost prices (`inventory.price_update`).
+- **Two-Stage Processing & Expiry Check Screens:** Dedicated Processing and Expiry tabs in Inventory with consistent FEFO batch drawdown across all stock-reducing paths.
+- **Cashier Dashboard Access & Kitchen Display Navigation:** Granted Cashiers manager-level dashboard access; added Back/Dashboard/Floor navigation to KDS.
+
+---
+
+## v2.6.1
+
+- **Customizable Receipt Templates:** Settings → Receipt Templates for customer receipts and internal Order Notes.
+- **Order Note Ticket:** Internal non-priced floor/kitchen control ticket flagging `●NEW` and strikethrough dispatched items.
+- **CI Updater Key Guard:** Fail-fast validation in `.github/workflows/build.yml` when `plugins.updater.pubkey` is unconfigured.
+
+---
+
+## v2.6
+
+- **Customer Tabs / Partial Payments:** Live customer search & partial checkout tabs tracked on the **Customers** page.
+- **Inventory Batch Tracking & Expiry Dates:** Batch numbers created on PO receiving or manually with expiry tracking.
+- **Staged Kitchen Production:** Support for One-step vs Staged (`wip_quantity`) made-from-scratch kitchen items.
+
+---
+
+## v2.5
+
+- **Self-Updating Desktop App:** Signed GitHub Releases updater in Settings → Software Update.
+- **Accommodation Room Status Board:** Automatic **Ready → Occupied → Readying → Ready** room tracking with 11:00 AM checkout sweeps.
+- **Search-Based Purchase Orders, Click-to-Edit Bill Quantities, & Uncapped Table Capacity.**
+
+---
+
+## v2.4
+
+- **Append-Only Audit Trail & Activity Logs**, transaction-driven stock, Kitchen dual-inventory recipes, Director's rates, VAT-inclusive pricing (16% default), M-Pesa Daraja scaffold, department-scoped registers, and 15-second POS PIN lock.
+
+---
+
+## v2.3 – v2.1 & V2 Migration (from V1)
+
+- **v2.3:** Multi-role staff, Cashier & Storekeeper roles, department-scoped registers, dual Dashboard/POS login, 15s auto-lock.
+- **v2.2:** Cleaned up unused stub crates and legacy frontend pages.
+- **v2.1:** Staff PINs, physical stock takes, supplier PO requisitions, staff analytics, single-step business onboarding, printable receipts, Tauri 2 Windows installer.
+- **V2 (from V1):** Transitioned to offline-first embedded SQLite Rust backend, full POS UI, Floor Plan (transfer/merge), Kitchen Display Screen, Inventory CSV import/export (WooCommerce & SMEazy formats), and Analytics dashboards.

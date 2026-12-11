@@ -156,6 +156,16 @@ export const authApi = {
   exportAuditLogs: (params?: any) => api.get('/audit-logs/export', { params, responseType: 'blob' }),
   getSettings:     ()       => api.get('/settings'),
   paymentConfig:   ()       => api.get('/payment-config'),
+  membersConfig:   ()       => api.get('/members-config'),
+  updateMembersConfig: (d: {
+    enabled?: boolean
+    provider?: 'supabase' | 'aws'
+    supabase_url?: string
+    supabase_anon_key?: string
+    pos_staff_api_key?: string
+    api_base_url?: string
+    bridge_mode?: string
+  }) => api.put('/members-config', d),
   updateSettings:  (d: any) => api.put('/settings', { settings: d }),
   me:              ()       => api.get('/auth/me'),
   listStaffPos:    ()       => api.get('/auth/staff'),
@@ -240,6 +250,31 @@ export const accommodationApi = {
   setReady:    (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/ready`, { notes }),
   setReadying: (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/readying`, { notes }),
   setOccupied: (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/occupied`, { notes }),
+}
+
+export const bookingsApi = {
+  list:           (params?: { month?: string; start_date?: string; end_date?: string; booking_type?: string; status?: string; include_cancelled?: boolean }) =>
+    api.get('/bookings', { params }),
+  unreadCount:    () => api.get('/bookings/unread-count'),
+  availability:   (params: { booking_type: 'room' | 'conference_hall'; item_id?: string; month?: string }) =>
+    api.get('/bookings/availability', { params }),
+  create:         (d: {
+    booking_type: 'room' | 'conference_hall'
+    item_id?: string
+    booking_date: string
+    nights?: number
+    customer_name: string
+    customer_phone?: string
+    customer_email?: string
+    guests_count?: number
+    notes?: string
+    status?: string
+  }) => api.post('/bookings', d),
+  update:         (id: string, d: any) => api.put(`/bookings/${id}`, d),
+  checkIn:        (id: string) => api.post(`/bookings/${id}/check-in`),
+  acknowledge:    (id: string) => api.post(`/bookings/${id}/acknowledge`),
+  acknowledgeAll: () => api.post('/bookings/acknowledge-all'),
+  cancel:         (id: string) => api.post(`/bookings/${id}/cancel`),
 }
 
 export const inventoryApi = {

@@ -33,7 +33,8 @@ export interface SupabaseAuthUser {
   email?: string;
   phone?: string;
   name?: string;
-  role: 'member' | 'waitstaff';
+  role: 'member' | 'waitstaff' | 'admin_staff';
+  authMethod?: 'jwt' | 'pos_staff_bridge';
 }
 
 export interface RouterDeps {
@@ -46,15 +47,85 @@ export interface RouterDeps {
     cronSecret: string;
     webhookPublicBaseUrl: string;
     tapBaseUrl: string;
+    /** Shared secret between SMEazy POS and Datastream 2 Edge Functions for automatic POS staff authorization (no 2nd login or manual SQL needed). */
+    posStaffApiKey?: string;
+    supabaseUrl?: string;
+    supabaseServiceRoleKey?: string;
   };
   now?: () => Date;
 }
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info, x-cron-secret',
+  'Access-Control-Allow-Headers':
+    'authorization, apikey, content-type, x-client-info, x-cron-secret, x-pos-staff-key, x-pos-staff-id, x-pos-staff-email, x-pos-staff-name, x-pos-staff-roles',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 };
+
+const POS_CASHIER_PLUS_ROLES = new Set([
+  'entrepreneur',
+  'solopreneur',
+  'admin_staff',
+  'cashier',
+  'owner',
+  'admin',
+  'manager',
+]);
+
+const POS_WAITSTAFF_ROLES = new Set(['operational_staff', 'waitstaff']);
+
+/**
+ * Automatic POS Staff Bridge Authorization:
+ * When SMEazy POS sends `x-pos-staff-key` (matching `POS_STAFF_API_KEY`) along with the
+ * currently logged-in POS staff identity & roles, Cashiers & up are automatically authorized
+ * for all Members Area management routes and Waitstaff+ for POS NFC checkout — eliminating
+ * manual `UPDATE auth.users` SQL promotion and eliminating a second staff login screen.
+ */
+function resolvePosStaffBridge(
+  req: Request,
+  expectedKey?: string,
+): { attempted: boolean; caller: SupabaseAuthUser | null; error?: string } {
+  const presentedKey = (req.headers.get('x-pos-staff-key') ?? '').trim();
+  if (!presentedKey) return { attempted: false, caller: null };
+
+  if (!expectedKey || !safeEqualStrings(expectedKey, presentedKey)) {
+    return {
+      attempted: true,
+      caller: null,
+      error: 'Invalid POS Staff Bridge Key — ensure POS_STAFF_API_KEY matches in Members Cloud Setup and Supabase Secrets',
+    };
+  }
+
+  const rawRoles = (req.headers.get('x-pos-staff-roles') ?? '')
+    .split(',')
+    .map((r) => r.trim().toLowerCase())
+    .filter(Boolean);
+  const isCashierPlus = rawRoles.some((r) => POS_CASHIER_PLUS_ROLES.has(r));
+  const isWaitstaff = rawRoles.some((r) => POS_WAITSTAFF_ROLES.has(r));
+
+  if (!isCashierPlus && !isWaitstaff) {
+    return {
+      attempted: true,
+      caller: null,
+      error: 'Logged-in POS role is not authorized for Members operations (Cashier+ for Members Area; Waitstaff+ for POS NFC checkout)',
+    };
+  }
+
+  const staffId = (req.headers.get('x-pos-staff-id') ?? '').trim() || 'pos-staff';
+  const staffEmail = (req.headers.get('x-pos-staff-email') ?? '').trim() || undefined;
+  const staffName = (req.headers.get('x-pos-staff-name') ?? '').trim() || staffEmail || 'POS Staff';
+
+  return {
+    attempted: true,
+    caller: {
+      id: `pos:${staffId}`,
+      email: staffEmail,
+      name: staffName,
+      role: isCashierPlus ? 'admin_staff' : 'waitstaff',
+      authMethod: 'pos_staff_bridge',
+    },
+  };
+}
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -180,12 +251,22 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
   }
 
   try {
-    const authHeader = req.headers.get('authorization') ?? '';
-    const bearer = authHeader.toLowerCase().startsWith('bearer ')
-      ? authHeader.slice(7).trim()
-      : '';
-    const caller = await deps.verifyAuthToken(bearer);
-    if (!caller) return errJson(401, 'UNAUTHORIZED', 'Invalid or missing Supabase JWT');
+    let caller: SupabaseAuthUser | null = null;
+    const bridge = resolvePosStaffBridge(req, deps.secrets.posStaffApiKey);
+    if (bridge.attempted) {
+      if (!bridge.caller) {
+        return errJson(403, 'FORBIDDEN', bridge.error || 'Unauthorized POS staff bridge credentials');
+      }
+      caller = bridge.caller;
+    } else {
+      const authHeader = req.headers.get('authorization') ?? '';
+      const bearer = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      caller = await deps.verifyAuthToken(bearer);
+      if (caller) caller.authMethod = 'jwt';
+    }
+    if (!caller) return errJson(401, 'UNAUTHORIZED', 'Invalid or missing Supabase JWT or POS Staff Bridge Key');
 
     const url = new URL(req.url);
     const route = extractRoutePath(url);
@@ -325,9 +406,9 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       return json(200, { ok: true });
     }
 
-    // ── WAITSTAFF / POS / FRONT-DESK ROUTES ────────────────────────────────
-    if (caller.role !== 'waitstaff') {
-      return errJson(403, 'FORBIDDEN', 'Waitstaff role required for POS & card operations');
+    // ── WAITSTAFF / POS CHECKOUT ROUTES (Waitstaff & Cashier+) ─────────────
+    if (caller.role !== 'waitstaff' && caller.role !== 'admin_staff') {
+      return errJson(403, 'FORBIDDEN', 'Waitstaff or Cashier+ role required for POS & card operations');
     }
 
     if (method === 'POST' && route === '/v1/pos/quote') {
@@ -501,6 +582,62 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         discount_applied_kes: Number(quote.discount_applied_kes),
         idempotent_replay: rpcRes.idempotent_replay || undefined,
       });
+    }
+
+    // ── MEMBERS AREA MANAGEMENT ROUTES (Cashiers & Up on POS Bridge, or Staff JWT) ──
+    if (caller.authMethod === 'pos_staff_bridge' && caller.role !== 'admin_staff') {
+      return errJson(403, 'FORBIDDEN', 'Cashier, Admin, or Owner role is required to manage the Members Area');
+    }
+
+    if (method === 'POST' && route === '/v1/staff/sync-roles') {
+      const body = (await req.json().catch(() => ({}))) as {
+        staff?: Array<{ email?: string; roles?: string[] }>;
+      };
+      const staffList = Array.isArray(body.staff) ? body.staff : [];
+      const eligibleEmails = new Set(
+        staffList
+          .filter((s) => {
+            const roles = (s.roles ?? []).map((r) => r.toLowerCase());
+            return roles.some((r) => POS_CASHIER_PLUS_ROLES.has(r) || POS_WAITSTAFF_ROLES.has(r));
+          })
+          .map((s) => String(s.email ?? '').trim().toLowerCase())
+          .filter(Boolean),
+      );
+      if (!deps.secrets.supabaseUrl || !deps.secrets.supabaseServiceRoleKey) {
+        return json(200, { synced: 0, mode: 'bridge_only', eligible_count: eligibleEmails.size });
+      }
+      const base = deps.secrets.supabaseUrl.replace(/\/+$/, '');
+      const listRes = await fetch(`${base}/auth/v1/admin/users?per_page=1000`, {
+        headers: {
+          apikey: deps.secrets.supabaseServiceRoleKey,
+          Authorization: `Bearer ${deps.secrets.supabaseServiceRoleKey}`,
+        },
+      });
+      if (!listRes.ok) {
+        return json(200, { synced: 0, eligible_count: eligibleEmails.size });
+      }
+      const listed = (await listRes.json()) as {
+        users?: Array<{ id: string; email?: string; app_metadata?: Record<string, unknown> }>;
+      };
+      let synced = 0;
+      for (const u of listed.users ?? []) {
+        const em = (u.email ?? '').trim().toLowerCase();
+        if (!em || !eligibleEmails.has(em)) continue;
+        if (String(u.app_metadata?.role ?? '').toLowerCase() === 'waitstaff') continue;
+        const upd = await fetch(`${base}/auth/v1/admin/users/${encodeURIComponent(u.id)}`, {
+          method: 'PUT',
+          headers: {
+            apikey: deps.secrets.supabaseServiceRoleKey,
+            Authorization: `Bearer ${deps.secrets.supabaseServiceRoleKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            app_metadata: { ...(u.app_metadata ?? {}), role: 'waitstaff' },
+          }),
+        });
+        if (upd.ok) synced += 1;
+      }
+      return json(200, { synced, eligible_count: eligibleEmails.size });
     }
 
     if (method === 'GET' && route === '/v1/members') {

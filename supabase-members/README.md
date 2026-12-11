@@ -1,66 +1,85 @@
 # SMEazy Members' Loyalty & NTAG 21x RFID Wallet — 2nd Free-Tier Supabase Backend
 
-Zero-AWS-cost, full-parity backend running on a **second free-tier Supabase project** (completely isolated from Project 1's 34-table POS sync).
+Standalone, \$0/month full-parity backend running on a **second free-tier Supabase project** (completely isolated from Project 1's 35-table POS sync). No AWS account is required; `infra/members-program/` remains available only as an optional fallback.
 
-## Feature Parity with AWS Serverless
-- **PostgreSQL ACID RPCs (`SELECT ... FOR UPDATE`)** replace DynamoDB `TransactWriteItems` (`atomic_credit_mpesa_topup` and `atomic_redeem_ntag21x_points`) with strict RLS preventing any direct client wallet edits.
-- **Supabase Auth (GoTrue)** replaces Amazon Cognito (`app_metadata.role = 'waitstaff'` for POS staff; default authenticated user = Member).
-- **Supabase Edge Functions (Deno/TS)** serve the exact same `/v1/...` HTTP contracts (`members-api`, `mpesa-webhook`, `stk-reconciler`) — Free Tier includes 500,000 invocations/month.
-- **Durable Postgres `mpesa_callback_queue` + `pg_cron` (every 3 mins)** replace SQS + EventBridge Scheduler (and keep the free-tier project active past Supabase's 7-day inactivity pause window).
-- **Same Built-In Smartphone NFC Read/Write** (`SmeazyNfcBridge.kt` + Web NFC) for NTAG 213 / 215 / 216 cards.
+## Architecture & Feature Parity
+
+- **PostgreSQL ACID RPCs (`SELECT ... FOR UPDATE`):** `atomic_credit_mpesa_topup` and `atomic_redeem_ntag21x_points` lock wallet & NTAG 21x card rows atomically, enforce unique idempotency keys and `last_ctr < new_ctr` anti-replay protection, and block direct client balance edits via strict RLS.
+- **Supabase Auth (GoTrue) + Automatic POS Staff Bridge:** Members self-register via Supabase Auth in the WordPress Member Portal PWA. Logged-in SMEazy POS staff (**Cashiers & up** for Members Area; **Waitstaff+** for POS NFC checkout) authenticate automatically via `POS_STAFF_API_KEY` + their existing POS session — **zero manual SQL promotion and zero second login required**.
+- **3 Supabase Edge Functions (`members-api`, `mpesa-webhook`, `stk-reconciler`):** Serve `/v1/...` contracts with mandatory 4-digit Member PIN 2FA on 100% of card transactions.
+- **Durable Postgres `mpesa_callback_queue` + `pg_cron` (every 3 mins):** Buffers Daraja callbacks and reconciles stale STK pushes (also keeping the free-tier project active past Supabase's 7-day inactivity window).
+- **Built-In Smartphone NFC Read/Write:** Any NFC-enabled Android device running SMEazy POS natively reads and writes/locks NTAG 213 / 215 / 216 cards (`SmeazyNfcBridge.kt` + Web NFC).
+
+---
 
 ## Quick Setup (10 Minutes, \$0/month)
 
 ### 1. Create a 2nd Free-Tier Supabase Project
-In the Supabase Dashboard, create a new project (e.g., `smeazy-members-club`) alongside your existing POS sync project (Supabase Free Tier allows **2 active free projects** per organization).
+
+In the [Supabase Dashboard](https://supabase.com/dashboard), create a second project (e.g., `adira-members-club`) alongside your POS sync project. Copy its **Project Ref** from **Settings → General → Reference ID**.
 
 ### 2. Apply Schema & ACID RPCs
-Copy [schema.sql](./schema.sql) into the 2nd project's **SQL Editor** and run it once.
+
+Copy [`schema.sql`](./schema.sql) into the 2nd project's **SQL Editor** and click **Run**.
 
 ### 3. Configure Encrypted Edge Function Secrets
-```bash
-supabase login
-supabase link --project-ref <YOUR-MEMBERS-PROJECT-REF> --workdir supabase-members
 
-supabase secrets set \
-  NTAG21X_HMAC_MASTER_KEY="<64-char-random-hex>" \
-  MPESA_WEBHOOK_SECRET_TOKEN="<32-char-random-token>" \
-  CRON_SECRET="<32-char-random-secret>" \
-  DARAJA_MODE="sandbox" \
-  DARAJA_CONSUMER_KEY="<daraja-consumer-key>" \
-  DARAJA_CONSUMER_SECRET="<daraja-consumer-secret>" \
-  DARAJA_PASSKEY="<daraja-passkey>" \
-  DARAJA_SHORTCODE="174379" \
-  TAP_BASE_URL="https://members.smeazypos.app"
+Generate random hex secrets (e.g., `openssl rand -hex 32`) and set them via the Supabase CLI:
+
+```powershell
+npx supabase login
+npx supabase link --project-ref <YOUR-MEMBERS-PROJECT-REF> --workdir supabase-members
+
+npx supabase secrets set --workdir supabase-members `
+  NTAG21X_HMAC_MASTER_KEY="<64-HEX-RANDOM-KEY>" `
+  MPESA_WEBHOOK_SECRET_TOKEN="<32-CHAR-RANDOM-TOKEN>" `
+  CRON_SECRET="<32-CHAR-RANDOM-SECRET>" `
+  POS_STAFF_API_KEY="<32-CHAR-RANDOM-POS-BRIDGE-KEY>" `
+  DARAJA_MODE="sandbox" `
+  DARAJA_CONSUMER_KEY="<YOUR-DARAJA-CONSUMER-KEY>" `
+  DARAJA_CONSUMER_SECRET="<YOUR-DARAJA-CONSUMER-SECRET>" `
+  DARAJA_PASSKEY="<YOUR-DARAJA-PASSKEY>" `
+  DARAJA_SHORTCODE="174379" `
+  TAP_BASE_URL="https://yourdomain.co.ke/members"
 ```
-*(Note: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` are injected automatically by Supabase Edge Functions.)*
+
+> **Important:**
+> - `POS_STAFF_API_KEY` is the shared secret you paste once into SMEazy POS → **Members → Cloud Setup**. Once saved, all logged-in Cashiers+ and Waitstaff across every paired terminal are automatically authorized — no manual `UPDATE auth.users` SQL query is needed.
+> - `TAP_BASE_URL` is the URL written onto NTAG 21x cards (e.g. `https://adira.co.ke/members`) so tapping a member's card opens your WordPress Members Portal page.
+> - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` are injected automatically by Supabase Edge Functions.
 
 ### 4. Deploy the 3 Edge Functions
-```bash
+
+```powershell
 cd supabase-members
-supabase functions deploy members-api --no-verify-jwt
-supabase functions deploy mpesa-webhook --no-verify-jwt
-supabase functions deploy stk-reconciler --no-verify-jwt
+npx supabase functions deploy members-api --no-verify-jwt
+npx supabase functions deploy mpesa-webhook --no-verify-jwt
+npx supabase functions deploy stk-reconciler --no-verify-jwt
 ```
 
 ### 5. Enable the 3-Minute Stale STK Reconciler (`pg_cron`)
-Uncomment and run Section 11 at the bottom of [schema.sql](./schema.sql) in the SQL Editor with your project ref and `CRON_SECRET`.
 
-### 6. Promote Waitstaff Users (One SQL Query)
-Members self-register in the Member Portal PWA. To grant Waitstaff / Front-Desk card provisioning privileges to a staff account:
-```sql
-UPDATE auth.users
-SET raw_app_meta_data = COALESCE(raw_app_meta_data, '{}'::jsonb) || '{"role": "waitstaff"}'::jsonb
-WHERE email = 'waiter@yourvenue.com';
-```
+Uncomment and run Section 11 at the bottom of [`schema.sql`](./schema.sql) in the 2nd project's SQL Editor with your project ref and `CRON_SECRET`.
 
-### 7. Point SMEazy POS & Member Portal PWA to Project 2
-In your `.env` (for POS and `apps/member-portal/`):
-```env
-VITE_ENABLE_MEMBERS_PROGRAM=true
-VITE_MEMBERS_PROVIDER=supabase
-VITE_MEMBERS_SUPABASE_URL=https://<YOUR-MEMBERS-PROJECT-REF>.supabase.co
-VITE_MEMBERS_SUPABASE_ANON_KEY=<YOUR-MEMBERS-ANON-KEY>
-VITE_MEMBERS_BRIDGE_MODE=PROGRAMMATIC
-```
-Host `apps/member-portal/dist` free on **Cloudflare Pages**, **Vercel**, or **Netlify**.
+### 6. Connect SMEazy POS (Once — Auto-Shared Across All Terminals)
+
+1. Sign in to SMEazy POS as a **Cashier, Admin, or Owner**.
+2. Open **Members → Cloud Setup**.
+3. Toggle **Enable Members Program**, choose **2nd Free-Tier Supabase**, paste:
+   - **2nd Supabase Project URL** (`https://<YOUR-MEMBERS-PROJECT-REF>.supabase.co`)
+   - **2nd Supabase Publishable / Anon Key**
+   - **POS Staff Auto-Auth Bridge Key** (exact same value as `POS_STAFF_API_KEY` above)
+4. Click **Save Cloud Configuration**.
+   - SMEazy persists this to `business_settings` so every paired POS terminal & NFC Android device inherits it automatically on login.
+   - Cashiers+ immediately unlock the **Members Directory**, **NFC Card Provisioner**, and **Discounts & 2FA** tabs, and Waitstaff immediately use **Pay with Member Points (NFC)** at checkout with zero second login!
+
+### 7. Host the Member Portal PWA on WordPress (HostAfrica / Any WP Hosting)
+
+Instead of needing Cloudflare Pages or Netlify, install the turnkey WordPress plugin in [`../wordpress-plugins/smeazy-members-portal/`](../wordpress-plugins/smeazy-members-portal/):
+
+1. Zip `wordpress-plugins/smeazy-members-portal/` into `smeazy-members-portal.zip`.
+2. In WordPress Admin → **Plugins → Add New → Upload Plugin** → upload and activate.
+3. Configure your 2nd Supabase URL, Anon Key, Club Name, and Brand Color in **Settings → SMEazy Members Portal**.
+4. Place `[smeazy_members_portal]` on your `/members` WordPress page.
+
+_(Alternatively, for standalone static cPanel hosting outside WordPress, build `apps/member-portal/` with `npm run build` and upload `apps/member-portal/dist/` to `public_html/members/`.)_

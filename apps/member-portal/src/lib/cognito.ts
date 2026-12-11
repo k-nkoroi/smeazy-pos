@@ -14,6 +14,29 @@ export interface PortalCloudConfig {
   supabaseUrl: string;
   supabaseAnonKey: string;
   apiBaseUrl: string;
+  clubName: string;
+  accentColor: string;
+  embedded: boolean;
+  swUrl?: string;
+}
+
+export interface WindowPortalRuntimeConfig {
+  provider?: 'supabase' | 'aws';
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  apiBaseUrl?: string;
+  region?: string;
+  userPoolClientId?: string;
+  clubName?: string;
+  accentColor?: string;
+  embedded?: boolean;
+  swUrl?: string;
+}
+
+declare global {
+  interface Window {
+    __SMEAZY_MEMBERS_PORTAL_CONFIG__?: WindowPortalRuntimeConfig;
+  }
 }
 
 export interface AuthSession {
@@ -30,12 +53,29 @@ export interface AuthSession {
 const SESSION_KEY = 'smeazy_members_portal_session';
 
 export function getPortalConfig(): PortalCloudConfig {
-  const supabaseUrl = ((import.meta.env.VITE_MEMBERS_SUPABASE_URL as string) || '').replace(/\/+$/, '');
-  const supabaseAnonKey = (import.meta.env.VITE_MEMBERS_SUPABASE_ANON_KEY as string) || '';
-  const rawProvider = ((import.meta.env.VITE_MEMBERS_PROVIDER as string) || '').trim().toLowerCase();
+  const winCfg: WindowPortalRuntimeConfig =
+    typeof window !== 'undefined' && window.__SMEAZY_MEMBERS_PORTAL_CONFIG__
+      ? window.__SMEAZY_MEMBERS_PORTAL_CONFIG__
+      : {};
+
+  const supabaseUrl = (
+    winCfg.supabaseUrl ??
+    ((import.meta.env.VITE_MEMBERS_SUPABASE_URL as string) || '')
+  ).replace(/\/+$/, '');
+  const supabaseAnonKey =
+    winCfg.supabaseAnonKey ?? ((import.meta.env.VITE_MEMBERS_SUPABASE_ANON_KEY as string) || '');
+  const rawProvider = (
+    winCfg.provider ??
+    ((import.meta.env.VITE_MEMBERS_PROVIDER as string) || '')
+  )
+    .trim()
+    .toLowerCase();
   const provider: 'supabase' | 'aws' = rawProvider === 'aws' ? 'aws' : 'supabase';
 
-  const explicitApi = ((import.meta.env.VITE_MEMBERS_API_URL as string) || '').replace(/\/+$/, '');
+  const explicitApi = (
+    winCfg.apiBaseUrl ??
+    ((import.meta.env.VITE_MEMBERS_API_URL as string) || '')
+  ).replace(/\/+$/, '');
   const apiBaseUrl =
     provider === 'supabase' && supabaseUrl && !explicitApi
       ? `${supabaseUrl}/functions/v1/members-api`
@@ -43,11 +83,16 @@ export function getPortalConfig(): PortalCloudConfig {
 
   return {
     provider,
-    region: (import.meta.env.VITE_AWS_REGION as string) || 'eu-west-1',
-    userPoolClientId: (import.meta.env.VITE_COGNITO_CLIENT_ID as string) || '',
+    region: winCfg.region ?? ((import.meta.env.VITE_AWS_REGION as string) || 'eu-west-1'),
+    userPoolClientId:
+      winCfg.userPoolClientId ?? ((import.meta.env.VITE_COGNITO_CLIENT_ID as string) || ''),
     supabaseUrl,
     supabaseAnonKey,
     apiBaseUrl,
+    clubName: winCfg.clubName?.trim() || 'SMEazy Members Club',
+    accentColor: winCfg.accentColor?.trim() || '#4F46E5',
+    embedded: Boolean(winCfg.embedded),
+    swUrl: winCfg.swUrl,
   };
 }
 

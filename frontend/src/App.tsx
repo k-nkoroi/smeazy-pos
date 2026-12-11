@@ -5,6 +5,7 @@ import { can, defaultHomeForRoles, type Capability } from './lib/permissions'
 import { authApi } from './lib/api'
 import { useClockStore } from './lib/clock'
 import { loadRemoteExecSnapshot, getClockSettingsFromSnapshot } from './lib/remoteExecStore'
+import { hydrateMembersConfigFromServer } from './lib/membersBridge'
 import { PosLockGuard } from './components/shared/PosLockGuard'
 import LoginPage      from './pages/LoginPage'
 import RegisterPage   from './pages/RegisterPage'
@@ -18,6 +19,7 @@ import RegistersPage  from './pages/RegistersPage'
 import LogsPage       from './pages/LogsPage'
 import SettingsPage   from './pages/SettingsPage'
 import AccommodationPage from './pages/AccommodationPage'
+import BookingsPage   from './pages/BookingsPage'
 import FloorPlanPage  from './pages/FloorPlanPage'
 import PosOrderPage   from './pages/PosOrderPage'
 import KitchenPage    from './pages/KitchenPage'
@@ -71,6 +73,7 @@ export default function App() {
     authApi.paymentConfig()
       .then(r => useClockStore.getState().syncFromSettings(r.data.data))
       .catch(() => {})
+    hydrateMembersConfigFromServer().catch(() => {})
   }, [token, isRemoteExec, business?.id])
 
   const home = token ? (isRemoteExec ? '/executive' : defaultHomeForRoles(user?.roles)) : '/login'
@@ -97,6 +100,7 @@ export default function App() {
       <Route path="/logs"      element={<RequireCap cap="logs"><PosLockGuard><LogsPage /></PosLockGuard></RequireCap>} />
       <Route path="/settings"  element={<RequireCap cap="settings"><PosLockGuard><SettingsPage /></PosLockGuard></RequireCap>} />
       <Route path="/accommodation" element={<RequireCap cap="accommodation"><PosLockGuard><AccommodationPage /></PosLockGuard></RequireCap>} />
+      <Route path="/bookings"      element={<RequireCap cap="accommodation"><PosLockGuard><BookingsPage /></PosLockGuard></RequireCap>} />
       <Route path="/inventory" element={<RequireCap cap="inventory"><PosLockGuard><InventoryPage /></PosLockGuard></RequireCap>} />
       <Route path="/analytics" element={<RequireCap cap="analytics"><PosLockGuard><AnalyticsPage /></PosLockGuard></RequireCap>} />
       <Route path="/customers" element={<RequireCap cap="customers"><PosLockGuard><CustomersPage /></PosLockGuard></RequireCap>} />

@@ -26,7 +26,11 @@ import {
   clearWaitstaffAwsSession,
   createMembersApiClient,
   detectNfcCapabilities,
+  getLoggedInPosStaffIdentity,
   getWaitstaffAwsSession,
+  hasAutoPosStaffAuth,
+  hasMembersCloudAuth,
+  hydrateMembersConfigFromServer,
   loadMembersProgramConfig,
   readNtag21xCard,
   saveMembersRuntimeConfig,
@@ -35,6 +39,7 @@ import {
   type MembersBridgeMode,
   type MembersCloudProvider,
 } from '../lib/membersBridge';
+import { authApi } from '../lib/api';
 import type {
   MemberLedgerEntry,
   MemberProfileSummary,
@@ -59,10 +64,16 @@ export default function MembersProgramPage() {
   const [setupProvider, setSetupProvider] = useState<MembersCloudProvider>(cfg.provider);
   const [setupSupaUrl, setSetupSupaUrl] = useState(cfg.supabaseUrl ?? '');
   const [setupSupaAnon, setSetupSupaAnon] = useState(cfg.supabaseAnonKey ?? '');
+  const [setupStaffBridgeKey, setSetupStaffBridgeKey] = useState(cfg.posStaffApiKey ?? '');
   const [setupAwsApi, setSetupAwsApi] = useState(cfg.provider === 'aws' ? cfg.awsApiBaseUrl : '');
   const [setupBridge, setSetupBridge] = useState<MembersBridgeMode>(
     cfg.bridgeMode === 'MANUAL_BRIDGE' && !cfg.enabled ? 'PROGRAMMATIC' : cfg.bridgeMode,
   );
+  const [syncingStaff, setSyncingStaff] = useState(false);
+
+  const posStaff = getLoggedInPosStaffIdentity();
+  const autoAuthorized = Boolean(cfg.enabled && cfg.posStaffApiKey && posStaff);
+  const isCloudAuthorized = autoAuthorized || Boolean(awsSession);
 
   // Waitstaff sign-in state
   const [staffEmail, setStaffEmail] = useState('');
@@ -101,7 +112,7 @@ export default function MembersProgramPage() {
   const [savingRules, setSavingRules] = useState(false);
 
   const loadDirectory = useCallback(async (query?: string) => {
-    if (!getWaitstaffAwsSession() || !loadMembersProgramConfig().enabled) return;
+    if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
     setLoadingDirectory(true);
     try {
       const client = createMembersApiClient();
@@ -115,7 +126,7 @@ export default function MembersProgramPage() {
   }, []);
 
   const loadRules = useCallback(async () => {
-    if (!getWaitstaffAwsSession() || !loadMembersProgramConfig().enabled) return;
+    if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
     try {
       const client = createMembersApiClient();
       const data = await client.getProgramConfig();
@@ -128,12 +139,30 @@ export default function MembersProgramPage() {
     }
   }, []);
 
+  // Hydrate shared business_settings Members Cloud config on page open
   useEffect(() => {
-    if (awsSession && cfg.enabled) {
+    hydrateMembersConfigFromServer().then(() => {
+      const fresh = loadMembersProgramConfig();
+      setCfg(fresh);
+      setSetupEnabled(fresh.enabled);
+      setSetupProvider(fresh.provider);
+      setSetupSupaUrl(fresh.supabaseUrl ?? '');
+      setSetupSupaAnon(fresh.supabaseAnonKey ?? '');
+      setSetupStaffBridgeKey(fresh.posStaffApiKey ?? '');
+      setSetupAwsApi(fresh.provider === 'aws' ? fresh.awsApiBaseUrl : '');
+      setSetupBridge(fresh.bridgeMode);
+      if (fresh.enabled && (hasAutoPosStaffAuth() || getWaitstaffAwsSession())) {
+        setActiveTab((prev) => (prev === 'setup' ? 'members' : prev));
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isCloudAuthorized && cfg.enabled) {
       loadDirectory();
       loadRules();
     }
-  }, [awsSession, cfg.enabled, loadDirectory, loadRules]);
+  }, [isCloudAuthorized, cfg.enabled, loadDirectory, loadRules]);
 
   async function selectMember(m: MemberProfileSummary) {
     setSelectedMember(m);
@@ -150,7 +179,7 @@ export default function MembersProgramPage() {
     }
   }
 
-  function handleSaveCloudSetup(e: React.FormEvent) {
+  async function handleSaveCloudSetup(e: React.FormEvent) {
     e.preventDefault();
     if (setupEnabled && setupProvider === 'supabase' && (!setupSupaUrl.trim() || !setupSupaAnon.trim())) {
       toast.error('Enter your 2nd Supabase Project URL and Anon Key before enabling');
@@ -165,16 +194,56 @@ export default function MembersProgramPage() {
       provider: setupProvider,
       supabaseUrl: setupProvider === 'supabase' ? setupSupaUrl : undefined,
       supabaseAnonKey: setupProvider === 'supabase' ? setupSupaAnon : undefined,
+      posStaffApiKey: setupStaffBridgeKey.trim() || undefined,
       awsApiBaseUrl: setupProvider === 'aws' ? setupAwsApi : undefined,
       bridgeMode: setupBridge,
     });
+    // Persist to SMEazy POS business_settings so all paired terminals & Android NFC devices auto-inherit it
+    try {
+      await authApi.updateMembersConfig({
+        enabled: setupEnabled,
+        provider: setupProvider,
+        supabase_url: setupProvider === 'supabase' ? setupSupaUrl.trim() : '',
+        supabase_anon_key: setupProvider === 'supabase' ? setupSupaAnon.trim() : '',
+        pos_staff_api_key: setupStaffBridgeKey.trim(),
+        api_base_url: setupProvider === 'aws' ? setupAwsApi.trim() : '',
+        bridge_mode: setupBridge,
+      });
+    } catch {
+      // Runtime cache still saved locally
+    }
     const updated = loadMembersProgramConfig();
     setCfg(updated);
     toast.success(
       updated.enabled
-        ? `Members Program ENABLED (${updated.provider === 'supabase' ? '2nd Supabase Project' : 'AWS Serverless'})`
+        ? `Members Program ENABLED (${updated.provider === 'supabase' ? '2nd Supabase Project' : 'AWS Serverless'})${updated.posStaffApiKey ? ' · Auto-Auth Active' : ''}`
         : 'Members Program disabled (offline-only mode)',
     );
+    if (updated.enabled && updated.posStaffApiKey) {
+      setActiveTab('members');
+      // Automatically synchronize POS Cashier+ & Waitstaff accounts to Supabase Auth in background
+      handleSyncPosStaffRoles(true);
+    }
+  }
+
+  async function handleSyncPosStaffRoles(silent = false) {
+    setSyncingStaff(true);
+    try {
+      const staffRes = await authApi.listStaff();
+      const rows = Array.isArray(staffRes.data?.data) ? staffRes.data.data : [];
+      const payload = rows
+        .filter((s: any) => s.is_active && s.email)
+        .map((s: any) => ({ email: String(s.email), roles: Array.isArray(s.roles) ? s.roles : [s.role_type] }));
+      const client = createMembersApiClient();
+      const out = await client.syncStaffRoles(payload);
+      if (!silent) {
+        toast.success(`POS Staff permissions synced (${out.eligible_count} eligible staff, ${out.synced} cloud account(s) promoted)`);
+      }
+    } catch (err: any) {
+      if (!silent) toast.error(err?.message || 'Could not sync staff roles');
+    } finally {
+      setSyncingStaff(false);
+    }
   }
 
   async function handleStaffSignIn(e: React.FormEvent) {
@@ -538,6 +607,21 @@ export default function MembersProgramPage() {
                       className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      POS Staff Auto-Auth Bridge Key <span className="text-emerald-400">(Recommended — Zero 2nd Login)</span>
+                    </label>
+                    <input
+                      type="password"
+                      value={setupStaffBridgeKey}
+                      onChange={(e) => setSetupStaffBridgeKey(e.target.value)}
+                      placeholder="Matches POS_STAFF_API_KEY secret in Supabase Edge Functions"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                    />
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      When set, logged-in POS Cashiers, Admins &amp; Owners are automatically authorized to manage Members and Waitstaff can immediately tap Member cards — no manual SQL or second login required.
+                    </p>
+                  </div>
                 </>
               ) : (
                 <div>
@@ -572,18 +656,36 @@ export default function MembersProgramPage() {
               </button>
             </form>
 
-            {/* Waitstaff Cloud Auth Card */}
-            <form
-              onSubmit={handleStaffSignIn}
-              className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 h-fit"
-            >
+            {/* Automatic POS Staff Authorization Status & Optional Fallback Sign-In */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 h-fit">
               <div>
-                <h2 className="text-base font-bold text-white">Sign In Waitstaff Cloud Account</h2>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-emerald-400" /> Staff Authorization
+                </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Sign in once per shift with a {cfg.provider === 'supabase' ? 'Members Supabase' : 'Cognito'} account granted the <code className="font-mono">waitstaff</code> role to manage members, provision NTAG 21x cards, and settle POS bills.
+                  Logged-in POS Cashiers &amp; up are automatically authorized when the <strong>POS Staff Auto-Auth Bridge Key</strong> is configured (shared across all paired terminals).
                 </p>
               </div>
-              {awsSession ? (
+              {autoAuthorized ? (
+                <div className="space-y-3">
+                  <div className="p-4 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200 space-y-1">
+                    <p className="font-bold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Auto-Authorized via POS Session
+                    </p>
+                    <p>Staff: <strong>{posStaff?.name || posStaff?.email}</strong> ({posStaff?.roles.join(', ')})</p>
+                    <p className="text-emerald-300/80">No separate cloud login or manual SQL promotion needed.</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={syncingStaff}
+                    onClick={() => handleSyncPosStaffRoles(false)}
+                    className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-2"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingStaff ? 'animate-spin' : ''}`} />
+                    {syncingStaff ? 'Syncing POS Staff…' : 'Sync POS Staff Permissions to Members Cloud'}
+                  </button>
+                </div>
+              ) : awsSession ? (
                 <div className="p-4 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200 space-y-1">
                   <p className="font-bold flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Signed in as {awsSession.email}
@@ -591,9 +693,12 @@ export default function MembersProgramPage() {
                   <p>Provider: {awsSession.provider.toUpperCase()}</p>
                 </div>
               ) : (
-                <>
+                <form onSubmit={handleStaffSignIn} className="space-y-3">
+                  <p className="text-[11px] text-amber-300">
+                    Optional fallback: If you have not configured the POS Staff Bridge Key yet, you can sign in manually with a cloud account below.
+                  </p>
                   <div>
-                    <label className="block text-xs text-slate-300 mb-1">Waitstaff Email</label>
+                    <label className="block text-xs text-slate-300 mb-1">Cloud Staff Email</label>
                     <input
                       type="email"
                       required
@@ -619,20 +724,20 @@ export default function MembersProgramPage() {
                   >
                     {signingIn ? 'Signing in…' : 'Sign In to Members Cloud'}
                   </button>
-                </>
+                </form>
               )}
-            </form>
+            </div>
           </div>
         )}
 
         {/* Guard prompt for non-setup tabs when disconnected */}
-        {activeTab !== 'setup' && (!cfg.enabled || !awsSession) && (
+        {activeTab !== 'setup' && (!cfg.enabled || !isCloudAuthorized) && (
           <div className="bg-slate-900 border border-amber-600/40 rounded-2xl p-6 text-center space-y-3">
             <p className="text-white font-bold text-base">
-              {!cfg.enabled ? 'Members Program is Not Enabled Yet' : 'Sign In to Members Cloud to Continue'}
+              {!cfg.enabled ? 'Members Program is Not Enabled Yet' : 'Configure POS Staff Auto-Auth Key or Sign In'}
             </p>
             <p className="text-xs text-slate-400 max-w-md mx-auto">
-              Configure your 2nd Free-Tier Supabase project (or AWS endpoint) and sign in with your Waitstaff cloud credentials in the <strong>Cloud Setup</strong> tab.
+              Configure your 2nd Free-Tier Supabase project and <strong>POS Staff Auto-Auth Bridge Key</strong> in the <strong>Cloud Setup</strong> tab so all Cashiers+ and Waitstaff connect automatically.
             </p>
             <button
               type="button"
@@ -645,7 +750,7 @@ export default function MembersProgramPage() {
         )}
 
         {/* TAB 1: MEMBERS DIRECTORY & ENROLLMENT */}
-        {activeTab === 'members' && cfg.enabled && awsSession && (
+        {activeTab === 'members' && cfg.enabled && isCloudAuthorized && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left: Directory + Enroll */}
             <div className="lg:col-span-7 space-y-5">
@@ -922,7 +1027,7 @@ export default function MembersProgramPage() {
         )}
 
         {/* TAB 2: SMARTPHONE NFC CARD PROVISIONER */}
-        {activeTab === 'cards' && cfg.enabled && awsSession && (
+        {activeTab === 'cards' && cfg.enabled && isCloudAuthorized && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between">
@@ -1067,7 +1172,7 @@ export default function MembersProgramPage() {
         )}
 
         {/* TAB 3: DISCOUNT & POINTS RULES */}
-        {activeTab === 'discounts' && cfg.enabled && awsSession && (
+        {activeTab === 'discounts' && cfg.enabled && isCloudAuthorized && (
           <form
             onSubmit={handleSaveRules}
             className="max-w-xl bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4"

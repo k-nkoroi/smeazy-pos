@@ -56,12 +56,15 @@ export default function AuthPage({ onAuthenticated }: AuthPageProps) {
     <div className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-b from-slate-950 via-slate-900 to-indigo-950">
       <div className="w-full max-w-md bg-slate-900/90 border border-slate-800 rounded-2xl p-6 shadow-2xl">
         <div className="flex items-center gap-3 mb-6">
-          <div className="w-11 h-11 rounded-xl bg-indigo-600 flex items-center justify-center text-white font-black text-xl">
-            S
+          <div
+            className="w-11 h-11 rounded-xl flex items-center justify-center text-white font-black text-xl"
+            style={{ backgroundColor: cfg.accentColor }}
+          >
+            {cfg.clubName[0]?.toUpperCase() || 'S'}
           </div>
           <div>
-            <h1 className="text-lg font-bold text-white">SMEazy Members Club</h1>
-            <p className="text-xs text-slate-400">NTAG 21x RFID Wallet &amp; Waitstaff NFC Companion</p>
+            <h1 className="text-lg font-bold text-white">{cfg.clubName}</h1>
+            <p className="text-xs text-slate-400">NTAG 21x RFID Points Wallet &amp; Member Portal</p>
           </div>
         </div>
 

@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard, Grid3X3, UtensilsCrossed, Package, BarChart2, Users, User, LogOut,
-  Monitor, CreditCard, ScrollText, Settings, BedDouble, Wallet, FileText, Sparkles, RotateCcw, X, Nfc,
+  Monitor, CreditCard, ScrollText, Settings, BedDouble, CalendarDays, Wallet, FileText, Sparkles, RotateCcw, X, Nfc,
 } from 'lucide-react'
 import { useAuthStore, useDeviceStore } from '../../hooks/useAuth'
 import { can, isExecutiveOnly } from '../../lib/permissions'
-import { refundsApi } from '../../lib/api'
+import { bookingsApi, refundsApi } from '../../lib/api'
 import clsx from 'clsx'
 
 interface SidebarProps {
@@ -22,14 +22,27 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   const roles = user?.roles
   const execOnly = isExecutiveOnly(roles) || isRemoteExec
   const [pendingRefunds, setPendingRefunds] = useState(0)
+  const [unreadBookings, setUnreadBookings] = useState(0)
 
   const canApproveRefunds = can(roles, 'refund_approve') && !isRemoteExec
+  const canViewBookings = can(roles, 'accommodation') && !isRemoteExec
   useEffect(() => {
     if (!canApproveRefunds) return
     refundsApi.list({ status: 'pending' })
       .then(r => setPendingRefunds(r.data.data?.pending_count ?? 0))
       .catch(() => {})
   }, [canApproveRefunds, location.pathname])
+
+  useEffect(() => {
+    if (!canViewBookings) return
+    const fetchUnread = () =>
+      bookingsApi.unreadCount()
+        .then(r => setUnreadBookings(r.data.data?.unread_count ?? 0))
+        .catch(() => {})
+    fetchUnread()
+    const timer = setInterval(fetchUnread, 30000)
+    return () => clearInterval(timer)
+  }, [canViewBookings, location.pathname])
 
   const nav: { href: string; label: string; icon: any; show: boolean; badge?: number; accent?: boolean }[] = [
     { href: '/executive',     label: 'Executive Insights', icon: Sparkles,        show: can(roles, 'executive_dashboard'), accent: true },
@@ -40,6 +53,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
     { href: '/kitchen',       label: 'Kitchen',            icon: UtensilsCrossed, show: !isRemoteExec && can(roles, 'kitchen') },
     { href: '/inventory',     label: 'Inventory',          icon: Package,         show: !isRemoteExec && can(roles, 'inventory') },
     { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: !isRemoteExec && can(roles, 'accommodation') },
+    { href: '/bookings',      label: 'Bookings',           icon: CalendarDays,    show: !isRemoteExec && can(roles, 'accommodation'), badge: unreadBookings },
     { href: '/customers',     label: 'Customers',          icon: Wallet,          show: !isRemoteExec && can(roles, 'customers') },
     { href: '/members',       label: 'Members',            icon: Nfc,             show: !isRemoteExec && can(roles, 'members') },
     { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: !isRemoteExec && can(roles, 'analytics') },
@@ -63,7 +77,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Exec · v3.2.1' : execOnly ? 'Executive Suite · v3.2.1' : 'SMEazy POS · v3.2.1'}
+              {isRemoteExec ? 'Remote Exec · v3.3.0' : execOnly ? 'Executive Suite · v3.3.0' : 'SMEazy POS · v3.3.0'}
             </p>
           </div>
         </div>

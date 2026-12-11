@@ -1,11 +1,12 @@
 -- ============================================================================
--- SMEazy POS v3.2.0 — Full Supabase PostgreSQL Cloud Mirror Schema
+-- SMEazy POS v3.3.0 — Full Supabase PostgreSQL Cloud Mirror Schema
 -- Run this once in the Supabase SQL Editor (https://supabase.com/dashboard).
--- Mirrors every local SQLite table 1-to-1 so:
+-- Mirrors every local SQLite table 1-to-1 (35 tables) so:
 --   1. Local POS terminals can bidirectionally sync their entire database.
---   2. Remote devices (Windows / Android / Web) can connect via Supabase Cloud
---      and sign in remotely from anywhere, independent of LAN Network Pairing.
---   3. Customer QR Table Service & Digital Menu continue working seamlessly.
+--   2. Remote Executive devices pull read-only JSON snapshots from anywhere.
+--   3. The WordPress `SMEazy Bookings` plugin queries live room & Conference Hall
+--      availability and submits remote bookings (source='web', is_read=0) that
+--      populate the POS Bookings Calendar with an unread notification flag.
 -- ============================================================================
 
 -- ── CORE TENANT & IAM ───────────────────────────────────────────────────────
@@ -398,6 +399,34 @@ CREATE TABLE IF NOT EXISTS public.accommodation_rooms (
   UNIQUE(item_id)
 );
 
+CREATE TABLE IF NOT EXISTS public.bookings (
+  id             TEXT PRIMARY KEY,
+  business_id    TEXT NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  booking_type   TEXT NOT NULL CHECK (booking_type IN ('room', 'conference_hall')),
+  item_id        TEXT REFERENCES public.inventory_items(id) ON DELETE SET NULL,
+  space_name     TEXT NOT NULL,
+  booking_date   TEXT NOT NULL,
+  end_date       TEXT NOT NULL,
+  nights         INTEGER NOT NULL DEFAULT 1 CHECK (nights >= 1),
+  rate_kes       DOUBLE PRECISION NOT NULL DEFAULT 0,
+  customer_name  TEXT NOT NULL,
+  customer_phone TEXT,
+  customer_email TEXT,
+  guests_count   INTEGER NOT NULL DEFAULT 1,
+  notes          TEXT,
+  status         TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'checked_in', 'completed', 'cancelled')),
+  source         TEXT NOT NULL DEFAULT 'pos' CHECK (source IN ('pos', 'web')),
+  is_read        INTEGER NOT NULL DEFAULT 1,
+  order_id       TEXT REFERENCES public.pos_orders(id) ON DELETE SET NULL,
+  created_by     TEXT,
+  created_at     TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at     TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookings_biz_dates  ON public.bookings(business_id, booking_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_bookings_item_dates ON public.bookings(item_id, booking_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_bookings_unread     ON public.bookings(business_id, is_read, status);
+
 -- ── SETTINGS, TEMPLATES, LEDGER, LOGS, QR SERVICE ───────────────────────────
 CREATE TABLE IF NOT EXISTS public.business_settings (
   business_id  TEXT NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
@@ -487,7 +516,7 @@ BEGIN
     'requisitions','requisition_lines','inventory_batches','inventory_movements',
     'stock_takes','stock_take_lines','floor_tables','customers','pos_orders',
     'pos_order_items','payment_records','tab_settlements','refund_requests',
-    'kitchen_orders','kitchen_order_items','accommodation_rooms',
+    'kitchen_orders','kitchen_order_items','accommodation_rooms','bookings',
     'business_settings','receipt_templates','wallet_ledger','audit_logs',
     'table_service_requests'
   ]
@@ -500,3 +529,297 @@ BEGIN
     );
   END LOOP;
 END $$;
+
+-- ── PUBLIC WORDPRESS BOOKING RPCs (Zero PII, Atomic Double-Booking Protection) ──
+
+CREATE OR REPLACE FUNCTION public.get_public_businesses()
+RETURNS TABLE(id TEXT, name TEXT)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT b.id, b.name
+  FROM public.businesses b
+  WHERE COALESCE(b.is_archived, 0) = 0
+  ORDER BY b.created_at ASC;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_public_booking_catalog(p_business_id TEXT DEFAULT NULL)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_biz RECORD;
+  v_hall_item_id TEXT;
+  v_rooms JSONB;
+BEGIN
+  IF p_business_id IS NULL OR btrim(p_business_id) = '' THEN
+    SELECT id, name INTO v_biz FROM public.businesses WHERE COALESCE(is_archived, 0) = 0 ORDER BY created_at ASC LIMIT 1;
+  ELSE
+    SELECT id, name INTO v_biz FROM public.businesses WHERE id = p_business_id LIMIT 1;
+  END IF;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'No active business found in Supabase yet — run Push/Sync from SMEazy POS first.');
+  END IF;
+
+  SELECT i.id INTO v_hall_item_id
+  FROM public.inventory_items i
+  LEFT JOIN public.product_categories c ON c.id = i.category_id
+  WHERE i.business_id = v_biz.id
+    AND i.is_active = 1
+    AND (UPPER(i.sku) = 'CONF-HALL' OR c.department = 'Events')
+  ORDER BY i.created_at ASC
+  LIMIT 1;
+
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'item_id', i.id,
+    'name', i.name,
+    'sku', i.sku,
+    'nightly_rate', COALESCE(i.sale_price, 0),
+    'description', COALESCE(i.description, ''),
+    'status', COALESCE(r.status, 'ready')
+  ) ORDER BY i.name ASC), '[]'::jsonb)
+  INTO v_rooms
+  FROM public.inventory_items i
+  JOIN public.product_categories c ON c.id = i.category_id
+  LEFT JOIN public.accommodation_rooms r ON r.item_id = i.id AND r.business_id = i.business_id
+  WHERE i.business_id = v_biz.id
+    AND i.is_active = 1
+    AND c.department = 'Accommodation';
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'business_id', v_biz.id,
+    'business_name', v_biz.name,
+    'conference_hall', jsonb_build_object(
+      'item_id', v_hall_item_id,
+      'name', 'Conference Hall',
+      'flat_rate_kes', 3000,
+      'description', 'Full-day Conference Hall hire — flat rate KES 3,000 per day'
+    ),
+    'rooms', v_rooms
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_public_booked_dates(
+  p_business_id TEXT,
+  p_booking_type TEXT,
+  p_item_id TEXT DEFAULT NULL,
+  p_start_date TEXT DEFAULT NULL,
+  p_end_date TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_start DATE := COALESCE(NULLIF(btrim(p_start_date), '')::DATE, CURRENT_DATE);
+  v_end   DATE := COALESCE(NULLIF(btrim(p_end_date), '')::DATE, CURRENT_DATE + 120);
+  v_type  TEXT := LOWER(btrim(COALESCE(p_booking_type, '')));
+  v_dates TEXT[];
+BEGIN
+  IF v_type NOT IN ('room', 'conference_hall') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Invalid booking_type');
+  END IF;
+
+  SELECT ARRAY(
+    SELECT DISTINCT to_char(gs::DATE, 'YYYY-MM-DD')
+    FROM (
+      SELECT generate_series(
+        GREATEST(b.booking_date::DATE, v_start),
+        LEAST(b.end_date::DATE, v_end),
+        interval '1 day'
+      ) AS gs
+      FROM public.bookings b
+      WHERE b.business_id = p_business_id
+        AND b.booking_type = v_type
+        AND b.status IN ('pending', 'confirmed', 'checked_in')
+        AND (v_type = 'conference_hall' OR b.item_id = p_item_id)
+        AND b.booking_date::DATE <= v_end
+        AND b.end_date::DATE >= v_start
+
+      UNION
+
+      SELECT CURRENT_DATE::TIMESTAMP AS gs
+      FROM public.accommodation_rooms r
+      WHERE v_type = 'room'
+        AND r.business_id = p_business_id
+        AND r.item_id = p_item_id
+        AND r.status = 'occupied'
+        AND CURRENT_DATE BETWEEN v_start AND v_end
+    ) sub
+    ORDER BY 1
+  ) INTO v_dates;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'booking_type', v_type,
+    'item_id', p_item_id,
+    'booked_dates', to_jsonb(COALESCE(v_dates, ARRAY[]::TEXT[]))
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.create_public_web_booking(
+  p_business_id TEXT,
+  p_booking_type TEXT,
+  p_item_id TEXT,
+  p_booking_date TEXT,
+  p_nights INTEGER,
+  p_customer_name TEXT,
+  p_customer_phone TEXT,
+  p_customer_email TEXT DEFAULT NULL,
+  p_guests_count INTEGER DEFAULT 1,
+  p_notes TEXT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_type       TEXT := LOWER(btrim(COALESCE(p_booking_type, '')));
+  v_start      DATE;
+  v_nights     INTEGER := GREATEST(1, LEAST(30, COALESCE(p_nights, 1)));
+  v_end        DATE;
+  v_start_iso  TEXT;
+  v_end_iso    TEXT;
+  v_item_id    TEXT := NULLIF(btrim(COALESCE(p_item_id, '')), '');
+  v_space_name TEXT;
+  v_rate_kes   DOUBLE PRECISION;
+  v_conflict   INTEGER;
+  v_room_occ   INTEGER;
+  v_id         TEXT;
+  v_ref        TEXT;
+  v_now        TEXT := to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS');
+BEGIN
+  IF v_type NOT IN ('room', 'conference_hall') THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'BAD_REQUEST', 'message', 'Select either an Accommodation Room or Conference Hall.');
+  END IF;
+  IF btrim(COALESCE(p_customer_name, '')) = '' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'BAD_REQUEST', 'message', 'Full name is required.');
+  END IF;
+  IF btrim(COALESCE(p_customer_phone, '')) = '' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'BAD_REQUEST', 'message', 'Phone number is required.');
+  END IF;
+
+  BEGIN
+    v_start := btrim(p_booking_date)::DATE;
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'BAD_REQUEST', 'message', 'Invalid booking date format (expected YYYY-MM-DD).');
+  END;
+
+  IF v_start < CURRENT_DATE THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'BAD_REQUEST', 'message', 'Cannot book a date in the past.');
+  END IF;
+
+  v_end := v_start + (v_nights - 1);
+  v_start_iso := to_char(v_start, 'YYYY-MM-DD');
+  v_end_iso := to_char(v_end, 'YYYY-MM-DD');
+
+  -- Serialize concurrent web bookings for the same business & space atomically
+  PERFORM pg_advisory_xact_lock(hashtext(p_business_id || ':' || v_type || ':' || COALESCE(v_item_id, 'hall')));
+
+  IF v_type = 'conference_hall' THEN
+    SELECT i.id INTO v_item_id
+    FROM public.inventory_items i
+    LEFT JOIN public.product_categories c ON c.id = i.category_id
+    WHERE i.business_id = p_business_id AND i.is_active = 1
+      AND (UPPER(i.sku) = 'CONF-HALL' OR c.department = 'Events')
+    ORDER BY i.created_at ASC LIMIT 1;
+
+    v_space_name := 'Conference Hall';
+    v_rate_kes := 3000.0 * v_nights;
+
+    SELECT COUNT(*) INTO v_conflict
+    FROM public.bookings
+    WHERE business_id = p_business_id
+      AND booking_type = 'conference_hall'
+      AND status IN ('pending', 'confirmed', 'checked_in')
+      AND booking_date <= v_end_iso
+      AND end_date >= v_start_iso;
+
+    IF v_conflict > 0 THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'CONFLICT', 'message', 'The Conference Hall is already booked on the selected date. Please pick another date.');
+    END IF;
+  ELSE
+    IF v_item_id IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'BAD_REQUEST', 'message', 'Please choose a room.');
+    END IF;
+
+    SELECT i.name, COALESCE(i.sale_price, 0) * v_nights
+    INTO v_space_name, v_rate_kes
+    FROM public.inventory_items i
+    JOIN public.product_categories c ON c.id = i.category_id
+    WHERE i.id = v_item_id
+      AND i.business_id = p_business_id
+      AND i.is_active = 1
+      AND c.department = 'Accommodation';
+
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'NOT_FOUND', 'message', 'Selected room is no longer available.');
+    END IF;
+
+    SELECT COUNT(*) INTO v_conflict
+    FROM public.bookings
+    WHERE business_id = p_business_id
+      AND booking_type = 'room'
+      AND item_id = v_item_id
+      AND status IN ('pending', 'confirmed', 'checked_in')
+      AND booking_date <= v_end_iso
+      AND end_date >= v_start_iso;
+
+    IF v_conflict > 0 THEN
+      RETURN jsonb_build_object('ok', false, 'code', 'CONFLICT', 'message', v_space_name || ' is already booked for the selected date(s). Please pick another date or room.');
+    END IF;
+
+    IF CURRENT_DATE BETWEEN v_start AND v_end THEN
+      SELECT COUNT(*) INTO v_room_occ
+      FROM public.accommodation_rooms
+      WHERE business_id = p_business_id AND item_id = v_item_id AND status = 'occupied';
+      IF v_room_occ > 0 THEN
+        RETURN jsonb_build_object('ok', false, 'code', 'CONFLICT', 'message', v_space_name || ' is currently occupied today. Please select another room or future date.');
+      END IF;
+    END IF;
+  END IF;
+
+  v_id := gen_random_uuid()::TEXT;
+  v_ref := 'BK-' || UPPER(SUBSTRING(REPLACE(v_id, '-', '') FROM 1 FOR 8));
+
+  INSERT INTO public.bookings (
+    id, business_id, booking_type, item_id, space_name, booking_date, end_date, nights, rate_kes,
+    customer_name, customer_phone, customer_email, guests_count, notes, status, source, is_read,
+    created_by, created_at, updated_at
+  ) VALUES (
+    v_id, p_business_id, v_type, v_item_id, v_space_name, v_start_iso, v_end_iso, v_nights, ROUND(v_rate_kes::NUMERIC, 2),
+    btrim(p_customer_name), btrim(p_customer_phone), NULLIF(btrim(COALESCE(p_customer_email, '')), ''),
+    GREATEST(1, COALESCE(p_guests_count, 1)), NULLIF(btrim(COALESCE(p_notes, '')), ''),
+    'pending', 'web', 0, 'wordpress_web', v_now, v_now
+  );
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'booking_id', v_id,
+    'reference', v_ref,
+    'space_name', v_space_name,
+    'booking_date', v_start_iso,
+    'end_date', v_end_iso,
+    'nights', v_nights,
+    'rate_kes', ROUND(v_rate_kes::NUMERIC, 2),
+    'status', 'pending'
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_public_businesses() TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_public_booking_catalog(TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_public_booked_dates(TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_public_web_booking(TEXT, TEXT, TEXT, TEXT, INTEGER, TEXT, TEXT, TEXT, INTEGER, TEXT) TO anon, authenticated;
+
+-- Reload PostgREST schema cache so SMEazy POS sync sees new columns/tables immediately
+NOTIFY pgrst, 'reload schema';

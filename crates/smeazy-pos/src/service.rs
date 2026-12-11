@@ -81,6 +81,13 @@ impl PosService {
             .bind(order_id).bind(&bid).fetch_one(&self.db).await
             .map_err(|_| ApiError::not_found("Order not found or already closed"))?;
 
+        // Pre-insert double-booking guard for Accommodation rooms and Conference Hall.
+        // Allows adding extra nights/days onto the SAME open order while blocking double-booking
+        // if already occupied by another order, readying, or reserved today for another guest.
+        if let Some(ref iid) = req.item_id {
+            self.accommodation.validate_space_available_for_order(&bid, iid, order_id).await?;
+        }
+
         let unit_price = round_money(req.unit_price);
         let item_id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO pos_order_items (id,order_id,item_id,name,sku,quantity,unit_price,discount,status,notes) VALUES (?,?,?,?,?,?,?,0,'new',?)")
@@ -93,8 +100,8 @@ impl PosService {
         sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
             .bind(line_total).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
 
-        // Autonomous check-in: if this item is an Accommodation-department Room,
-        // mark it Occupied. No-op for any other item.
+        // Autonomous check-in: if this item is an Accommodation Room or Conference Hall,
+        // mark it Occupied and record/sync its walk-in entry on the Bookings Calendar.
         if let Some(ref iid) = req.item_id {
             let _ = self.accommodation.mark_occupied_if_room(&bid, iid, order_id).await;
         }
@@ -142,19 +149,14 @@ impl PosService {
         sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount - ?, 2) WHERE id=?")
             .bind(line_total).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
 
-        // If the removed item was an Accommodation room and no other line for that room remains on this order, revert it to ready
+        // If the removed item was an Accommodation room or Conference Hall and no other line for it remains on this order, revert it cleanly
         if let Some(ref inv_id) = item.item_id {
             let remaining: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pos_order_items WHERE order_id=? AND item_id=?",
             )
             .bind(order_id).bind(inv_id).fetch_one(&self.db).await.unwrap_or(0);
             if remaining == 0 {
-                let _ = sqlx::query(
-                    "UPDATE accommodation_rooms SET status='ready', current_order_id=NULL, occupied_at=NULL, updated_at=datetime('now')
-                     WHERE business_id=? AND item_id=? AND current_order_id=?",
-                )
-                .bind(&bid).bind(inv_id).bind(order_id)
-                .execute(&self.db).await;
+                let _ = self.accommodation.revert_space_for_removed_item(&bid, inv_id, order_id).await;
             }
         }
 
@@ -209,6 +211,11 @@ impl PosService {
             .bind(new_qty).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
         sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
             .bind(delta).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+
+        // Keep linked room / conference hall booking nights & total in sync with updated quantity
+        if let Some(ref iid) = item.item_id {
+            let _ = self.accommodation.mark_occupied_if_room(&bid, iid, order_id).await;
+        }
 
         let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
         smeazy_common::audit::audit(

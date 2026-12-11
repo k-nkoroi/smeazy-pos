@@ -32,10 +32,19 @@ import type {
   WalletTopUpResponse,
 } from './types.ts';
 
+export interface PosStaffIdentity {
+  id: string;
+  email?: string;
+  name?: string;
+  roles: string[];
+}
+
 export interface MembersApiClientOptions {
   config?: Partial<MembersProgramConfig>;
-  /** Provides a valid Amazon Cognito JWT (Member or Waitstaff group). */
-  getCognitoJwt: () => Promise<string> | string;
+  /** Provides a valid Supabase or Cognito JWT (Member or Waitstaff group). Optional when POS Staff Bridge auth is active. */
+  getCognitoJwt?: () => Promise<string> | string;
+  /** Provides the currently logged-in SMEazy POS staff identity for automatic Cashier+/Waitstaff authorization. */
+  getPosStaffIdentity?: () => PosStaffIdentity | null;
   /** Optional custom fetch implementation for unit tests or Tauri HTTP bridges. */
   fetchFn?: typeof fetch;
 }
@@ -58,12 +67,14 @@ export class MembersApiError extends Error {
 
 export class MembersApiClient {
   private readonly config: MembersProgramConfig;
-  private readonly getCognitoJwt: () => Promise<string> | string;
+  private readonly getCognitoJwt?: () => Promise<string> | string;
+  private readonly getPosStaffIdentity?: () => PosStaffIdentity | null;
   private readonly fetchFn: typeof fetch;
 
   constructor(options: MembersApiClientOptions) {
     this.config = loadMembersProgramConfig(options.config);
     this.getCognitoJwt = options.getCognitoJwt;
+    this.getPosStaffIdentity = options.getPosStaffIdentity;
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -93,17 +104,29 @@ export class MembersApiClient {
     payload?: unknown,
   ): Promise<TRes> {
     const base = this.assertReady(`${method} ${path}`);
-    const token = await this.getCognitoJwt();
-    if (!token) {
-      throw new MembersApiError(401, 'Missing Cognito JWT for Members API request');
-    }
-
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
     };
     if (this.config.supabaseAnonKey) {
       headers.apikey = this.config.supabaseAnonKey;
+    }
+
+    const posStaff = this.config.posStaffApiKey ? this.getPosStaffIdentity?.() ?? null : null;
+    if (this.config.posStaffApiKey && posStaff) {
+      headers['x-pos-staff-key'] = this.config.posStaffApiKey;
+      headers['x-pos-staff-id'] = posStaff.id;
+      if (posStaff.email) headers['x-pos-staff-email'] = posStaff.email;
+      if (posStaff.name) headers['x-pos-staff-name'] = posStaff.name;
+      headers['x-pos-staff-roles'] = posStaff.roles.join(',');
+      if (this.config.supabaseAnonKey) {
+        headers.Authorization = `Bearer ${this.config.supabaseAnonKey}`;
+      }
+    } else {
+      const token = this.getCognitoJwt ? await this.getCognitoJwt() : '';
+      if (!token) {
+        throw new MembersApiError(401, 'Missing auth token or POS Staff Bridge Key for Members API request');
+      }
+      headers.Authorization = `Bearer ${token}`;
     }
 
     const res = await this.fetchFn(`${base}${path}`, {
@@ -265,5 +288,14 @@ export class MembersApiClient {
     sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
   }): Promise<MembersProgramSettingsDto> {
     return this.requestJson<MembersProgramSettingsDto>('POST', '/v1/members/config', patch);
+  }
+
+  /** POST /v1/staff/sync-roles — Auto-promote matching POS Cashier+/Waitstaff accounts in Supabase Auth (replaces manual SQL Step 6). */
+  async syncStaffRoles(
+    staff: Array<{ email: string; roles: string[] }>,
+  ): Promise<{ synced: number; eligible_count: number }> {
+    return this.requestJson<{ synced: number; eligible_count: number }>('POST', '/v1/staff/sync-roles', {
+      staff,
+    });
   }
 }

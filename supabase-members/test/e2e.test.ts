@@ -652,3 +652,100 @@ test('2nd-Supabase E2E: Daraja STK Top-Up -> Webhook -> Duplicate Skip -> 3m pg_
     /revoked or frozen/i,
   );
 });
+
+test('Automatic POS Staff Bridge authorization (Cashier+ full Members Area, Waitstaff POS-only, Storekeeper denied)', async () => {
+  const store = new InMemorySupabaseMembersStore();
+  const deps: RouterDeps = {
+    store,
+    daraja: {
+      initiateStkPush: async () => ({
+        MerchantRequestID: 'M',
+        CheckoutRequestID: 'C',
+        ResponseCode: '0',
+        ResponseDescription: 'OK',
+        CustomerMessage: 'OK',
+      }),
+      queryStkStatus: async () => ({ ResultCode: '0', ResultDesc: 'OK' }),
+    },
+    verifyAuthToken: async () => null, // No Supabase JWT needed!
+    secrets: {
+      hmacMasterKey: 'a'.repeat(64),
+      webhookSecretToken: 'wh-secret',
+      cronSecret: 'cron-secret',
+      webhookPublicBaseUrl: 'https://proj2.supabase.co/functions/v1/mpesa-webhook',
+      tapBaseUrl: 'https://adira.co.ke/members',
+      posStaffApiKey: 'pos-bridge-secret-32byte-hex',
+    },
+  };
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const req = new Request(String(input), init);
+    return handleMembersApiRequest(req, deps);
+  };
+
+  // Cashier+ automatically manages members & discounts with zero second login
+  const cashierClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://proj2.supabase.co',
+      supabaseAnonKey: 'anon-key',
+      posStaffApiKey: 'pos-bridge-secret-32byte-hex',
+    },
+    getPosStaffIdentity: () => ({
+      id: 'staff-cashier-1',
+      email: 'cashier@adira.co.ke',
+      name: 'Mary Cashier',
+      roles: ['cashier'],
+    }),
+    fetchFn: mockFetch,
+  });
+
+  const reg = await cashierClient.registerMember({
+    name: 'Amina Hassan',
+    phone: '254799887766',
+    initial_pin: '4321',
+  });
+  assert.equal(reg.name, 'Amina Hassan');
+  const dir = await cashierClient.listMembers('Amina');
+  assert.equal(dir.items.length, 1);
+
+  // Waitstaff automatically gets POS quote access, but is blocked from Members Area management
+  const waiterClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://proj2.supabase.co',
+      supabaseAnonKey: 'anon-key',
+      posStaffApiKey: 'pos-bridge-secret-32byte-hex',
+    },
+    getPosStaffIdentity: () => ({
+      id: 'staff-waiter-1',
+      email: 'waiter@adira.co.ke',
+      name: 'John Waiter',
+      roles: ['operational_staff'],
+    }),
+    fetchFn: mockFetch,
+  });
+
+  const q = await waiterClient.requestPosQuote({ pos_order_id: 'ORD-BRIDGE-1', regular_total_kes: 1000 });
+  assert.equal(q.member_total_kes, 900);
+  await assert.rejects(() => waiterClient.listMembers(), /Cashier, Admin, or Owner role is required/i);
+
+  // Storekeeper is denied Members Cloud operations
+  const storekeeperClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://proj2.supabase.co',
+      supabaseAnonKey: 'anon-key',
+      posStaffApiKey: 'pos-bridge-secret-32byte-hex',
+    },
+    getPosStaffIdentity: () => ({
+      id: 'staff-store-1',
+      roles: ['storekeeper'],
+    }),
+    fetchFn: mockFetch,
+  });
+  await assert.rejects(() => storekeeperClient.requestPosQuote({ pos_order_id: 'ORD-X', regular_total_kes: 500 }), /not authorized/i);
+});

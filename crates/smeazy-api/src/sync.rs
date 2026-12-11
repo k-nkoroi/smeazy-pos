@@ -78,6 +78,7 @@ const SYNC_TABLES: &[(&str, &[&str])] = &[
     ("kitchen_orders", &["id"]),
     ("kitchen_order_items", &["id"]),
     ("accommodation_rooms", &["id"]),
+    ("bookings", &["id"]),
     ("business_settings", &["business_id", "key"]),
     ("receipt_templates", &["id"]),
     ("wallet_ledger", &["id"]),

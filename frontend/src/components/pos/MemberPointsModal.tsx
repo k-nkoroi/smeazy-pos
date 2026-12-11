@@ -16,6 +16,7 @@ import {
   createPosLoyaltyAdapter,
   detectNfcCapabilities,
   getWaitstaffAwsSession,
+  hasAutoPosStaffAuth,
   readNtag21xCard,
   signInWaitstaffAws,
 } from '../../lib/membersBridge';
@@ -37,6 +38,7 @@ const PIN_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '⌫'] 
 export function MemberPointsModal({ orderId, onClose, onOrderClosed }: MemberPointsModalProps) {
   const nfcCaps = useMemo(() => detectNfcCapabilities(), []);
   const [awsSession, setAwsSession] = useState(() => getWaitstaffAwsSession());
+  const isAuthorized = hasAutoPosStaffAuth() || Boolean(awsSession);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
@@ -85,11 +87,11 @@ export function MemberPointsModal({ orderId, onClose, onOrderClosed }: MemberPoi
   }
 
   useEffect(() => {
-    if (awsSession) {
+    if (isAuthorized) {
       loadQuote();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [awsSession]);
+  }, [isAuthorized]);
 
   async function handleSignIn(e: React.FormEvent) {
     e.preventDefault();
@@ -213,7 +215,7 @@ export function MemberPointsModal({ orderId, onClose, onOrderClosed }: MemberPoi
           </div>
         )}
 
-        {!awsSession ? (
+        {!isAuthorized ? (
           <form onSubmit={handleSignIn} className="space-y-3">
             <p className="text-xs text-slate-400">
               Sign in with your Members Waitstaff account to quote discounted rates &amp; redeem member points.

@@ -192,6 +192,67 @@ pub async fn payment_config(State(s): State<IamState>, Extension(ctx): Extension
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     Ok(ApiResponse::ok(s.payment_config(&bid).await?))
 }
+
+pub async fn get_members_config(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Only operational POS staff can read Members cloud configuration"));
+    }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    Ok(ApiResponse::ok(s.members_config(&bid).await?))
+}
+
+#[derive(serde::Deserialize)]
+pub struct UpdateMembersConfigReq {
+    pub enabled: Option<bool>,
+    pub provider: Option<String>,
+    pub supabase_url: Option<String>,
+    pub supabase_anon_key: Option<String>,
+    pub pos_staff_api_key: Option<String>,
+    pub api_base_url: Option<String>,
+    pub bridge_mode: Option<String>,
+}
+
+pub async fn update_members_config(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<UpdateMembersConfigReq>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) {
+        return Err(ApiError::forbidden("Only Cashiers, Admins, and Owners can configure the Members Loyalty Cloud"));
+    }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    if let Some(enabled) = req.enabled {
+        s.set_setting(&bid, "members_enabled", if enabled { "true" } else { "false" }).await?;
+    }
+    if let Some(ref p) = req.provider {
+        let clean = if p.trim().eq_ignore_ascii_case("aws") { "aws" } else { "supabase" };
+        s.set_setting(&bid, "members_provider", clean).await?;
+    }
+    if let Some(ref u) = req.supabase_url {
+        s.set_setting(&bid, "members_supabase_url", u.trim()).await?;
+    }
+    if let Some(ref k) = req.supabase_anon_key {
+        s.set_setting(&bid, "members_supabase_anon_key", k.trim()).await?;
+    }
+    if let Some(ref key) = req.pos_staff_api_key {
+        s.set_setting(&bid, "members_pos_staff_api_key", key.trim()).await?;
+    }
+    if let Some(ref base) = req.api_base_url {
+        s.set_setting(&bid, "members_api_base_url", base.trim()).await?;
+    }
+    if let Some(ref bm) = req.bridge_mode {
+        let clean = if bm.trim().eq_ignore_ascii_case("MANUAL_BRIDGE") { "MANUAL_BRIDGE" } else { "AUTOMATIC" };
+        s.set_setting(&bid, "members_bridge_mode", clean).await?;
+    }
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(&bid, "settings.members_cloud_update", "settings", "Updated Members Loyalty Cloud (Datastream 2) configuration")
+            .actor(ctx.user_id.to_string())
+            .meta(&serde_json::json!({
+                "enabled": req.enabled,
+                "provider": req.provider,
+                "supabase_url": req.supabase_url,
+                "has_pos_staff_api_key": req.pos_staff_api_key.as_ref().map(|v| !v.trim().is_empty()),
+            })),
+    ).await;
+    Ok(ApiResponse::ok(s.members_config(&bid).await?))
+}
 pub async fn get_settings(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<std::collections::HashMap<String,String>>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only managers and admins can view full settings")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
@@ -206,7 +267,7 @@ pub async fn update_settings(State(s): State<IamState>, Extension(ctx): Extensio
     for (k, v) in &req.settings { s.set_setting(&bid, k, v).await?; }
     // Mask secret values before writing to audit log metadata
     let safe_meta: std::collections::HashMap<String, String> = req.settings.iter().map(|(k, v)| {
-        let is_secret = k.contains("secret") || k.contains("passkey") || k.contains("service_key") || k.contains("anon_key");
+        let is_secret = k.contains("secret") || k.contains("passkey") || k.contains("service_key") || k.contains("anon_key") || k.contains("staff_api_key");
         (k.clone(), if is_secret && !v.is_empty() { "***redacted***".to_string() } else { v.clone() })
     }).collect();
     let clock_changed = ["clock_mode", "clock_offset_minutes", "clock_timezone", "clock_24h"]
