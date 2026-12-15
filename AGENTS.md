@@ -1,13 +1,13 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.3.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.4.
 
-If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
+If this file and the code disagree, trust the code. List `crates/` to see all backend workspace crates.
 
 ## Layout
 
-- `crates/` Rust workspace: smeazy-domain (types), smeazy-common (HTTP helpers, JWT), smeazy-iam (auth), smeazy-inventory, smeazy-pos (orders, payments, kitchen dispatch), smeazy-tables, smeazy-kitchen, smeazy-accommodation, smeazy-analytics, smeazy-api (Axum binary that wires everything)
-- `modules/members-program/` Isolated AWS Serverless Members' Loyalty & RFID Points Wallet adapter boundary (feature-flagged behind `ENABLE_MEMBERS_PROGRAM=false`, zero impact on offline POS / Supabase sync)
+- `crates/` Rust workspace: smeazy-domain (types), smeazy-common (HTTP helpers, JWT), smeazy-iam (auth, settings, company profile/logo, members config), smeazy-inventory, smeazy-pos (orders, payments, kitchen dispatch), smeazy-tables, smeazy-kitchen, smeazy-accommodation (rooms, Conference Hall, bookings), smeazy-analytics, smeazy-api (Axum binary, 35-table Supabase sync, Zero-CORS Members Cloud proxy)
+- `modules/members-program/` Isolated Members' Loyalty & RFID Points Wallet adapter boundary (2nd Free-Tier Supabase default in `supabase-members/`, optional AWS SAM fallback in `infra/members-program/`, feature-flagged behind `ENABLE_MEMBERS_PROGRAM=false`, zero impact on offline POS / Project 1 Supabase sync)
 - `frontend/` React + Vite + TypeScript. Pages in `src/pages/`, all API calls in `src/lib/api.ts`
 - `src-tauri/` Tauri 2 shell. The API runs as a sidecar binary at `src-tauri/binaries/smeazy-api-x86_64-pc-windows-msvc.exe`
 - `migrations/` SQL migrations, applied automatically on startup
@@ -34,6 +34,11 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.3.4)
+
+- **Member Points Discount Payload & Method Fix (`frontend/src/lib/membersBridge.ts`, `frontend/src/lib/api.ts`, `modules/members-program/src/posLoyaltyAdapter.ts`)**: Fixed `applyOrderDiscount` passing a raw number to Axios (which omitted `Content-Type: application/json` and triggered Axum `415 Unsupported Media Type` on `POST /pos/orders/:id/discount`) by passing `{ discount: discountKes }` and tightening `posApi.applyDiscount` to `{ discount: number }`. Also aligned `createHttpSmeazyPosTransport` from `PUT` to `POST` matching `crates/smeazy-pos/src/routes.rs`, surfaced server error details in `MemberPointsModal.tsx`, and added a 100%-discount (`0 pts`) + JSON payload regression test in `supabase-members/test/e2e.test.ts`.
+- **Codebase-Wide Documentation Sync**: Brought `README.md`, `supabase-members/README.md`, `modules/members-program/README.md`, `infra/members-program/README.md`, `TAURI-BUILD-GUIDE.md`, `wordpress-plugins/smeazy-members-portal/readme.txt`, `CHANGELOG.md`, and `AGENTS.md` up to date for v3.3.4.
 
 ## Engineering Decisions (v3.3.3)
 

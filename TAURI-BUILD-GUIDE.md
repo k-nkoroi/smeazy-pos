@@ -1,118 +1,105 @@
-# SMEazy POS — Upgrade 4: Staff PINs fix, Stock Take UI, Purchase Orders, Suppliers, Tauri Desktop App
+# SMEazy POS — Tauri 2 Desktop (Windows) & Android Build Guide (v3.3.4)
 
-## 1 · Apply the file changes
-
-Copy every file in this bundle over your project, preserving paths:
-
-| Bundle path | Destination | What changed |
-|---|---|---|
-| `migrations/003_suppliers_logo_perf.sql` | `migrations/` | NEW — suppliers table, business logo column, PO↔supplier link |
-| `crates/smeazy-inventory/src/*.rs` | same | Suppliers CRUD; PO tied to supplier; full stock-take service |
-| `crates/smeazy-iam/src/*.rs` | same | Direct enterprise registration + business logo endpoint |
-| `crates/smeazy-analytics/src/*.rs` | same | Staff performance report + per-tab CSV exports |
-| `crates/smeazy-api/src/main.rs` | same | CORS opened for Tauri webview; binds 127.0.0.1 |
-| `frontend/src/**` | same | All pages below |
-| `src-tauri/**` | NEW folder at project root | Tauri 2 desktop shell |
-
-Frontend files: `App.tsx`, `lib/api.ts`, `hooks/useAuth.ts`, `components/shared/Sidebar.tsx`,
-pages: `LoginPage`, `RegisterPage` (new direct onboarding + logo upload), `StaffPage` (typing bug FIXED),
-`InventoryPage` (Stock Take / Purchase Orders / Suppliers tabs, typing bug FIXED), `AnalyticsPage` (Staff tab),
-`PosOrderPage` (printable receipt).
-
-> **Delete `OnboardPage.tsx` from routing** — App.tsx no longer references it. The file can stay on disk unused.
-
-## 2 · The typing bug — what it was
-
-`StaffForm` / `ItemModal` were React components **defined inside** the page component. Every keystroke updated state → re-rendered the page → recreated the modal component → React unmounted/remounted every input → focus lost after one character. Fix: the modal JSX is now written **inline** in the page's return, so inputs persist across re-renders. This pattern is fixed in StaffPage and InventoryPage.
-
-## 3 · Database
-
-Migration 003 runs automatically, but existing DBs also carry migrations 001–002. If your DB predates 002:
-```cmd
-del smeazy.db      :: only if you're ok starting fresh
-```
-Otherwise just run — sqlx applies only new migrations.
-
-## 4 · Rebuild backend
-
-```cmd
-cargo build --release -p smeazy-api -j 1
-```
-
-## 5 · Web mode still works exactly as before
-
-```cmd
-.\target\release\smeazy-api.exe        :: terminal 1
-cd frontend && npm run dev             :: terminal 2
-```
+SMEazy POS ships as native **Windows** (`.exe` / NSIS installer with signed auto-updater) and **Android** (`.apk` with native NFC and pull-only Remote Executive Portal) apps via **Tauri 2**.
 
 ---
 
-## 6 · Tauri 2.0 Desktop App — one-click .exe + installer
+## 1. Prerequisites
 
-### One-time setup on your build machine
+| Tool | Requirement | Notes |
+| --- | --- | --- |
+| **Rust toolchain** | stable ≥ 1.75 | `winget install Rustlang.Rustup` |
+| **Node.js** | ≥ 18 LTS | `winget install OpenJS.NodeJS.LTS` |
+| **Tauri CLI v2** | `^2` | `cargo install tauri-cli --version "^2"` |
+| **Windows Build Tools** | MSVC + WebView2 | Visual Studio C++ Build Tools; WebView2 is pre-installed on Windows 10/11 |
+| **CH340 USB-Serial Driver** | Windows desktop | Required for USB-Serial PN532 (`VID: 1A86`, `PID: 7523`, `115200` baud) RFID readers |
+| **Android SDK + NDK** | Android APK builds only | Set `ANDROID_HOME`, `NDK_HOME`, and Rust targets `aarch64-linux-android` / `armv7-linux-androideabi` |
 
-```cmd
-:: Rust target + Tauri CLI
-cargo install tauri-cli --version "^2"
+---
 
-:: Node deps (if not already)
-cd frontend && npm install && cd ..
+## 2. Database & Local API Architecture
+
+- **Windows Desktop:** `src-tauri/src/lib.rs` spawns the bundled `smeazy-api` sidecar (`127.0.0.1:8000`) with `DATABASE_PATH` pointing to `%APPDATA%\ke.co.cotr.smeazypos\smeazy.db`. All SQLite migrations (`migrations/001` through `1002`) run automatically on startup and survive app updates.
+- **Android Terminals:** Android devices do **not** spawn the local sidecar. They connect either via **LAN Network Pairing** to a Windows POS PC, or via **Remote Executive Portal** (pull-only read from Supabase Project 1 saved into local `remote_exec_data.json` with native Rust Argon2 password verification).
+- **Web Dev Mode:** You can still run backend + frontend without Tauri:
+  ```powershell
+  # Terminal 1 (API on http://0.0.0.0:8000)
+  cargo build --release -p smeazy-api -j 1
+  $env:DATABASE_PATH = "smeazy.db"
+  $env:JWT_SECRET    = "replace-with-a-random-32-char-secret"
+  .\target\release\smeazy-api.exe
+
+  # Terminal 2 (Vite on http://localhost:3000)
+  cd frontend
+  npm install
+  npm run dev
+  ```
+
+---
+
+## 3. Windows Desktop Build (With Sidecar & USB PN532 Support)
+
+### Step A — Build the Rust API Sidecar
+
+Tauri bundles the backend as a target-triple sidecar binary:
+
+```powershell
+cargo build --release -p smeazy-api -j 1
+Copy-Item target\release\smeazy-api.exe src-tauri\binaries\smeazy-api-x86_64-pc-windows-msvc.exe -Force
 ```
 
-Tauri on Windows also needs **WebView2** (pre-installed on Win 10/11) and the
-**Visual Studio Build Tools** you already have from building the backend.
+> Use `-j 1` on Windows machines with limited RAM.
 
-### Prepare the sidecar binary
+### Step B — Build Frontend & Run / Package Tauri
 
-Tauri bundles the backend as a "sidecar". It must be named with the target triple:
+```powershell
+cd frontend
+npm install
+npm run build
+cd ..
 
-```cmd
-cargo build --release -p smeazy-api
-copy target\release\smeazy-api.exe src-tauri\binaries\smeazy-api-x86_64-pc-windows-msvc.exe
-```
-
-### An icon
-
-Put any square PNG (512×512) at `src-tauri\icons\icon.png`, then:
-```cmd
-cargo tauri icon src-tauri\icons\icon.png
-```
-This generates `icon.ico` and all sizes automatically.
-
-### Run in dev mode (hot reload)
-
-```cmd
+# Hot-reload desktop dev mode (auto-spawns sidecar)
 cargo tauri dev
-```
-Opens the desktop window, spawns the backend sidecar automatically. No terminal needed after this.
 
-### Build the installer
-
-```cmd
+# Production signed/unsigned installer
 cargo tauri build
 ```
 
 Outputs:
-- **Standalone app**: `src-tauri\target\release\smeazy-pos-app.exe`
-- **NSIS installer**: `src-tauri\target\release\bundle\nsis\SMEazy POS_2.0.0_x64-setup.exe`
+- **Standalone executable:** `src-tauri\target\release\smeazy-pos-app.exe`
+- **NSIS installer:** `src-tauri\target\release\bundle\nsis\SMEazy POS_3.3.4_x64-setup.exe`
 
-The installer is what you share with other machines — it installs the app + embedded backend + WebView2 bootstrapper if missing, creates Start-menu and Desktop shortcuts. The SQLite DB lives per-machine in `%APPDATA%\ke.co.cotr.smeazypos\smeazy.db`, so each installation has its own data and survives app updates.
+### Desktop USB-Serial PN532 Driver Notes
 
-### How it works
-
-`src-tauri/src/main.rs` spawns `smeazy-api` as a child process on startup with `DATABASE_PATH` pointed at the app-data dir, then opens the webview at your built frontend. `frontend/src/lib/api.ts` detects Tauri (`__TAURI_INTERNALS__`) and calls `http://127.0.0.1:8000` directly.
+- Compiled strictly under `#[cfg(desktop)]` (`src-tauri/src/pn532_serial.rs`, `serialport` dependency gated to `not(android/ios)`).
+- Auto-detects CH340 USB-Serial PN532 adapters (`VID 0x1A86`, `PID 0x7523`, `115200` baud) with optional manual COM override (e.g. `COM5`) in **Settings** and **Members → RFID Card Provisioner**.
+- Supports **MIFARE Classic 1K (M1)** Sector 1, Block 4 read/write with resilient `Key A/B` fallback + byte-for-byte read-back verification, plus **NTAG 213/215/216** reading.
 
 ---
 
-## 7 · What's new in this upgrade (summary)
+## 4. Android APK Build (Native NFC + Adaptive Icons)
 
-1. **Typing bug fixed** — modals no longer lose focus per character
-2. **Stock Take** — start → snapshot expected levels → enter physical counts (auto-saves on blur) → variance flagged in amber/red → Complete applies counts to inventory + logs movements. History table with performer & timestamps. Print/PDF button.
-3. **Purchase Orders** — "New PO" auto-populates from low-stock alerts with suggested quantities (2×reorder − on-hand), tick items, pick supplier, create & submit. Open a PO → adjust received qty per line → **Restock** button updates inventory automatically. Status flows draft → submitted → partially_received → received.
-4. **Suppliers** — CRUD tab; POs are tied to a supplier.
-5. **Direct onboarding** — register page collects business + owner in one step, with **logo upload** (stored as data-URL, shown in sidebar and receipts).
-6. **Staff performance analytics** — new Staff tab: sales, orders, avg order, items sold, guests served, share-of-sales bar per waitstaff; chart + CSV export.
-7. **Printable receipts** — after Complete Order a receipt (with your logo) pops up with a Print button. Use the browser/Tauri print dialog → "Save as PDF" for PDF copies. Same Print/PDF buttons on Stock Takes, POs, and Analytics.
-8. **Report filenames** now include the filtered date range (e.g. `staff_2026-06-01_2026-06-30.csv`).
-9. **Tauri desktop app** — standalone exe + shareable NSIS installer.
+Native Android NFC (`src-tauri/gen/android/app/src/main/java/ke/co/cotr/smeazypos/SmeazyNfcBridge.kt`) supports both:
+- **`MifareClassic`** (Sector 1, Block 4 read/write + verification)
+- **`NfcA` NTAG 213/215/216** (UID, 24-bit counter mirror, NDEF write & `PWD`/`PACK` lock)
+
+```powershell
+cd frontend
+npm run build
+cd ..
+
+cargo tauri android build
+```
+
+Android launcher & API 26+ adaptive icons live under `src-tauri/gen/android/app/src/main/res/` and `src-tauri/icons/android/`.
+
+---
+
+## 5. Regenerating Icons & Automated GitHub Releases
+
+To regenerate icons from a square 512×512 PNG:
+```powershell
+cargo tauri icon src-tauri\icons\icon.png
+```
+
+Pushing a version tag (`v*`) triggers `.github/workflows/build.yml`, which compiles the sidecar, builds the frontend, signs the Windows installer using `TAURI_SIGNING_PRIVATE_KEY` (matching `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`), and publishes a GitHub Release with `latest.json` for in-app **Settings → Software Update**.

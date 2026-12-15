@@ -334,7 +334,7 @@ export function createPosLoyaltyAdapter(
       return res.data.data;
     },
     applyOrderDiscount: async (orderId, discountKes) => {
-      await posApi.applyDiscount(orderId, discountKes);
+      await posApi.applyDiscount(orderId, { discount: discountKes });
     },
     checkoutOrder: async (orderId, payload) => {
       const res = await posApi.checkout(orderId, {

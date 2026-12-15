@@ -128,7 +128,7 @@ export class SmeazyPosLoyaltyAdapter implements PosLoyaltyAdapter {
    *
    * - In `MANUAL_BRIDGE` mode (Phase 1 default): emits display instructions with the
    *   approved `externalReceiptRef` and returns `{ closed: false }` without mutating POS state.
-   * - In `PROGRAMMATIC` mode: persists the order-level discount via `PUT /pos/orders/:id/discount`
+   * - In `PROGRAMMATIC` mode: persists the order-level discount via `POST /pos/orders/:id/discount`
    *   (preserving audit log & `pos_orders.discount`) and settles via `POST /pos/orders/:id/checkout`
    *   using `method: "member_points"` and `reference: externalReceiptRef`.
    */
@@ -164,7 +164,7 @@ export class SmeazyPosLoyaltyAdapter implements PosLoyaltyAdapter {
     }
 
     // PROGRAMMATIC mode — non-breaking call to SMEazy POS existing endpoints.
-    // Note: persist order-level discount via PUT /pos/orders/:id/discount first because
+    // Note: persist order-level discount via POST /pos/orders/:id/discount first because
     // PosService::checkout() subtracts req.discount from total without updating pos_orders.discount.
     if (discountKes > 0) {
       const current = await this.transport.getOrder(params.orderId);
@@ -218,7 +218,7 @@ export function createHttpSmeazyPosTransport(options: {
   return {
     getOrder: (orderId) => request<SmeazyOrderDto>('GET', `/pos/orders/${encodeURIComponent(orderId)}`),
     applyOrderDiscount: async (orderId, discountKes) => {
-      await request('PUT', `/pos/orders/${encodeURIComponent(orderId)}/discount`, {
+      await request('POST', `/pos/orders/${encodeURIComponent(orderId)}/discount`, {
         discount: discountKes,
       });
     },

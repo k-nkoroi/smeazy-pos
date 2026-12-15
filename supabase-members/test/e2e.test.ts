@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   MembersApiClient,
   SmeazyPosLoyaltyAdapter,
+  createHttpSmeazyPosTransport,
   type SmeazyPosTransport,
 } from '../../modules/members-program/src/index.ts';
 import {
@@ -1099,4 +1100,85 @@ test('2nd-Supabase E2E: MIFARE Classic 1K (PN532 Block 4) + 1FA Card-Only Checko
   assert.equal(turnedOn.require_pin_always, true);
   const backOff = await cashierClient.updateProgramConfig({ require_member_pin: false });
   assert.equal(backOff.require_pin_always, false);
+
+  // 7. Regression: 100% member discount (0 pts) + HTTP POS transport uses POST /pos/orders/:id/discount
+  //    with Content-Type: application/json and {"discount": ...} object body (never HTTP 415).
+  await cashierClient.updateProgramConfig({ default_discount_pct: 100, require_member_pin: false });
+  const q100 = await cashierClient.requestPosQuote({
+    pos_order_id: 'ORD-SUPA-M1-FREE',
+    regular_total_kes: 6850,
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(q100.discount_applied_kes, 6850);
+  assert.equal(q100.member_total_kes, 0);
+  assert.equal(q100.points_required, 0);
+  assert.equal(q100.sufficient_points, true);
+
+  const redeemedFree = await cashierClient.redeemPosPoints({
+    quote_id: q100.quote_id,
+    pos_order_id: 'ORD-SUPA-M1-FREE',
+    idempotency_key: 'idem-supa-m1-free',
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(redeemedFree.status, 'APPROVED');
+  assert.equal(redeemedFree.remaining_points, 350);
+
+  const calls: Array<{ method: string; path: string; contentType: string | null; body: unknown }> = [];
+  const httpTransport = createHttpSmeazyPosTransport({
+    baseUrl: 'http://127.0.0.1:8000',
+    getPosJwt: () => 'pos-jwt',
+    fetchFn: async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const hdrs = new Headers(init?.headers);
+      const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({
+        method,
+        path: url.pathname,
+        contentType: hdrs.get('content-type'),
+        body: parsed,
+      });
+      if (method === 'GET' && url.pathname === '/pos/orders/ORD-SUPA-M1-FREE') {
+        return new Response(
+          JSON.stringify({
+            data: { id: 'ORD-SUPA-M1-FREE', status: 'open', total_amount: 6850, discount: 0, items: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (method === 'POST' && url.pathname === '/pos/orders/ORD-SUPA-M1-FREE/discount') {
+        assert.equal(hdrs.get('content-type'), 'application/json');
+        assert.deepEqual(parsed, { discount: 6850 });
+        return new Response(JSON.stringify({ data: { id: 'ORD-SUPA-M1-FREE', discount: 6850 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (method === 'POST' && url.pathname === '/pos/orders/ORD-SUPA-M1-FREE/checkout') {
+        return new Response(
+          JSON.stringify({
+            data: { order_id: 'ORD-SUPA-M1-FREE', status: 'paid', total: 0, paid: 0, balance_due: 0 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url.pathname}` }), { status: 404 });
+    },
+  });
+  const freeAdapter = new SmeazyPosLoyaltyAdapter({
+    transport: httpTransport,
+    config: { enabled: true, provider: 'supabase', bridgeMode: 'PROGRAMMATIC' },
+  });
+  const settledFree = await freeAdapter.applyMemberDiscountAndTender({
+    orderId: 'ORD-SUPA-M1-FREE',
+    discountKes: q100.discount_applied_kes,
+    paidViaPointsKes: q100.member_total_kes,
+    externalReceiptRef: redeemedFree.receipt_ref,
+  });
+  assert.equal(settledFree.closed, true);
+  const discCall = calls.find((c) => c.path.endsWith('/discount'));
+  assert.equal(discCall?.method, 'POST');
+  assert.deepEqual(discCall?.body, { discount: 6850 });
 });

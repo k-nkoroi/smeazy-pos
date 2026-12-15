@@ -199,7 +199,7 @@ export function MemberPointsModal({ orderId, onClose, onOrderClosed }: MemberPoi
         setStep('insufficient');
         return;
       }
-      const msg = err?.message || 'Redemption declined';
+      const msg = err?.response?.data?.error?.message || err?.message || 'Redemption declined';
       setError(msg);
       if (msg.toLowerCase().includes('pin')) {
         setMemberPin('');

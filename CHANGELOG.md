@@ -4,6 +4,18 @@ All notable changes to SMEazy POS are documented in this file.
 
 ---
 
+## v3.3.4
+
+### Member Points Checkout HTTP 415 Fix & Documentation Refresh
+- **Fixed HTTP 415 Unsupported Media Type on Member Points Settlement (`frontend/src/lib/membersBridge.ts`, `frontend/src/lib/api.ts`, `modules/members-program/src/posLoyaltyAdapter.ts`):**
+  - Wrapped `discountKes` as `{ discount: discountKes }` when calling `posApi.applyDiscount` (previously passed a bare number, causing Axios to omit `Content-Type: application/json` and Axum's `Json<ApplyDiscountReq>` extractor to reject the request with `415`).
+  - Strictly typed `posApi.applyDiscount(orderId, { discount: number })` so bare numbers are caught at compile time.
+  - Fixed standalone `createHttpSmeazyPosTransport` to call `POST /pos/orders/:id/discount` (matching `crates/smeazy-pos/src/routes.rs`) instead of `PUT`.
+  - Surfaced local POS API error messages cleanly inside `MemberPointsModal.tsx` and added an E2E regression test in `supabase-members/test/e2e.test.ts` covering both the JSON discount payload and 100% member discount (`0 pts`) checkout.
+- **Full Documentation Refresh:** Updated `README.md`, `supabase-members/README.md`, `modules/members-program/README.md`, `infra/members-program/README.md`, `TAURI-BUILD-GUIDE.md`, `wordpress-plugins/smeazy-members-portal/readme.txt`, `CHANGELOG.md`, and `AGENTS.md` to reflect v3.3.4 (MIFARE Classic 1K primary cards, USB-Serial PN532, Android M1 NFC, 1FA checkout + optional 2FA toggle, Company Details & Logo editor, Zero-CORS proxy, and WordPress 7.2 Shadow DOM plugins).
+
+---
+
 ## v3.3.3
 
 ### MIFARE Classic 1K Full-Stack Parity (Desktop PN532 + Android NFC + Live Edge Function) & 2FA Toggle Fix

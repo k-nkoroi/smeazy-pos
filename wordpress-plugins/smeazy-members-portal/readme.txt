@@ -7,7 +7,7 @@ Requires PHP: 7.4
 Stable tag: 3.3.1
 License: GPLv2 or later
 
-Embeds the SMEazy Members' Loyalty & NTAG 21x RFID Points Wallet directly on any WordPress page inside an isolated Shadow DOM container via `[smeazy_members_portal]`.
+Embeds the SMEazy Members' Loyalty & RFID Points Wallet (MIFARE Classic 1K & NTAG 21x cards, M-Pesa STK Push top-ups, live points balance, transaction history, optional 4-digit PIN management, Freeze Lost Card, and POS Staff-approved website membership applications) directly on any WordPress page inside an isolated Shadow DOM container via `[smeazy_members_portal]`.
 
 == Installation ==
 
