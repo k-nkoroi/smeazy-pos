@@ -615,6 +615,70 @@ impl<T: Pn532Stream> Pn532Session<T> {
         Ok(out)
     }
 
+    /// Resilient MIFARE Classic 1K authenticate + write + byte-for-byte read-back verification:
+    /// Handles cards where Key A is read-only (e.g. NDEF MAD access bits) by automatically
+    /// re-selecting the card after HALT (`0x14`) and falling through to Key B!
+    fn authenticate_and_write_mifare_block_verified(
+        &mut self,
+        initial_target: &PassiveTarget,
+        block: u8,
+        data: &[u8; 16],
+    ) -> Result<String, String> {
+        assert_safe_mifare_write_block(block)?;
+
+        // Try Key A & Key B across factory default (FF..FF) and NDEF (D3F7..F7)
+        let candidates: [(u8, [u8; 6], &str); 4] = [
+            (MIFARE_AUTH_KEY_A, KEY_FACTORY_DEFAULT, "Key A (FF..FF)"),
+            (MIFARE_AUTH_KEY_B, KEY_FACTORY_DEFAULT, "Key B (FF..FF)"),
+            (MIFARE_AUTH_KEY_A, KEY_NDEF_DEFAULT, "Key A (D3F7..F7)"),
+            (MIFARE_AUTH_KEY_B, KEY_NDEF_DEFAULT, "Key B (D3F7..F7)"),
+        ];
+
+        let mut target = initial_target.clone();
+        let mut last_err = String::from("MIFARE Classic write authentication failed");
+
+        for (idx, (key_cmd, key_bytes, label)) in candidates.iter().enumerate() {
+            let uid4 = if target.uid.len() >= 4 {
+                &target.uid[target.uid.len() - 4..]
+            } else {
+                return Err("Invalid MIFARE Classic UID length (expected 4 bytes)".into());
+            };
+
+            let mut args = Vec::with_capacity(13);
+            args.push(target.tg);
+            args.push(*key_cmd);
+            args.push(block);
+            args.extend_from_slice(key_bytes);
+            args.extend_from_slice(uid4);
+
+            let auth_resp =
+                self.send_command(CMD_IN_DATA_EXCHANGE, &args, Duration::from_millis(700))?;
+            let auth_status = auth_resp.first().copied().unwrap_or(0xFF) & 0x3F;
+            if auth_status == 0x00 {
+                match self.write_mifare_block_verified(target.tg, block, data) {
+                    Ok(()) => return Ok((*label).to_string()),
+                    Err(e) => {
+                        // A read-only key may authenticate cleanly yet reject WRITE (0x14 -> HALT);
+                        // re-select and try the next candidate key (e.g. Key B)!
+                        last_err = format!("{} authenticated but write failed: {}", label, e);
+                    }
+                }
+            } else {
+                last_err = format!(
+                    "{} auth failed on Block {} (PN532 status 0x{:02X})",
+                    label, block, auth_status
+                );
+            }
+
+            if idx + 1 < candidates.len() {
+                std::thread::sleep(Duration::from_millis(15));
+                target = self.reselect_target()?;
+            }
+        }
+
+        Err(last_err)
+    }
+
     /// Write 16 bytes to MIFARE Classic Block `block` with strict safety guardrail + read-back verification.
     fn write_mifare_block_verified(
         &mut self,
@@ -1060,10 +1124,11 @@ pub fn provision_member_card(
         ));
     }
 
-    let (authed_target, auth_label) =
-        session.authenticate_mifare_block(&target, MIFARE_MEMBER_BLOCK)?;
-
-    session.write_mifare_block_verified(authed_target.tg, MIFARE_MEMBER_BLOCK, &token_arr)?;
+    let auth_label = session.authenticate_and_write_mifare_block_verified(
+        &target,
+        MIFARE_MEMBER_BLOCK,
+        &token_arr,
+    )?;
 
     Ok(Pn532CardWriteResult {
         ok: true,

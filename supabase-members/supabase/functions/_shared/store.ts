@@ -271,10 +271,14 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
     } catch {
       // Keep defaults
     }
+    const rawRequirePin = map.get('require_member_pin');
     return {
       kesToPointsRate: Math.max(0.01, Number(map.get('kes_to_points_rate') ?? '1') || 1),
       pinThresholdPoints: Math.max(0, Number(map.get('pin_threshold_points') ?? '500') || 500),
-      requireMemberPin: (map.get('require_member_pin') ?? 'false').trim().toLowerCase() === 'true',
+      requireMemberPin:
+        rawRequirePin === undefined
+          ? undefined
+          : rawRequirePin.trim().toLowerCase() === 'true',
       discountRules,
     };
   }

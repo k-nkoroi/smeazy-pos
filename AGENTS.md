@@ -1,6 +1,6 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.2.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.3.
 
 If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
 
@@ -34,6 +34,11 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.3.3)
+
+- **2FA Toggle Precedence & Live `members-api` Parity (`supabase-members/supabase/functions/_shared/{store,router}.ts`)**: Fixed `resolveRequireMemberPin` so an explicit `require_member_pin` row in `program_config` (saved from the POS UI) strictly overrides any env fallback, returning `api_version: "3.3.3"` so POS surfaces actionable redeploy guidance if an older Edge Function is still live.
+- **MIFARE Classic 1K Write-Key Fallback & Android NFC Parity (`src-tauri/src/pn532_serial.rs`, `SmeazyNfcBridge.kt`, `nfcBridge.ts`)**: Upgraded desktop PN532 provisioning with `authenticate_and_write_mifare_block_verified` (re-selecting after `0x14` HALT if a read-only key rejects Block 4 write and falling through to Key B `FF..FF`) and added native Android `MifareClassic` Sector 1, Block 4 read/write + read-back verification alongside NTAG 213/215/216.
 
 ## Engineering Decisions (v3.3.2)
 

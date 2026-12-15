@@ -426,15 +426,19 @@ export default function MembersProgramPage() {
 
     const client = createMembersApiClient();
 
-    // ── MIFARE Classic 1K (USB-Serial PN532): Safe Write + Read-Back Verify BEFORE Cloud Binding! ──
+    // ── MIFARE Classic 1K (USB-Serial PN532 OR Android NFC): Safe Write + Read-Back Verify BEFORE Cloud Binding! ──
     if (chipType === 'MIFARE_CLASSIC_1K') {
-      if (nfcCaps.driver === 'pn532-serial' && nfcCaps.enabled) {
+      if (nfcCaps.canReadWriteMifareClassic && nfcCaps.enabled) {
         try {
-          // Step A: If staff hasn't tapped a card yet, read its 4-byte UID directly from PN532 now!
+          // Step A: If staff hasn't tapped a card yet, read its 4-byte UID directly from the reader now!
           let uid = (scannedCard?.uid || manualUid).trim();
           if (!uid) {
             setNfcBusy('reading');
-            toast('Place the MIFARE Classic 1K card flat on the USB PN532 reader…');
+            toast(
+              nfcCaps.driver === 'pn532-serial'
+                ? 'Place the MIFARE Classic 1K card flat on the USB PN532 reader…'
+                : 'Hold the MIFARE Classic 1K card flat against the phone NFC sensor…',
+            );
             const tapped = await readMemberCard({ timeoutMs: 25_000 });
             if (tapped.chipType !== 'MIFARE_CLASSIC_1K') {
               throw new Error(`Tapped card ${tapped.uid} is ${tapped.chipType}; select matching card type or tap an M1 card`);
@@ -455,13 +459,17 @@ export default function MembersProgramPage() {
             label: cardLabel.trim() || 'MIFARE Classic 1K Member Card',
           });
           if (!prepared.mifare_write_plan || !prepared.block4_token_hex) {
-            throw new Error('Server did not return a MIFARE Classic Block 4 token — deploy latest members-api Edge Function');
+            throw new Error('Server did not return a MIFARE Classic Block 4 token — redeploy members-api on your 2nd Supabase project');
           }
 
-          // Step C: Write 16-byte token to Sector 1, Block 4 via USB PN532 and verify read-back!
+          // Step C: Write 16-byte token to Sector 1, Block 4 via USB PN532 or Android NFC and verify read-back!
           setBusy(false);
           setNfcBusy('writing');
-          toast('Keep M1 card flat on USB reader — writing Sector 1, Block 4 & verifying…');
+          toast(
+            nfcCaps.driver === 'pn532-serial'
+              ? 'Keep M1 card flat on USB reader — writing Sector 1, Block 4 & verifying…'
+              : 'Hold M1 card against phone — writing Sector 1, Block 4 & verifying…',
+          );
           const writeRes = await provisionMifareCardBlock4(prepared.mifare_write_plan, {
             timeoutMs: 30_000,
           });
@@ -491,7 +499,14 @@ export default function MembersProgramPage() {
           setSelectedMember(fresh);
           await loadDirectory(searchQuery);
         } catch (err: any) {
-          toast.error(err?.message || 'MIFARE Classic card provisioning failed');
+          const msg = String(err?.message || 'MIFARE Classic card provisioning failed');
+          if (msg.includes('NTAG213, NTAG215, or NTAG216') && !msg.includes('MIFARE_CLASSIC_1K')) {
+            toast.error(
+              'Your 2nd Supabase "members-api" Edge Function is outdated — redeploy it (npx supabase functions deploy members-api --no-verify-jwt) and apply schema.sql.',
+            );
+          } else {
+            toast.error(msg);
+          }
         } finally {
           setBusy(false);
           setNfcBusy('idle');
@@ -642,12 +657,19 @@ export default function MembersProgramPage() {
         sku_overrides: parsedOverrides,
       });
       setRules(updated);
-      setRequirePinInput(Boolean(updated.require_pin_always));
-      toast.success(
-        `Saved Member rules (${updated.default_discount_pct}% discount, ${
-          updated.require_pin_always ? '2FA PIN On' : '1FA Card-Only'
-        })`,
-      );
+      const serverPinState = Boolean(updated.require_pin_always);
+      setRequirePinInput(serverPinState);
+      if (serverPinState !== requirePinInput) {
+        toast.error(
+          'Your 2nd Supabase "members-api" Edge Function is still on an older version that locks 2FA ON. Redeploy members-api to apply 1FA card-only mode.',
+        );
+      } else {
+        toast.success(
+          `Saved Member rules (${updated.default_discount_pct}% discount, ${
+            serverPinState ? '2FA PIN On' : '1FA Card-Only'
+          })`,
+        );
+      }
     } catch (err: any) {
       toast.error(err?.message || 'Could not save discount rules');
     } finally {

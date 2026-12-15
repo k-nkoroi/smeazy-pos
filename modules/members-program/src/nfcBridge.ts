@@ -258,7 +258,7 @@ export function detectNfcCapabilities(pn532Status?: Pn532ReaderStatus | null): N
         supported: Boolean(parsed.supported),
         enabled: Boolean(parsed.enabled),
         canReadRawNtag21x: Boolean(parsed.supported && parsed.enabled),
-        canReadWriteMifareClassic: false,
+        canReadWriteMifareClassic: Boolean(parsed.supported && parsed.enabled),
         canWriteHardwareMirrorAndPwd: Boolean(parsed.supported && parsed.enabled),
         canWriteNdef: Boolean(parsed.supported && parsed.enabled),
         reason: parsed.reason,
@@ -431,9 +431,76 @@ export async function provisionMifareCardBlock4(
   plan: MifareBlock4WritePlan,
   options?: { timeoutMs?: number; portOverride?: string | null; signal?: AbortSignal },
 ): Promise<NfcCardWriteResult> {
+  // Native Android NFC (`MifareClassic` in SmeazyNfcBridge.kt)
+  if (typeof window !== 'undefined' && window.SmeazyAndroidNfc) {
+    const caps = detectNfcCapabilities();
+    if (!caps.supported || !caps.enabled) {
+      throw new Error(caps.reason || 'Android NFC is disabled — turn on NFC in Android Settings');
+    }
+    const timeoutMs = options?.timeoutMs ?? 45_000;
+    const requestId = randomRequestId();
+    return new Promise<NfcCardWriteResult>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        window.removeEventListener('smeazy-nfc-write', onEvent as EventListener);
+        clearTimeout(timer);
+        options?.signal?.removeEventListener('abort', onAbort);
+      };
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn();
+      };
+      const onAbort = () => {
+        window.SmeazyAndroidNfc?.cancel();
+        finish(() => reject(new Error('NFC write cancelled')));
+      };
+      const timer = setTimeout(() => {
+        window.SmeazyAndroidNfc?.cancel();
+        finish(() => reject(new Error('NFC write timed out — hold the MIFARE Classic 1K card flat against the phone')));
+      }, timeoutMs);
+      const onEvent = (ev: CustomEvent<{
+        requestId: string;
+        ok: boolean;
+        error?: string;
+        uid?: string;
+        blockWritten?: number;
+        block4TokenHex?: string;
+        authKeyUsed?: string;
+        verified?: boolean;
+        message?: string;
+      }>) => {
+        const d = ev.detail;
+        if (!d || d.requestId !== requestId) return;
+        if (!d.ok) {
+          finish(() => reject(new Error(d.error || 'Failed to write MIFARE Classic 1K card')));
+          return;
+        }
+        finish(() =>
+          resolve({
+            driver: 'android-tauri',
+            ok: true,
+            uid: normalizeCardUid(d.uid ?? plan.expectedUid ?? ''),
+            chipType: 'MIFARE_CLASSIC_1K',
+            blockWritten: d.blockWritten ?? 4,
+            block4TokenHex: d.block4TokenHex ?? plan.tokenHex,
+            authKeyUsed: d.authKeyUsed,
+            verified: Boolean(d.verified ?? true),
+            hardwareMirrorLocked: false,
+            message: d.message || 'MIFARE Classic 1K card provisioned & verified on Sector 1, Block 4',
+          }),
+        );
+      };
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      window.addEventListener('smeazy-nfc-write', onEvent as EventListener);
+      window.SmeazyAndroidNfc!.startWrite(requestId, JSON.stringify(plan));
+    });
+  }
+
   const inv = getTauriInvoke();
   if (!inv || !isDesktopTauriRuntime()) {
-    throw new Error('USB-Serial PN532 MIFARE Classic 1K writing is only available on Desktop SMEazy POS');
+    throw new Error('USB-Serial PN532 or Android NFC is required to write MIFARE Classic 1K cards');
   }
   const timeoutMs = options?.timeoutMs ?? 30_000;
   const override = options?.portOverride !== undefined ? options.portOverride : getPn532PortOverride();
@@ -527,7 +594,10 @@ export async function readNtag21xCard(options?: {
         ok: boolean;
         error?: string;
         uid?: string;
-        chipType?: Ntag21xChipType;
+        chipType?: MemberCardChipType;
+        block4TokenHex?: string | null;
+        isBlank?: boolean;
+        authKeyUsed?: string | null;
         hardwareCounter?: number;
         originalitySigHex?: string;
         ndefUri?: string | null;
@@ -535,17 +605,21 @@ export async function readNtag21xCard(options?: {
         const d = ev.detail;
         if (!d || d.requestId !== requestId) return;
         if (!d.ok) {
-          finish(() => reject(new Error(d.error || 'Failed to read NTAG 21x card')));
+          finish(() => reject(new Error(d.error || 'Failed to read RFID card')));
           return;
         }
         try {
           const uid = normalizeCardUid(d.uid ?? '');
+          const isM1 = d.chipType === 'MIFARE_CLASSIC_1K';
+          const b4 = d.block4TokenHex ? d.block4TokenHex.toUpperCase() : null;
+          const mifareTapPayload =
+            isM1 && b4 && !d.isBlank ? formatMifareTapPayload(uid, b4) : null;
           let parsedTap: ParsedNtag21xTap | undefined;
-          if (d.ndefUri) {
+          if (!isM1 && d.ndefUri) {
             try {
               parsedTap = parseNtag21xTapPayload(d.ndefUri, {
                 hardwareUid: uid,
-                chipType: d.chipType,
+                chipType: d.chipType && d.chipType !== 'MIFARE_CLASSIC_1K' ? d.chipType : undefined,
                 hardwareCounter: d.hardwareCounter,
               });
             } catch {
@@ -557,6 +631,10 @@ export async function readNtag21xCard(options?: {
               driver: 'android-tauri',
               uid,
               chipType: d.chipType,
+              block4TokenHex: b4,
+              isBlank: d.isBlank,
+              authKeyUsed: d.authKeyUsed ?? null,
+              mifareTapPayload,
               hardwareCounter: d.hardwareCounter,
               originalitySigHex: d.originalitySigHex,
               ndefUri: d.ndefUri ?? null,

@@ -260,6 +260,17 @@ async function processDarajaCallbackRecord(
   return { handled: true, alreadyProcessed: res.already_processed };
 }
 
+function resolveRequireMemberPin(
+  settings: { requireMemberPin?: boolean },
+  secretDefault?: boolean,
+): boolean {
+  // Explicit DB setting (saved via Members Area UI) always takes precedence over env default
+  if (settings.requireMemberPin !== undefined) {
+    return Boolean(settings.requireMemberPin);
+  }
+  return Boolean(secretDefault);
+}
+
 /** Main Edge Function #1: `/functions/v1/members-api/v1/...` */
 export async function handleMembersApiRequest(req: Request, deps: RouterDeps): Promise<Response> {
   if (req.method === 'OPTIONS') {
@@ -522,7 +533,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       }
 
       const settings = await deps.store.getProgramSettings();
-      const requireMemberPin = Boolean(deps.secrets.requireMemberPin || settings.requireMemberPin);
+      const requireMemberPin = resolveRequireMemberPin(settings, deps.secrets.requireMemberPin);
       const computed = computeMemberQuote(
         regularTotalKes,
         Array.isArray(body.line_items) ? body.line_items : undefined,
@@ -739,7 +750,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
 
       // Optional 2FA Member PIN — gated behind `REQUIRE_MEMBER_PIN` (defaults to `false` for 1FA card-only checkout)
       const settings = await deps.store.getProgramSettings();
-      const pinGateEnabled = Boolean(deps.secrets.requireMemberPin || settings.requireMemberPin);
+      const pinGateEnabled = resolveRequireMemberPin(settings, deps.secrets.requireMemberPin);
       const pinRequired =
         pinGateEnabled &&
         (quote.points_required > settings.pinThresholdPoints || Boolean(member.always_require_pin));
@@ -1142,8 +1153,9 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
 
     if (method === 'GET' && route === '/v1/members/config') {
       const settings = await deps.store.getProgramSettings();
-      const requirePin = Boolean(deps.secrets.requireMemberPin || settings.requireMemberPin);
+      const requirePin = resolveRequireMemberPin(settings, deps.secrets.requireMemberPin);
       return json(200, {
+        api_version: '3.3.3',
         kes_to_points_rate: settings.kesToPointsRate,
         pin_threshold_points: settings.pinThresholdPoints,
         require_pin_always: requirePin,
@@ -1171,7 +1183,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       const nextRequirePin =
         body.require_member_pin !== undefined
           ? Boolean(body.require_member_pin)
-          : Boolean(current.requireMemberPin);
+          : resolveRequireMemberPin(current, deps.secrets.requireMemberPin);
       const updated = await deps.store.updateProgramSettings({
         kesToPointsRate: nextRate,
         pinThresholdPoints: current.pinThresholdPoints,
@@ -1182,9 +1194,10 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         },
       });
       return json(200, {
+        api_version: '3.3.3',
         kes_to_points_rate: updated.kesToPointsRate,
         pin_threshold_points: updated.pinThresholdPoints,
-        require_pin_always: Boolean(deps.secrets.requireMemberPin || updated.requireMemberPin),
+        require_pin_always: resolveRequireMemberPin(updated, deps.secrets.requireMemberPin),
         default_discount_pct: updated.discountRules.defaultDiscountPct,
         sku_overrides: updated.discountRules.skuOverrides,
       });

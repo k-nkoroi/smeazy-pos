@@ -4,6 +4,16 @@ All notable changes to SMEazy POS are documented in this file.
 
 ---
 
+## v3.3.3
+
+### MIFARE Classic 1K Full-Stack Parity (Desktop PN532 + Android NFC + Live Edge Function) & 2FA Toggle Fix
+- **Fixed 2FA PIN Toggle Persistence (`supabase-members/supabase/functions/_shared/store.ts`, `router.ts`):** Explicit `require_member_pin` saved from **Members → Discounts & Security** now strictly takes precedence over any environment fallback so turning 2FA OFF (`1FA Card-Only`) persists cleanly and never reverts to ON.
+- **Hardened PN532 M1 Block 4 Write Key Fallback (`src-tauri/src/pn532_serial.rs`):** Added `authenticate_and_write_mifare_block_verified` so cards whose Key A is read-only (e.g. NDEF-formatted cards where Key B `FF..FF` holds write access) automatically re-select after `0x14` HALT and succeed via Key B with byte-for-byte read-back verification.
+- **Native Android MIFARE Classic 1K Support (`SmeazyNfcBridge.kt`, `modules/members-program/src/nfcBridge.ts`, `MembersProgramPage.tsx`):** Added `android.nfc.tech.MifareClassic` Sector 1, Block 4 read/write + read-back verification alongside NTAG 213/215/216 so both Windows USB-Serial PN532 and NFC Android terminals provision and read M1 cards seamlessly.
+- **Outdated Edge Function Diagnostics (`MembersProgramPage.tsx`):** Added clear toast diagnostics if the deployed `members-api` Edge Function on Supabase Project 2 has not yet been redeployed.
+
+---
+
 ## v3.3.2
 
 ### Company Details & Logo Editor in Settings

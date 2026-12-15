@@ -53,7 +53,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
   settings: ProgramSettings = {
     kesToPointsRate: 1,
     pinThresholdPoints: 500,
-    requireMemberPin: false,
+    requireMemberPin: undefined,
     discountRules: {
       defaultDiscountPct: 10,
       skuOverrides: { 'TUSKER-500': { memberPriceKes: 250 } },
@@ -1088,4 +1088,15 @@ test('2nd-Supabase E2E: MIFARE Classic 1K (PN532 Block 4) + 1FA Card-Only Checko
   // Balance untouched!
   const after = await store.getMemberById(created.member_id);
   assert.equal(after?.points_balance, 350);
+
+  // 6. Toggling 2FA ON and then OFF via /v1/members/config must persist cleanly (even if env default was true!)
+  deps.secrets.requireMemberPin = true;
+  const turnedOff = await cashierClient.updateProgramConfig({ require_member_pin: false });
+  assert.equal(turnedOff.require_pin_always, false);
+  const fetchedCfg = await cashierClient.getProgramConfig();
+  assert.equal(fetchedCfg.require_pin_always, false);
+  const turnedOn = await cashierClient.updateProgramConfig({ require_member_pin: true });
+  assert.equal(turnedOn.require_pin_always, true);
+  const backOff = await cashierClient.updateProgramConfig({ require_member_pin: false });
+  assert.equal(backOff.require_pin_always, false);
 });
