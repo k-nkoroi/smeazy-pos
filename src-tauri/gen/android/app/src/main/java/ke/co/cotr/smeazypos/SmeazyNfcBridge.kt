@@ -3,6 +3,7 @@ package ke.co.cotr.smeazypos
 import android.app.Activity
 import android.nfc.NfcAdapter
 import android.nfc.Tag
+import android.nfc.tech.MifareClassic
 import android.nfc.tech.NfcA
 import android.os.Bundle
 import android.webkit.JavascriptInterface
@@ -133,11 +134,53 @@ class SmeazyNfcBridge(
   private fun handleTagRead(tag: Tag) {
     val reqId = activeRequestId ?: return
     val result = JSONObject().put("requestId", reqId)
+
+    // 1. Check MIFARE Classic 1K (M1 — 4-byte UID, Sector 1 Block 4) first when present
+    val mfc = MifareClassic.get(tag)
+    if (mfc != null) {
+      try {
+        mfc.connect()
+        mfc.timeout = 2000
+        val uidHex = bytesToHex(tag.id)
+        val authLabel = authenticateMifareSector1(mfc)
+        val block4 = mfc.readBlock(4)
+        val isBlank = block4.all { it == 0.toByte() } || block4.all { it == 0xFF.toByte() }
+        val tokenHex = bytesToHex(block4)
+
+        result.put("ok", true)
+        result.put("uid", uidHex)
+        result.put("chipType", "MIFARE_CLASSIC_1K")
+        result.put("isBlank", isBlank)
+        result.put("authKeyUsed", authLabel)
+        result.put("block4TokenHex", if (isBlank) JSONObject.NULL else tokenHex)
+        result.put("ndefUri", JSONObject.NULL)
+
+        mode = Mode.IDLE
+        activeRequestId = null
+        disableReaderMode()
+        emitEvent("smeazy-nfc-read", result)
+      } catch (e: Exception) {
+        mode = Mode.IDLE
+        activeRequestId = null
+        disableReaderMode()
+        emitEvent(
+          "smeazy-nfc-read",
+          result.put("ok", false).put("error", e.message ?: "Failed reading MIFARE Classic 1K card"),
+        )
+      } finally {
+        try {
+          mfc.close()
+        } catch (_: IOException) {
+        }
+      }
+      return
+    }
+
     val nfcA = NfcA.get(tag)
     if (nfcA == null) {
       mode = Mode.IDLE
       disableReaderMode()
-      emitEvent("smeazy-nfc-read", result.put("ok", false).put("error", "Card is not ISO 14443-3A (NTAG 21x required)"))
+      emitEvent("smeazy-nfc-read", result.put("ok", false).put("error", "Card is not ISO 14443-A (MIFARE Classic 1K or NTAG 21x required)"))
       return
     }
 
@@ -183,6 +226,83 @@ class SmeazyNfcBridge(
     val reqId = activeRequestId ?: return
     val planRaw = pendingWritePlanJson ?: return
     val result = JSONObject().put("requestId", reqId)
+
+    val parsedPlan = try {
+      JSONObject(planRaw)
+    } catch (e: Exception) {
+      mode = Mode.IDLE
+      activeRequestId = null
+      pendingWritePlanJson = null
+      disableReaderMode()
+      emitEvent("smeazy-nfc-write", result.put("ok", false).put("error", "Invalid write plan JSON"))
+      return
+    }
+
+    // MIFARE Classic 1K (Sector 1, Block 4 — 16-byte server token + read-back verification)
+    if (parsedPlan.optString("chipType", "").equals("MIFARE_CLASSIC_1K", ignoreCase = true)) {
+      val mfc = MifareClassic.get(tag)
+      if (mfc == null) {
+        mode = Mode.IDLE
+        activeRequestId = null
+        pendingWritePlanJson = null
+        disableReaderMode()
+        emitEvent(
+          "smeazy-nfc-write",
+          result.put("ok", false).put("error", "This Android device or card does not support MIFARE Classic 1K (use USB PN532 on desktop or an NXP NFC Android phone)"),
+        )
+        return
+      }
+      try {
+        val expectedUid = parsedPlan.optString("expectedUid", "").uppercase()
+        val block = parsedPlan.optInt("block", 4)
+        if (block != 4) {
+          throw IllegalArgumentException("Safety guardrail: MIFARE Classic writes are restricted to Sector 1, Block 4")
+        }
+        val tokenBytes = hexToBytes(parsedPlan.getString("tokenHex"))
+        if (tokenBytes.size != 16) {
+          throw IllegalArgumentException("Block 4 token must be exactly 16 bytes")
+        }
+        mfc.connect()
+        mfc.timeout = 3000
+        val uidHex = bytesToHex(tag.id)
+        if (expectedUid.isNotEmpty() && uidHex != expectedUid) {
+          throw IllegalStateException("Tapped card UID ($uidHex) does not match expected UID ($expectedUid)")
+        }
+        val authLabel = writeMifareBlock4Verified(mfc, tokenBytes)
+        val tokenHex = bytesToHex(tokenBytes)
+
+        result.put("ok", true)
+        result.put("uid", uidHex)
+        result.put("chipType", "MIFARE_CLASSIC_1K")
+        result.put("blockWritten", 4)
+        result.put("block4TokenHex", tokenHex)
+        result.put("authKeyUsed", authLabel)
+        result.put("verified", true)
+        result.put("message", "MIFARE Classic 1K card $uidHex provisioned & verified on Sector 1, Block 4")
+
+        mode = Mode.IDLE
+        activeRequestId = null
+        pendingWritePlanJson = null
+        disableReaderMode()
+        emitEvent("smeazy-nfc-write", result)
+      } catch (e: Exception) {
+        mode = Mode.IDLE
+        activeRequestId = null
+        pendingWritePlanJson = null
+        disableReaderMode()
+        emitEvent(
+          "smeazy-nfc-write",
+          result.put("ok", false).put("error", e.message ?: "Failed writing MIFARE Classic 1K card"),
+        )
+      } finally {
+        try {
+          mfc.close()
+        } catch (_: IOException) {
+        }
+      }
+      return
+    }
+
     val nfcA = NfcA.get(tag)
     if (nfcA == null) {
       mode = Mode.IDLE
@@ -192,7 +312,7 @@ class SmeazyNfcBridge(
     }
 
     try {
-      val plan = JSONObject(planRaw)
+      val plan = parsedPlan
       val expectedUid = plan.optString("expectedUid", "").uppercase()
       val existingPwdHex = plan.optString("existingPwdHex", "")
 
@@ -256,6 +376,53 @@ class SmeazyNfcBridge(
       } catch (_: IOException) {
       }
     }
+  }
+
+  private fun authenticateMifareSector1(mfc: MifareClassic): String {
+    val attempts = listOf(
+      Triple(true, MifareClassic.KEY_DEFAULT, "Key A (FF..FF)"),
+      Triple(false, MifareClassic.KEY_DEFAULT, "Key B (FF..FF)"),
+      Triple(true, MifareClassic.KEY_NFC_FORUM, "Key A (D3F7..F7)"),
+      Triple(false, MifareClassic.KEY_NFC_FORUM, "Key B (D3F7..F7)"),
+    )
+    for ((isKeyA, key, label) in attempts) {
+      val ok = if (isKeyA) {
+        mfc.authenticateSectorWithKeyA(1, key)
+      } else {
+        mfc.authenticateSectorWithKeyB(1, key)
+      }
+      if (ok) return label
+    }
+    throw IOException("MIFARE Classic Sector 1 authentication failed across default & NDEF keys")
+  }
+
+  private fun writeMifareBlock4Verified(mfc: MifareClassic, tokenBytes: ByteArray): String {
+    val attempts = listOf(
+      Triple(true, MifareClassic.KEY_DEFAULT, "Key A (FF..FF)"),
+      Triple(false, MifareClassic.KEY_DEFAULT, "Key B (FF..FF)"),
+      Triple(true, MifareClassic.KEY_NFC_FORUM, "Key A (D3F7..F7)"),
+      Triple(false, MifareClassic.KEY_NFC_FORUM, "Key B (D3F7..F7)"),
+    )
+    var lastErr: Exception? = null
+    for ((isKeyA, key, label) in attempts) {
+      try {
+        val ok = if (isKeyA) {
+          mfc.authenticateSectorWithKeyA(1, key)
+        } else {
+          mfc.authenticateSectorWithKeyB(1, key)
+        }
+        if (!ok) continue
+        mfc.writeBlock(4, tokenBytes)
+        val readback = mfc.readBlock(4)
+        if (!readback.contentEquals(tokenBytes)) {
+          throw IOException("Block 4 read-back verification mismatch")
+        }
+        return label
+      } catch (e: Exception) {
+        lastErr = e
+      }
+    }
+    throw IOException(lastErr?.message ?: "MIFARE Classic Block 4 write failed across all keys")
   }
 
   private fun writePageList(nfcA: NfcA, pages: JSONArray) {
