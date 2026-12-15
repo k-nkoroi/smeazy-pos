@@ -41,22 +41,35 @@ export {
   NTAG21X_SPECS,
   buildNtag21xWritePlan,
   decodeNdefUriFromType2Memory,
+  formatMifareTapPayload,
   identifyNtag21xFromVersion,
   normalizeCardUid,
+  parseMemberCardTapPayload,
   parseNtag21xTapPayload,
 } from './ntag21x.ts';
 export type {
+  MemberCardChipType,
+  MifareBlock4WritePlan,
   Ntag21xChipType,
   Ntag21xMemorySpec,
   Ntag21xPageWrite,
   Ntag21xWritePlan,
+  ParsedMemberCardTap,
+  ParsedMifareTap,
   ParsedNtag21xTap,
 } from './ntag21x.ts';
 
 export {
   cancelNfcOperation,
   detectNfcCapabilities,
+  getPn532PortOverride,
+  getPn532ReaderStatus,
+  isDesktopTauriRuntime,
+  provisionMifareCardBlock4,
+  readMemberCard,
   readNtag21xCard,
+  registerTauriInvoke,
+  setPn532PortOverride,
   writeNtag21xCard,
 } from './nfcBridge.ts';
 export type {
@@ -64,6 +77,8 @@ export type {
   NfcCapabilities,
   NfcCardReadEvent,
   NfcCardWriteResult,
+  Pn532ReaderStatus,
+  SerialPortSummary,
 } from './nfcBridge.ts';
 
 export type {

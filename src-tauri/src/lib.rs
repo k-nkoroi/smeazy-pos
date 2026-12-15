@@ -4,6 +4,8 @@
 
 use tauri::Manager;
 #[cfg(desktop)]
+mod pn532_serial;
+#[cfg(desktop)]
 use tauri_plugin_shell::process::CommandEvent;
 #[cfg(desktop)]
 use tauri_plugin_shell::ShellExt;
@@ -174,6 +176,106 @@ async fn verify_argon2_password(password: String, password_hash: String) -> Resu
         .is_ok())
 }
 
+// ── USB-Serial PN532 RFID Reader Commands (Desktop CH340 115200 baud) ────────
+
+#[cfg(mobile)]
+#[derive(serde::Serialize)]
+struct MobilePn532UnsupportedStatus {
+    connected: bool,
+    port: Option<String>,
+    manual_override: Option<String>,
+    firmware: Option<String>,
+    vid: Option<u16>,
+    pid: Option<u16>,
+    available_ports: Vec<serde_json::Value>,
+    error: Option<String>,
+}
+
+/// Inspect connected USB-Serial PN532 reader (auto-detects CH340 VID:1A86 PID:7523 or optional COM port override).
+#[tauri::command]
+async fn pn532_get_reader_status(
+    #[allow(unused_variables)] port_override: Option<String>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(desktop)]
+    {
+        let status = tauri::async_runtime::spawn_blocking(move || {
+            pn532_serial::get_reader_status(port_override)
+        })
+        .await
+        .map_err(|e| format!("PN532 status task failed: {}", e))?;
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
+    #[cfg(mobile)]
+    {
+        serde_json::to_value(MobilePn532UnsupportedStatus {
+            connected: false,
+            port: None,
+            manual_override: port_override,
+            firmware: None,
+            vid: None,
+            pid: None,
+            available_ports: Vec::new(),
+            error: Some("USB-Serial PN532 is desktop-only; mobile terminals use built-in Android NFC".into()),
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Poll USB-Serial PN532 reader for a MIFARE Classic 1K (4-byte UID + Block 4 token) or NTAG 21x card tap.
+#[tauri::command]
+async fn pn532_read_member_card(
+    #[allow(unused_variables)] port_override: Option<String>,
+    #[allow(unused_variables)] timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(desktop)]
+    {
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            pn532_serial::read_member_card(port_override, timeout_ms)
+        })
+        .await
+        .map_err(|e| format!("PN532 read task failed: {}", e))??;
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    }
+    #[cfg(mobile)]
+    {
+        Err("USB-Serial PN532 is desktop-only; mobile terminals use built-in Android NFC".into())
+    }
+}
+
+/// Write a server-generated 16-byte member token to MIFARE Classic 1K Sector 1, Block 4
+/// and verify integrity via immediate read-back before cloud binding.
+#[tauri::command]
+async fn pn532_provision_member_card(
+    #[allow(unused_variables)] token_hex: String,
+    #[allow(unused_variables)] expected_uid: Option<String>,
+    #[allow(unused_variables)] port_override: Option<String>,
+    #[allow(unused_variables)] timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(desktop)]
+    {
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            pn532_serial::provision_member_card(token_hex, expected_uid, port_override, timeout_ms)
+        })
+        .await
+        .map_err(|e| format!("PN532 provision task failed: {}", e))??;
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    }
+    #[cfg(mobile)]
+    {
+        Err("USB-Serial PN532 is desktop-only; mobile terminals use built-in Android NFC".into())
+    }
+}
+
+/// Cancel an in-progress USB-Serial PN532 poll/write operation.
+#[tauri::command]
+async fn pn532_cancel_operation() -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        pn532_serial::cancel_active_operation();
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -192,7 +294,11 @@ pub fn run() {
             save_remote_exec_json,
             load_remote_exec_json,
             delete_remote_exec_json,
-            verify_argon2_password
+            verify_argon2_password,
+            pn532_get_reader_status,
+            pn532_read_member_card,
+            pn532_provision_member_card,
+            pn532_cancel_operation
         ])
         .setup(|app| {
             // Database lives in the OS app-data dir so it survives updates

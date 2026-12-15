@@ -110,7 +110,7 @@ impl IamService {
             token, onboarding_complete: true,
             user: UserPublic { id: user_id, username: req.username.clone(), email: req.email, role: "entrepreneur".into(), roles: vec!["entrepreneur".into()], display_name: None },
             tenant: TenantPublic { id: tenant_id, slug, name: format!("{} Workspace", req.business_name), plan_tier: "free".into() },
-            business: Some(BusinessPublic { id: biz_id, name: req.business_name, industry_package: "hospitality".into(), logo_url: req.logo_url }),
+            business: Some(BusinessPublic { id: biz_id, name: req.business_name, registration_no: req.registration_no, industry_package: "hospitality".into(), logo_url: req.logo_url }),
         })
     }
 
@@ -129,14 +129,14 @@ impl IamService {
             .bind(&tenant_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
 
         let business = sqlx::query_as::<_, BusinessRow>(
-            "SELECT DISTINCT b.id, b.tenant_id, b.primary_user_id, b.name, b.industry_package, b.logo_url
+            "SELECT DISTINCT b.id, b.tenant_id, b.primary_user_id, b.name, b.registration_no, b.industry_package, b.logo_url
              FROM businesses b
              LEFT JOIN staff_records sr ON sr.business_id = b.id AND sr.user_id = ?
              WHERE (b.primary_user_id=? OR sr.user_id=?) AND b.is_archived=0
              LIMIT 1")
             .bind(&row.id).bind(&row.id).bind(&row.id)
             .fetch_optional(&self.db).await.map_err(ApiError::from)?
-            .map(|b| BusinessPublic { id: b.id, name: b.name, industry_package: b.industry_package, logo_url: b.logo_url });
+            .map(|b| BusinessPublic { id: b.id, name: b.name, registration_no: b.registration_no, industry_package: b.industry_package, logo_url: b.logo_url });
 
         let biz_id = business.as_ref().map(|b| b.id.clone());
 
@@ -171,7 +171,7 @@ impl IamService {
             .ok_or_else(|| ApiError::unauthorized("Invalid PIN"))?;
 
         let biz = sqlx::query_as::<_, BusinessRow>(
-            "SELECT id, tenant_id, primary_user_id, name, industry_package, logo_url FROM businesses WHERE id=?")
+            "SELECT id, tenant_id, primary_user_id, name, registration_no, industry_package, logo_url FROM businesses WHERE id=?")
             .bind(business_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
 
         let mut roles = self.roles_for(&staff.user_id, business_id).await?;
@@ -186,7 +186,7 @@ impl IamService {
             user: UserPublic { id: staff.user_id, username: staff.username.clone(), email: staff.email,
                 role: primary, roles, display_name: staff.full_name.or(Some(staff.username)) },
             tenant: TenantPublic { id: tenant.id, slug: tenant.slug, name: tenant.name, plan_tier: tenant.plan_tier },
-            business: Some(BusinessPublic { id: biz.id, name: biz.name, industry_package: biz.industry_package, logo_url: biz.logo_url }),
+            business: Some(BusinessPublic { id: biz.id, name: biz.name, registration_no: biz.registration_no, industry_package: biz.industry_package, logo_url: biz.logo_url }),
         })
     }
 
@@ -198,14 +198,64 @@ impl IamService {
         Ok(ok)
     }
 
-    pub async fn update_business(&self, business_id: &str, req: UpdateBusinessRequest) -> Result<BusinessPublic, ApiError> {
-        sqlx::query("UPDATE businesses SET name=COALESCE(?,name), logo_url=COALESCE(?,logo_url), updated_at=datetime('now') WHERE id=?")
-            .bind(&req.name).bind(&req.logo_url).bind(business_id)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+    pub async fn get_business(&self, business_id: &str) -> Result<BusinessPublic, ApiError> {
         let b = sqlx::query_as::<_, BusinessRow>(
-            "SELECT id, tenant_id, primary_user_id, name, industry_package, logo_url FROM businesses WHERE id=?")
+            "SELECT id, tenant_id, primary_user_id, name, registration_no, industry_package, logo_url FROM businesses WHERE id=?")
             .bind(business_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
-        Ok(BusinessPublic { id: b.id, name: b.name, industry_package: b.industry_package, logo_url: b.logo_url })
+        Ok(BusinessPublic {
+            id: b.id,
+            name: b.name,
+            registration_no: b.registration_no,
+            industry_package: b.industry_package,
+            logo_url: b.logo_url,
+        })
+    }
+
+    pub async fn update_business(&self, business_id: &str, req: UpdateBusinessRequest) -> Result<BusinessPublic, ApiError> {
+        let clean_name = match req.name {
+            Some(ref n) => {
+                let trimmed = n.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(ApiError::bad_request("Business name cannot be empty"));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+
+        if let Some(ref logo) = req.logo_url {
+            if logo.len() > 750_000 {
+                return Err(ApiError::bad_request("Business logo is too large (max 500 KB image)"));
+            }
+        }
+
+        if let Some(ref name) = clean_name {
+            sqlx::query("UPDATE businesses SET name=?, updated_at=datetime('now') WHERE id=?")
+                .bind(name).bind(business_id)
+                .execute(&self.db).await.map_err(ApiError::from)?;
+        }
+
+        if let Some(ref reg_no) = req.registration_no {
+            let trimmed = reg_no.trim();
+            let val: Option<&str> = if trimmed.is_empty() { None } else { Some(trimmed) };
+            sqlx::query("UPDATE businesses SET registration_no=?, updated_at=datetime('now') WHERE id=?")
+                .bind(val).bind(business_id)
+                .execute(&self.db).await.map_err(ApiError::from)?;
+        }
+
+        if req.clear_logo == Some(true) {
+            sqlx::query("UPDATE businesses SET logo_url=NULL, updated_at=datetime('now') WHERE id=?")
+                .bind(business_id)
+                .execute(&self.db).await.map_err(ApiError::from)?;
+        } else if let Some(ref logo) = req.logo_url {
+            let trimmed = logo.trim();
+            let val: Option<&str> = if trimmed.is_empty() { None } else { Some(trimmed) };
+            sqlx::query("UPDATE businesses SET logo_url=?, updated_at=datetime('now') WHERE id=?")
+                .bind(val).bind(business_id)
+                .execute(&self.db).await.map_err(ApiError::from)?;
+        }
+
+        self.get_business(business_id).await
     }
 
     // ── Staff management (multi-role) ─────────────────────────────────────────

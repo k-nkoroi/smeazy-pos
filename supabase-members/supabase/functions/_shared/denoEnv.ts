@@ -38,6 +38,7 @@ export function buildDenoRouterDeps(): RouterDeps {
       webhookPublicBaseUrl: `${supabaseUrl}/functions/v1/mpesa-webhook`,
       tapBaseUrl: env('TAP_BASE_URL', 'https://members.smeazypos.app'),
       posStaffApiKey: env('POS_STAFF_API_KEY') || undefined,
+      requireMemberPin: env('REQUIRE_MEMBER_PIN', 'false').trim().toLowerCase() === 'true',
       supabaseUrl,
       supabaseServiceRoleKey: serviceKey,
     },

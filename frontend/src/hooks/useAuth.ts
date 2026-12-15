@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
 interface UserPublic { id: string; username: string; email: string; role: string; roles: string[]; display_name?: string }
-interface BusinessPublic { id: string; name: string; industry_package: string; logo_url?: string }
+interface BusinessPublic { id: string; name: string; registration_no?: string | null; industry_package: string; logo_url?: string }
 interface TenantPublic { id: string; slug: string; name: string; plan_tier: string }
 
 interface AuthState {

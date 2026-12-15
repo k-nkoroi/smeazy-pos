@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS public.program_config (
 
 INSERT INTO public.program_config (key, value) VALUES
   ('kes_to_points_rate',   '1'),
-  ('pin_threshold_points', '0'),
+  ('pin_threshold_points', '500'),
+  ('require_member_pin',   'false'),
   ('discount_rules',       '{"defaultDiscountPct":10,"skuOverrides":{}}')
 ON CONFLICT (key) DO NOTHING;
 
@@ -41,13 +42,14 @@ CREATE TABLE IF NOT EXISTS public.member_profiles (
 CREATE INDEX IF NOT EXISTS idx_member_profiles_phone ON public.member_profiles (phone);
 CREATE INDEX IF NOT EXISTS idx_member_profiles_auth_user ON public.member_profiles (auth_user_id);
 
--- ── 3. Bound NTAG 213 / 215 / 216 RFID Cards ─────────────────────────────────
+-- ── 3. Bound RFID Cards (MIFARE Classic 1K Block 4 & NTAG 213/215/216) ───────
 CREATE TABLE IF NOT EXISTS public.member_cards (
   card_uid            TEXT PRIMARY KEY,
   member_id           UUID NOT NULL REFERENCES public.member_profiles(member_id) ON DELETE CASCADE,
-  chip_type           TEXT NOT NULL CHECK (chip_type IN ('NTAG213', 'NTAG215', 'NTAG216')),
+  chip_type           TEXT NOT NULL CHECK (chip_type IN ('MIFARE_CLASSIC_1K', 'NTAG213', 'NTAG215', 'NTAG216')),
   status              TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
   key_id              TEXT NOT NULL,
+  block4_token_hash   TEXT,
   last_ctr            INTEGER NOT NULL DEFAULT 0 CHECK (last_ctr >= 0),
   originality_sig_hex TEXT,
   label               TEXT,
@@ -58,6 +60,13 @@ CREATE TABLE IF NOT EXISTS public.member_cards (
   revoked_reason      TEXT,
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Idempotent v3.3.2 upgrade for existing 2nd Supabase databases (adds MIFARE Classic 1K + block4_token_hash):
+ALTER TABLE public.member_cards ADD COLUMN IF NOT EXISTS block4_token_hash TEXT;
+ALTER TABLE public.member_cards DROP CONSTRAINT IF EXISTS member_cards_chip_type_check;
+ALTER TABLE public.member_cards
+  ADD CONSTRAINT member_cards_chip_type_check
+  CHECK (chip_type IN ('MIFARE_CLASSIC_1K', 'NTAG213', 'NTAG215', 'NTAG216'));
 
 CREATE INDEX IF NOT EXISTS idx_member_cards_member_id ON public.member_cards (member_id);
 
@@ -315,11 +324,15 @@ BEGIN
     RETURN jsonb_build_object(
       'ok', false,
       'code', 'INSUFFICIENT_POINTS',
-      'message', format('Insufficient points balance (required: %s, available: %s)', p_points_cost, v_member.points_balance)
+      'message', format('Insufficient points balance (required: %s, available: %s)', p_points_cost, v_member.points_balance),
+      'member_name', v_member.name,
+      'available_points', v_member.points_balance,
+      'required_points', p_points_cost,
+      'shortfall_points', p_points_cost - v_member.points_balance
     );
   END IF;
 
-  -- 3. Lock NTAG 21x card row & enforce ACTIVE + strictly increasing 24-bit counter
+  -- 3. Lock RFID card row & enforce ACTIVE (+ strictly increasing 24-bit counter for NTAG 21x)
   SELECT * INTO v_card
   FROM public.member_cards
   WHERE card_uid = p_card_uid
@@ -331,7 +344,7 @@ BEGIN
   IF v_card.status <> 'ACTIVE' THEN
     RETURN jsonb_build_object('ok', false, 'code', 'CARD_REVOKED', 'message', 'RFID card has been revoked or frozen');
   END IF;
-  IF p_new_ctr <= v_card.last_ctr THEN
+  IF v_card.chip_type <> 'MIFARE_CLASSIC_1K' AND p_new_ctr <= v_card.last_ctr THEN
     UPDATE public.member_cards
     SET replay_attempts = replay_attempts + 1,
         last_anomaly_at = now(),
@@ -358,7 +371,7 @@ BEGIN
   RETURNING points_balance INTO v_remaining;
 
   UPDATE public.member_cards
-  SET last_ctr = p_new_ctr,
+  SET last_ctr = CASE WHEN v_card.chip_type = 'MIFARE_CLASSIC_1K' THEN v_card.last_ctr + 1 ELSE p_new_ctr END,
       updated_at = now()
   WHERE card_uid = p_card_uid;
 

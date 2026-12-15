@@ -1,9 +1,10 @@
 /**
- * Optional Desktop ACR122U NTAG 21x Provisioning CLI.
+ * Desktop RFID Provisioning CLI Companion (USB-Serial PN532 CH340 + Optional ACR122U).
  *
- * Primary provisioning is built directly into SMEazy POS on any NFC Android smartphone.
- * This CLI is provided as a desktop companion for reception PCs using a USB ACR122U reader,
- * plus a `--simulate` mode for offline verification without hardware plugged in.
+ * Supports:
+ * - `--simulate-m1` (default): Simulates PN532 USB-Serial MIFARE Classic 1K Block 4 write + read-back verification.
+ * - `--simulate-ntag`: Simulates NTAG 21x ACR122U NDEF ASCII mirror provisioning.
+ * - `--ports`: Lists detected serial ports and highlights CH340 (`VID:1A86 PID:7523`).
  */
 
 import {
@@ -14,10 +15,44 @@ import {
   SimulatedNtag21xTag,
   buildAcr122uProvisionApdus,
 } from './acr122u.ts';
+import {
+  Pn532SerialClient,
+  SimulatedPn532M1Transport,
+  discoverPn532SerialPorts,
+} from './pn532Serial.ts';
 
 async function main() {
   const args = new Set(process.argv.slice(2));
-  if (args.has('--simulate') || args.size === 0) {
+
+  if (args.has('--ports')) {
+    const discovered = await discoverPn532SerialPorts();
+    console.log('Detected USB-Serial ports:', JSON.stringify(discovered, null, 2));
+    return;
+  }
+
+  if (args.has('--simulate-m1') || args.size === 0) {
+    const transport = new SimulatedPn532M1Transport({
+      uidHex: 'A1B2C3D4',
+      sak: 0x08,
+      keyMode: 'ndef',
+    });
+    const client = new Pn532SerialClient(transport);
+    await client.wakeup();
+    const fw = await client.getFirmwareVersion();
+    await client.configureSam();
+    const tokenHex = '9F123456789ABCDE0123456789ABCDEF';
+    const provisioned = await client.provisionMifareBlock4(tokenHex, 'A1B2C3D4');
+    const read = await client.readMifareBlock4();
+
+    console.log('SMEazy USB-Serial PN532 MIFARE Classic 1K Provisioner (Simulation Mode)');
+    console.log(`- Reader: ${fw} | Baud: 115200 | CH340 VID:1A86 PID:7523`);
+    console.log(`- Card: ${provisioned.chipType} | UID: ${provisioned.uid} | SAK: 0x0${provisioned.sak.toString(16)}`);
+    console.log(`- Auth Key: ${provisioned.authKeyUsed} (auto-reselects on 0x14 HALT)`);
+    console.log(`- Block 4 Written & Verified: ${read.block4TokenHex}`);
+    return;
+  }
+
+  if (args.has('--simulate') || args.has('--simulate-ntag')) {
     const tag = new SimulatedNtag21xTag('04A1B2C3D4E5F6', 'NTAG215');
     const plan = buildNtag21xWritePlan({
       chipType: 'NTAG215',
@@ -42,8 +77,8 @@ async function main() {
     return;
   }
 
-  console.log('Usage: npm run provision:simulate');
-  console.log('For live NFC card provisioning with zero external hardware, open SMEazy POS -> Members NFC on an NFC-enabled Android smartphone.');
+  console.log('Usage: npm run provision:simulate | --simulate-m1 | --simulate-ntag | --ports');
+  console.log('For live desktop provisioning, open SMEazy POS -> Members -> NFC Card Provisioner with your USB PN532 plugged in.');
 }
 
 main().catch((err) => {

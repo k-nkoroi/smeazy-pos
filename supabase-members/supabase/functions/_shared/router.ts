@@ -9,13 +9,16 @@ import {
   decryptPendingPassword,
   deriveCardPassword,
   deriveCardToken,
+  deriveMifareBlock4TokenHex,
   encryptPendingPassword,
   hashMemberPin,
   normalizeCardUid,
   safeEqualStrings,
+  sha256Hex,
   validateOriginalitySignatureHex,
   verifyCardToken,
   verifyMemberPin,
+  verifyMifareBlock4Token,
 } from './crypto.ts';
 import {
   KENYAN_MSISDN_RE,
@@ -25,7 +28,8 @@ import {
 import { computeMemberQuote, type QuoteLineInput } from './discounts.ts';
 import {
   buildNtag21xWritePlan,
-  parseNtag21xTapPayload,
+  parseMemberCardTapPayload,
+  type MemberCardChipType,
   type Ntag21xChipType,
 } from './ntag21x.ts';
 import type { MemberProfileRow, SupabaseMembersStore } from './store.ts';
@@ -58,6 +62,8 @@ export interface RouterDeps {
     tapBaseUrl: string;
     /** Shared secret between SMEazy POS and Datastream 2 Edge Functions for automatic POS staff authorization (no 2nd login or manual SQL needed). */
     posStaffApiKey?: string;
+    /** Optional 2FA Member PIN toggle (defaults to `false` for 1FA card-only checkout). */
+    requireMemberPin?: boolean;
     supabaseUrl?: string;
     supabaseServiceRoleKey?: string;
   };
@@ -503,6 +509,11 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         pos_order_id?: unknown;
         regular_total_kes?: unknown;
         line_items?: QuoteLineInput[];
+        card_uid?: unknown;
+        block4_token_hex?: unknown;
+        nfc_tap_payload?: unknown;
+        hardware_uid?: unknown;
+        hardware_ctr?: unknown;
       };
       const posOrderId = String(body.pos_order_id ?? '').trim();
       const regularTotalKes = Number(body.regular_total_kes);
@@ -511,6 +522,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       }
 
       const settings = await deps.store.getProgramSettings();
+      const requireMemberPin = Boolean(deps.secrets.requireMemberPin || settings.requireMemberPin);
       const computed = computeMemberQuote(
         regularTotalKes,
         Array.isArray(body.line_items) ? body.line_items : undefined,
@@ -532,13 +544,86 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         expires_at: expiresAt,
       });
 
+      // Optional card verification + authoritative balance/shortfall preview before redemption
+      let memberPreview: Record<string, unknown> = {};
+      const hasCard = Boolean(
+        (typeof body.card_uid === 'string' && body.card_uid.trim() &&
+          typeof body.block4_token_hex === 'string' && body.block4_token_hex.trim()) ||
+        (typeof body.nfc_tap_payload === 'string' && body.nfc_tap_payload.trim()),
+      );
+      if (hasCard) {
+        const hardwareUid =
+          typeof body.hardware_uid === 'string' && body.hardware_uid.trim()
+            ? normalizeCardUid(body.hardware_uid)
+            : undefined;
+        const hardwareCounter =
+          typeof body.hardware_ctr === 'number' && Number.isInteger(body.hardware_ctr)
+            ? body.hardware_ctr
+            : undefined;
+        let parsedTap;
+        try {
+          parsedTap = parseMemberCardTapPayload(String(body.nfc_tap_payload ?? ''), {
+            hardwareUid,
+            hardwareCounter,
+            cardUid: typeof body.card_uid === 'string' ? body.card_uid : undefined,
+            block4TokenHex:
+              typeof body.block4_token_hex === 'string' ? body.block4_token_hex : undefined,
+          });
+        } catch (err) {
+          return errJson(400, 'INVALID_NFC_PAYLOAD', err instanceof Error ? err.message : 'Invalid tap payload');
+        }
+
+        const card = await deps.store.getCardByUid(parsedTap.uid);
+        if (!card) return errJson(404, 'CARD_NOT_FOUND', 'RFID card is not registered to any member');
+        if (card.status !== 'ACTIVE') return errJson(403, 'CARD_REVOKED', 'RFID card has been revoked or frozen');
+
+        const member = await deps.store.getMemberById(card.member_id);
+        if (!member) return errJson(404, 'MEMBER_NOT_FOUND', 'Member profile not found');
+        if (member.status !== 'ACTIVE') return errJson(403, 'WALLET_FROZEN', 'Member wallet is frozen');
+
+        const tokenOk =
+          parsedTap.kind === 'MIFARE_CLASSIC_1K'
+            ? await verifyMifareBlock4Token(
+                deps.secrets.hmacMasterKey,
+                card.card_uid,
+                card.key_id,
+                card.member_id,
+                parsedTap.block4TokenHex,
+                card.block4_token_hash,
+              )
+            : await verifyCardToken(
+                deps.secrets.hmacMasterKey,
+                card.card_uid,
+                card.key_id,
+                card.member_id,
+                parsedTap.cardToken,
+              );
+        if (!tokenOk) {
+          return errJson(403, 'INVALID_CARD_TOKEN', 'Invalid member card authentication token');
+        }
+
+        const sufficient = member.points_balance >= computed.pointsRequired;
+        memberPreview = {
+          member_id: member.member_id,
+          member_name: member.name,
+          member_phone: member.phone,
+          member_points_balance: member.points_balance,
+          sufficient_points: sufficient,
+          points_shortfall: sufficient ? 0 : computed.pointsRequired - member.points_balance,
+          card_uid: card.card_uid,
+          chip_type: card.chip_type,
+        };
+      }
+
       return json(200, {
         quote_id: quoteId,
         member_total_kes: computed.memberTotalKes,
         points_required: computed.pointsRequired,
         discount_applied_kes: computed.discountAppliedKes,
+        require_member_pin: requireMemberPin,
         pin_required_above_points: settings.pinThresholdPoints,
         expires_at: expiresAt,
+        ...memberPreview,
       });
     }
 
@@ -549,6 +634,8 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         idempotency_key?: unknown;
         nfc_tap_payload?: unknown;
         nfc_sun_payload?: unknown;
+        card_uid?: unknown;
+        block4_token_hex?: unknown;
         hardware_uid?: unknown;
         hardware_ctr?: unknown;
         member_pin?: unknown;
@@ -557,10 +644,16 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       const posOrderId = String(body.pos_order_id ?? '').trim();
       const idempotencyKey = String(body.idempotency_key ?? '').trim();
       const rawTap = String(body.nfc_tap_payload ?? body.nfc_sun_payload ?? '').trim();
+      const explicitCardUid = typeof body.card_uid === 'string' ? body.card_uid.trim() : '';
+      const explicitBlock4 = typeof body.block4_token_hex === 'string' ? body.block4_token_hex.trim() : '';
       const memberPin = body.member_pin !== undefined ? String(body.member_pin).trim() : undefined;
 
-      if (!quoteId || !posOrderId || !idempotencyKey || !rawTap) {
-        return errJson(400, 'BAD_REQUEST', 'quote_id, pos_order_id, idempotency_key, and nfc_tap_payload are required');
+      if (!quoteId || !posOrderId || !idempotencyKey || (!rawTap && !(explicitCardUid && explicitBlock4))) {
+        return errJson(
+          400,
+          'BAD_REQUEST',
+          'quote_id, pos_order_id, idempotency_key, and nfc_tap_payload (or card_uid + block4_token_hex) are required',
+        );
       }
 
       const quote = await deps.store.getQuote(quoteId);
@@ -582,13 +675,18 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
 
       let tap;
       try {
-        tap = parseNtag21xTapPayload(rawTap, { hardwareUid, hardwareCounter });
+        tap = parseMemberCardTapPayload(rawTap, {
+          hardwareUid,
+          hardwareCounter,
+          cardUid: explicitCardUid || undefined,
+          block4TokenHex: explicitBlock4 || undefined,
+        });
       } catch (err) {
         return errJson(400, 'INVALID_NFC_PAYLOAD', err instanceof Error ? err.message : 'Invalid tap payload');
       }
 
       if (tap.hardwareUid && tap.hardwareUid !== tap.uid) {
-        return errJson(403, 'UID_MISMATCH', 'Card hardware UID does not match NDEF mirror UID');
+        return errJson(403, 'UID_MISMATCH', 'Card hardware UID does not match tap payload UID');
       }
 
       const card = await deps.store.getCardByUid(tap.uid);
@@ -599,44 +697,80 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       if (!member) return errJson(404, 'MEMBER_NOT_FOUND', 'Member profile not found');
       if (member.status !== 'ACTIVE') return errJson(403, 'WALLET_FROZEN', 'Member wallet is frozen');
 
-      const tokenValid = await verifyCardToken(
-        deps.secrets.hmacMasterKey,
-        card.card_uid,
-        card.key_id,
-        card.member_id,
-        tap.cardToken,
-      );
-      if (!tokenValid) {
-        return errJson(403, 'INVALID_CARD_TOKEN', 'Invalid NTAG 21x card authentication token');
+      if (tap.kind === 'MIFARE_CLASSIC_1K') {
+        if (card.chip_type !== 'MIFARE_CLASSIC_1K') {
+          return errJson(403, 'CARD_TYPE_MISMATCH', 'Card type mismatch — expected NTAG 21x payload');
+        }
+        const okM1 = await verifyMifareBlock4Token(
+          deps.secrets.hmacMasterKey,
+          card.card_uid,
+          card.key_id,
+          card.member_id,
+          tap.block4TokenHex,
+          card.block4_token_hash,
+        );
+        if (!okM1) {
+          return errJson(403, 'INVALID_CARD_TOKEN', 'Invalid MIFARE Classic 1K Block 4 authentication token');
+        }
+      } else {
+        const tokenValid = await verifyCardToken(
+          deps.secrets.hmacMasterKey,
+          card.card_uid,
+          card.key_id,
+          card.member_id,
+          tap.cardToken,
+        );
+        if (!tokenValid) {
+          return errJson(403, 'INVALID_CARD_TOKEN', 'Invalid NTAG 21x card authentication token');
+        }
       }
 
-      // Mandatory 2FA: ALL Member NTAG 21x card transactions require the Member's 4-digit PIN!
-      if (!member.pin_hash) {
-        return errJson(
-          400,
-          'PIN_NOT_SET',
-          'Member has not set a 4-digit transaction PIN yet — set PIN in Members Area or Member Portal first',
-        );
-      }
-      if (member.failed_pin_attempts >= 5) {
-        return errJson(423, 'PIN_LOCKED', 'Member PIN locked after 5 failed attempts — reset in Members Area or Member Portal');
-      }
-      if (!memberPin) {
-        return errJson(
-          400,
-          'PIN_REQUIRED',
-          'Member must enter their 4-digit PIN to authorize this card transaction',
-        );
-      }
-      const pinOk = await verifyMemberPin(memberPin, member.pin_hash);
-      if (!pinOk) {
-        await deps.store.updateMemberProfile(member.member_id, {
-          failed_pin_attempts: member.failed_pin_attempts + 1,
+      // Pre-flight insufficient points check (atomic RPC also enforces points_balance >= cost)
+      if (member.points_balance < quote.points_required) {
+        return json(400, {
+          code: 'INSUFFICIENT_POINTS',
+          message: `Insufficient points balance for ${member.name} (required: ${quote.points_required} pts, available: ${member.points_balance} pts, shortfall: ${quote.points_required - member.points_balance} pts)`,
+          member_name: member.name,
+          available_points: member.points_balance,
+          required_points: quote.points_required,
+          shortfall_points: quote.points_required - member.points_balance,
         });
-        return errJson(403, 'INVALID_PIN', 'Incorrect 4-digit Member PIN');
       }
-      if (member.failed_pin_attempts > 0) {
-        await deps.store.updateMemberProfile(member.member_id, { failed_pin_attempts: 0 });
+
+      // Optional 2FA Member PIN — gated behind `REQUIRE_MEMBER_PIN` (defaults to `false` for 1FA card-only checkout)
+      const settings = await deps.store.getProgramSettings();
+      const pinGateEnabled = Boolean(deps.secrets.requireMemberPin || settings.requireMemberPin);
+      const pinRequired =
+        pinGateEnabled &&
+        (quote.points_required > settings.pinThresholdPoints || Boolean(member.always_require_pin));
+      if (pinRequired) {
+        if (!member.pin_hash) {
+          return errJson(
+            400,
+            'PIN_NOT_SET',
+            'Member has not set a 4-digit transaction PIN yet — set PIN in Members Area or Member Portal first',
+          );
+        }
+        if (member.failed_pin_attempts >= 5) {
+          return errJson(423, 'PIN_LOCKED', 'Member PIN locked after 5 failed attempts — reset in Members Area or Member Portal');
+        }
+        if (!memberPin) {
+          return errJson(
+            400,
+            'PIN_REQUIRED',
+            'Member must enter their 4-digit PIN to authorize this card transaction',
+          );
+        }
+        const pinOk = await verifyMemberPin(memberPin, member.pin_hash);
+        if (!pinOk) {
+          await deps.store.updateMemberProfile(member.member_id, {
+            failed_pin_attempts: member.failed_pin_attempts + 1,
+          });
+          return errJson(403, 'INVALID_PIN', 'Incorrect 4-digit Member PIN');
+        }
+        if (member.failed_pin_attempts > 0) {
+          await deps.store.updateMemberProfile(member.member_id, { failed_pin_attempts: 0 });
+        }
       }
 
       const receiptRef = `MBR-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
@@ -644,7 +778,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         idempotencyKey,
         memberId: member.member_id,
         cardUid: card.card_uid,
-        newCounter: tap.ctr,
+        newCounter: tap.kind === 'NTAG21X' ? tap.ctr : (card.last_ctr ?? 0) + 1,
         pointsCost: quote.points_required,
         kesEquivalent: Number(quote.member_total_kes),
         posOrderId,
@@ -1008,10 +1142,11 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
 
     if (method === 'GET' && route === '/v1/members/config') {
       const settings = await deps.store.getProgramSettings();
+      const requirePin = Boolean(deps.secrets.requireMemberPin || settings.requireMemberPin);
       return json(200, {
         kes_to_points_rate: settings.kesToPointsRate,
-        pin_threshold_points: 0,
-        require_pin_always: true,
+        pin_threshold_points: settings.pinThresholdPoints,
+        require_pin_always: requirePin,
         default_discount_pct: settings.discountRules.defaultDiscountPct,
         sku_overrides: settings.discountRules.skuOverrides,
       });
@@ -1021,6 +1156,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       const body = (await req.json()) as {
         kes_to_points_rate?: number;
         default_discount_pct?: number;
+        require_member_pin?: boolean;
         sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
       };
       const current = await deps.store.getProgramSettings();
@@ -1032,9 +1168,14 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         body.default_discount_pct !== undefined && Number.isFinite(body.default_discount_pct)
           ? Math.max(0, Math.min(100, body.default_discount_pct))
           : current.discountRules.defaultDiscountPct;
+      const nextRequirePin =
+        body.require_member_pin !== undefined
+          ? Boolean(body.require_member_pin)
+          : Boolean(current.requireMemberPin);
       const updated = await deps.store.updateProgramSettings({
         kesToPointsRate: nextRate,
-        pinThresholdPoints: 0,
+        pinThresholdPoints: current.pinThresholdPoints,
+        requireMemberPin: nextRequirePin,
         discountRules: {
           defaultDiscountPct: nextPct,
           skuOverrides: body.sku_overrides ?? current.discountRules.skuOverrides,
@@ -1042,8 +1183,8 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       });
       return json(200, {
         kes_to_points_rate: updated.kesToPointsRate,
-        pin_threshold_points: 0,
-        require_pin_always: true,
+        pin_threshold_points: updated.pinThresholdPoints,
+        require_pin_always: Boolean(deps.secrets.requireMemberPin || updated.requireMemberPin),
         default_discount_pct: updated.discountRules.defaultDiscountPct,
         sku_overrides: updated.discountRules.skuOverrides,
       });
@@ -1104,23 +1245,31 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       });
     }
 
-    if (method === 'POST' && route === '/v1/cards/provision') {
+    if (method === 'POST' && (route === '/v1/cards/provision' || route === '/v1/admin/cards/provision')) {
       const body = (await req.json()) as {
         member_id?: string;
         card_uid?: string;
         chip_type?: string;
+        phase?: string;
+        key_id?: string;
+        block4_token_hex?: string;
+        verified_readback?: boolean;
         originality_sig_hex?: string;
         label?: string;
         lock_config_permanently?: boolean;
       };
       const memberId = String(body.member_id ?? '').trim();
       const cardUid = normalizeCardUid(String(body.card_uid ?? ''));
-      const rawChip = String(body.chip_type ?? 'NTAG215').toUpperCase();
-      if (rawChip !== 'NTAG213' && rawChip !== 'NTAG215' && rawChip !== 'NTAG216') {
-        return errJson(400, 'BAD_REQUEST', 'chip_type must be NTAG213, NTAG215, or NTAG216');
+      const rawChip = String(body.chip_type ?? 'MIFARE_CLASSIC_1K').toUpperCase();
+      if (
+        rawChip !== 'MIFARE_CLASSIC_1K' &&
+        rawChip !== 'NTAG213' &&
+        rawChip !== 'NTAG215' &&
+        rawChip !== 'NTAG216'
+      ) {
+        return errJson(400, 'BAD_REQUEST', 'chip_type must be MIFARE_CLASSIC_1K, NTAG213, NTAG215, or NTAG216');
       }
-      const chipType = rawChip as Ntag21xChipType;
-      const sigHex = validateOriginalitySignatureHex(body.originality_sig_hex);
+      const chipType = rawChip as MemberCardChipType;
 
       const member = await deps.store.getMemberById(memberId);
       if (!member) return errJson(404, 'NOT_FOUND', 'Member not found');
@@ -1131,11 +1280,80 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         return errJson(409, 'CARD_ALREADY_BOUND', 'Card is already bound to another active member');
       }
 
+      const phase = String(body.phase ?? '').trim().toLowerCase();
+
+      // ── MIFARE Classic 1K (4-byte UID + Sector 1, Block 4 16-byte server token) ──
+      if (chipType === 'MIFARE_CLASSIC_1K') {
+        const keyId =
+          phase === 'commit' && body.key_id?.trim()
+            ? body.key_id.trim()
+            : `k-${nowFn().toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 6)}`;
+        const expectedTokenHex = await deriveMifareBlock4TokenHex(
+          deps.secrets.hmacMasterKey,
+          cardUid,
+          keyId,
+          memberId,
+        );
+        const mifareWritePlan = {
+          chipType: 'MIFARE_CLASSIC_1K' as const,
+          expectedUid: cardUid,
+          sector: 1 as const,
+          block: 4 as const,
+          tokenHex: expectedTokenHex,
+        };
+
+        // Safe 2-phase prepare: derive token so PN532 writes Block 4 & verifies read-back BEFORE DB bind!
+        if (phase === 'prepare') {
+          return json(200, {
+            card_uid: cardUid,
+            member_id: memberId,
+            chip_type: chipType,
+            status: 'PENDING_WRITE',
+            key_id: keyId,
+            block4_token_hex: expectedTokenHex,
+            mifare_write_plan: mifareWritePlan,
+          });
+        }
+
+        if (body.block4_token_hex?.trim()) {
+          const presented = body.block4_token_hex.replace(/[:\s-]/g, '').toUpperCase();
+          if (!safeEqualStrings(expectedTokenHex, presented)) {
+            return errJson(400, 'TOKEN_MISMATCH', 'Verified Block 4 token does not match server-issued token');
+          }
+        }
+
+        const tokenHash = await sha256Hex(expectedTokenHex);
+        await deps.store.upsertCard({
+          card_uid: cardUid,
+          member_id: memberId,
+          chip_type: 'MIFARE_CLASSIC_1K',
+          status: 'ACTIVE',
+          key_id: keyId,
+          block4_token_hash: tokenHash,
+          last_ctr: existing?.last_ctr ?? 0,
+          originality_sig_hex: null,
+          label: body.label?.trim() || 'MIFARE Classic 1K Member Card',
+        });
+
+        return json(201, {
+          card_uid: cardUid,
+          member_id: memberId,
+          chip_type: 'MIFARE_CLASSIC_1K',
+          status: 'ACTIVE',
+          key_id: keyId,
+          block4_token_hex: expectedTokenHex,
+          mifare_write_plan: mifareWritePlan,
+        });
+      }
+
+      // ── NTAG 213 / 215 / 216 ──
+      const ntagChip = chipType as Ntag21xChipType;
+      const sigHex = validateOriginalitySignatureHex(body.originality_sig_hex);
       const keyId = `k-${nowFn().toISOString().slice(0, 10)}-v1`;
       const cardToken = await deriveCardToken(deps.secrets.hmacMasterKey, cardUid, keyId, memberId);
       const { pwdHex, packHex } = await deriveCardPassword(deps.secrets.hmacMasterKey, cardUid);
       const writePlan = buildNtag21xWritePlan({
-        chipType,
+        chipType: ntagChip,
         tapBaseUrl: deps.secrets.tapBaseUrl,
         cardToken,
         pwdHex,
@@ -1148,18 +1366,19 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       await deps.store.upsertCard({
         card_uid: cardUid,
         member_id: memberId,
-        chip_type: chipType,
+        chip_type: ntagChip,
         status: 'ACTIVE',
         key_id: keyId,
+        block4_token_hash: null,
         last_ctr: existing?.last_ctr ?? 0,
         originality_sig_hex: sigHex ?? existing?.originality_sig_hex ?? null,
-        label: body.label?.trim() || `${chipType} Member Card`,
+        label: body.label?.trim() || `${ntagChip} Member Card`,
       });
 
       return json(201, {
         card_uid: cardUid,
         member_id: memberId,
-        chip_type: chipType,
+        chip_type: ntagChip,
         status: 'ACTIVE',
         key_id: keyId,
         write_plan: writePlan,

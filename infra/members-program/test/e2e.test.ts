@@ -8,6 +8,10 @@ import {
   type SmeazyPosTransport,
 } from '../../../modules/members-program/src/index.ts';
 import { SimulatedNtag21xTag } from '../../../tools/card-provisioner/src/acr122u.ts';
+import {
+  Pn532SerialClient,
+  SimulatedPn532M1Transport,
+} from '../../../tools/card-provisioner/src/pn532Serial.ts';
 import { createCardAdminHandler } from '../src/handlers/cardAdmin.ts';
 import { createMemberPortalHandler } from '../src/handlers/memberPortal.ts';
 import { createMpesaConsumerHandler } from '../src/handlers/mpesaConsumer.ts';
@@ -31,6 +35,7 @@ import { InMemoryDynamoTransactStore } from './inMemoryDynamo.ts';
 const TEST_CONFIG: MembersRuntimeConfig = {
   kesToPointsRate: 1,
   pinThresholdPoints: 500,
+  requireMemberPin: false,
   discountRules: {
     defaultDiscountPct: 10,
     skuOverrides: {
@@ -370,9 +375,10 @@ test('E2E M-Pesa Daraja Sandbox Top-Up -> Webhook -> SQS -> Atomic Credit -> Dup
   assert.equal(profileAfterRecon.points_balance, 2500);
 });
 
-test('E2E NTAG 21x Provision -> PosLoyaltyAdapter (Feature Flag + MANUAL_BRIDGE + PROGRAMMATIC) -> PIN -> Replay Block -> Freeze Lost Card', async () => {
+test('E2E NTAG 21x Provision -> PosLoyaltyAdapter (Feature Flag + MANUAL_BRIDGE + PROGRAMMATIC) -> Optional 2FA PIN -> Replay Block -> Freeze Lost Card', async () => {
   const store = new InMemoryDynamoTransactStore();
-  const cfgProvider = new StaticConfigProvider(TEST_CONFIG);
+  // Explicitly enable optional 2FA gate to verify REQUIRE_MEMBER_PIN=true remains intact for future phase
+  const cfgProvider = new StaticConfigProvider({ ...TEST_CONFIG, requireMemberPin: true });
   const cardAdmin = createCardAdminHandler({ store, configProvider: cfgProvider });
   const portalHandler = createMemberPortalHandler({ store, configProvider: cfgProvider });
   const quoteHandler = createPosQuoteHandler({ store, configProvider: cfgProvider });
@@ -720,4 +726,229 @@ test('E2E NTAG 21x Provision -> PosLoyaltyAdapter (Feature Flag + MANUAL_BRIDGE 
   );
   assert.equal(afterFreeze.statusCode, 403);
   assert.equal(JSON.parse(afterFreeze.body!).code, 'CARD_REVOKED');
+});
+
+test('E2E MIFARE Classic 1K (PN532 Block 4) + 1FA Card-Only Checkout (Sufficient -> Auto-Charge; Insufficient -> Shortfall & Zero Charge)', async () => {
+  const store = new InMemoryDynamoTransactStore();
+  // Default config has requireMemberPin: false (1FA card-only checkout!)
+  const cfgProvider = new StaticConfigProvider(TEST_CONFIG);
+  const cardAdmin = createCardAdminHandler({ store, configProvider: cfgProvider });
+  const quoteHandler = createPosQuoteHandler({ store, configProvider: cfgProvider });
+  const redeemHandler = createPosRedeemHandler({ store, configProvider: cfgProvider });
+  const consumerHandler = createMpesaConsumerHandler({ store, configProvider: cfgProvider });
+  const topupHandler = createWalletTopupHandler({
+    store,
+    configProvider: cfgProvider,
+    createDarajaClient: () => ({
+      async initiateStkPush() {
+        return {
+          MerchantRequestID: 'MR-M1',
+          CheckoutRequestID: 'ws_CO_M1_TOPUP',
+          ResponseCode: '0',
+          ResponseDescription: 'Accepted',
+        };
+      },
+      async queryStkStatus(id) {
+        return { ResponseCode: '0', ResponseDescription: 'OK', CheckoutRequestID: id };
+      },
+    }),
+    callbackBaseUrl: 'https://api.members.test',
+  });
+
+  // 1. Register member WITHOUT a PIN (1FA mode!) & credit 1,000 points
+  const regRes = await cardAdmin(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/members/register',
+      body: { name: 'Grace Wanjiku', phone: '254722334455' },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(regRes.statusCode, 201);
+  const memberId = JSON.parse(regRes.body!).member_id;
+
+  await topupHandler(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/wallet/topup',
+      body: { amount_kes: 1000, phone: '254722334455' },
+      caller: { sub: memberId, memberId, groups: ['Members'] },
+    }),
+  );
+  await consumerHandler({
+    Records: [
+      {
+        messageId: 'm1-credit',
+        body: JSON.stringify(
+          makeDarajaCallbackBody({
+            checkoutRequestId: 'ws_CO_M1_TOPUP',
+            resultCode: 0,
+            resultDesc: 'OK',
+            amount: 1000,
+            receipt: 'M1CREDIT001',
+            phone: '254722334455',
+          }),
+        ),
+      },
+    ],
+  } as unknown as SQSEvent);
+
+  // 2. Safe 2-phase MIFARE Classic 1K provisioning: Prepare -> Write & Verify Block 4 via PN532 -> Commit!
+  const transport = new SimulatedPn532M1Transport({ uidHex: 'A1B2C3D4', sak: 0x08, keyMode: 'ndef' });
+  const pn532 = new Pn532SerialClient(transport);
+  await pn532.wakeup();
+  await pn532.configureSam();
+  const blankCard = await pn532.readMifareBlock4();
+  assert.equal(blankCard.isBlank, true);
+
+  const prepRes = await cardAdmin(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/admin/cards/provision',
+      body: {
+        member_id: memberId,
+        card_uid: blankCard.uid,
+        chip_type: 'MIFARE_CLASSIC_1K',
+        phase: 'prepare',
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(prepRes.statusCode, 200);
+  const prepared = JSON.parse(prepRes.body!);
+  assert.equal(prepared.status, 'PENDING_WRITE');
+  assert.match(prepared.block4_token_hex, /^[0-9A-F]{32}$/);
+  // Card is NOT yet bound in DynamoDB before physical write succeeds!
+  assert.equal(await store.getItem(Keys.cardMeta('A1B2C3D4')), null);
+
+  // Write 16-byte token to Sector 1, Block 4 & verify read-back via PN532
+  const written = await pn532.provisionMifareBlock4(prepared.block4_token_hex, blankCard.uid);
+  assert.equal(written.verified, true);
+
+  // Commit binding to DynamoDB CARD#A1B2C3D4
+  const commitRes = await cardAdmin(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/admin/cards/provision',
+      body: {
+        member_id: memberId,
+        card_uid: written.uid,
+        chip_type: 'MIFARE_CLASSIC_1K',
+        phase: 'commit',
+        key_id: prepared.key_id,
+        block4_token_hex: written.block4TokenHex,
+        verified_readback: true,
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(commitRes.statusCode, 201);
+  const storedCard = await store.getItem<CardMetaItem>(Keys.cardMeta('A1B2C3D4'));
+  assert.equal(storedCard?.chip_type, 'MIFARE_CLASSIC_1K');
+  assert.ok(storedCard?.block4_token_hash);
+
+  // 3. Tap M1 card at POS checkout -> Quote authenticates card & previews sufficient balance (1FA)
+  const tapRead = await pn532.readMifareBlock4();
+  const quoteRes = await quoteHandler(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/pos/quote',
+      body: {
+        pos_order_id: 'ORD-M1-100',
+        regular_total_kes: 700,
+        card_uid: tapRead.uid,
+        block4_token_hex: tapRead.block4TokenHex,
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(quoteRes.statusCode, 200);
+  const q1 = JSON.parse(quoteRes.body!);
+  assert.equal(q1.member_name, 'Grace Wanjiku');
+  assert.equal(q1.member_points_balance, 1000);
+  assert.equal(q1.points_required, 630);
+  assert.equal(q1.sufficient_points, true);
+  assert.equal(q1.points_shortfall, 0);
+  assert.equal(q1.require_member_pin, false);
+
+  // 4. Forged Block 4 token must be rejected 403 INVALID_CARD_TOKEN
+  const forgedRes = await redeemHandler(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/pos/redeem',
+      body: {
+        quote_id: q1.quote_id,
+        pos_order_id: 'ORD-M1-100',
+        idempotency_key: 'idem-m1-forged',
+        card_uid: tapRead.uid,
+        block4_token_hex: 'DEADBEEFDEADBEEFDEADBEEFDEADBEEF',
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(forgedRes.statusCode, 403);
+  assert.equal(JSON.parse(forgedRes.body!).code, 'INVALID_CARD_TOKEN');
+
+  // 5. Authentic M1 card tap redeems atomically with ZERO PIN (1FA card-only!)
+  const okRedeem = await redeemHandler(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/pos/redeem',
+      body: {
+        quote_id: q1.quote_id,
+        pos_order_id: 'ORD-M1-100',
+        idempotency_key: 'idem-m1-100',
+        card_uid: tapRead.uid,
+        block4_token_hex: tapRead.block4TokenHex,
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(okRedeem.statusCode, 200);
+  const approved = JSON.parse(okRedeem.body!);
+  assert.equal(approved.status, 'APPROVED');
+  assert.equal(approved.remaining_points, 370);
+  assert.equal(approved.member_name, 'Grace Wanjiku');
+
+  // 6. Insufficient Points check (370 pts left, order requires 540 pts -> shortfall 170, ZERO charge!)
+  const quote2Res = await quoteHandler(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/pos/quote',
+      body: {
+        pos_order_id: 'ORD-M1-101',
+        regular_total_kes: 600,
+        card_uid: tapRead.uid,
+        block4_token_hex: tapRead.block4TokenHex,
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(quote2Res.statusCode, 200);
+  const q2 = JSON.parse(quote2Res.body!);
+  assert.equal(q2.sufficient_points, false);
+  assert.equal(q2.member_points_balance, 370);
+  assert.equal(q2.points_required, 540);
+  assert.equal(q2.points_shortfall, 170);
+
+  const insufRedeem = await redeemHandler(
+    makeApiEvent({
+      method: 'POST',
+      path: '/v1/pos/redeem',
+      body: {
+        quote_id: q2.quote_id,
+        pos_order_id: 'ORD-M1-101',
+        idempotency_key: 'idem-m1-101',
+        card_uid: tapRead.uid,
+        block4_token_hex: tapRead.block4TokenHex,
+      },
+      caller: { sub: 'cashier-1', groups: ['Waitstaff'] },
+    }),
+  );
+  assert.equal(insufRedeem.statusCode, 400);
+  const insufBody = JSON.parse(insufRedeem.body!);
+  assert.equal(insufBody.code, 'INSUFFICIENT_POINTS');
+  assert.equal(insufBody.available_points, 370);
+  assert.equal(insufBody.required_points, 540);
+  assert.equal(insufBody.shortfall_points, 170);
 });

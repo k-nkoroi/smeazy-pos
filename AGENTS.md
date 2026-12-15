@@ -1,6 +1,6 @@
 # SMEazy POS
 
-Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.1.
+Offline-first hospitality point-of-sale. Rust API with embedded SQLite, React frontend, shipped as Windows & Android apps via Tauri 2. Primary deployment: Cats on the Rocks (bar, kitchen, pool, accommodation). Current version: 3.3.2.
 
 If this file and the code disagree, trust the code. README.md is detailed but its architecture tree is partly out of date (some old stub crates were removed in 2.2). List `crates/` to see what exists.
 
@@ -34,6 +34,12 @@ If this file and the code disagree, trust the code. README.md is detailed but it
 - Never commit `.env`, `smeazy.db`, or any signing key. Never touch `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` without being asked.
 - Before calling a task done: `cargo build -p smeazy-api` and `npm run build` in `frontend/` both succeed.
 - Work on a feature branch. Do not push to `main` or create release tags.
+
+## Engineering Decisions (v3.3.2)
+
+- **Company Details & Logo Editor in Settings (`crates/smeazy-iam`, `frontend/src/pages/SettingsPage.tsx`)**: Added `GET /auth/business` and expanded `PUT /auth/business` to edit onboarding business name, registration number (`registration_no`), and company logo (`logo_url` + `clear_logo`) with audit logging (`business.update`) and live `useDeviceStore` sync across Sidebar, receipts, and paired devices.
+- **Desktop USB-Serial PN532 Driver & MIFARE Classic 1K (M1) Primary Hardware (`src-tauri/src/pn532_serial.rs`, `tools/card-provisioner/src/pn532Serial.ts`, `modules/members-program/src/nfcBridge.ts`)**: Added desktop-only (`#[cfg(desktop)]`, `serialport` under `cfg(not(any(target_os = "android", target_os = "ios")))`) CH340 auto-detecting PN532 HSU (`115200` baud, `VID:1A86 PID:7523`, manual COM override) driver with resilient M1 Sector 1 Block 4 auth (`Key A/B` × `FF..FF` / `D3F7..F7` with automatic `InListPassiveTarget` re-select after `0x14` HALT), hard safety guardrail blocking Block 0 and Sector Trailers, and byte-for-byte read-back verification before cloud DB binding.
+- **1FA Card-Only Checkout & Dual-Backend M1 Parity (`supabase-members/`, `infra/members-program/`, `MemberPointsModal.tsx`)**: Extended both `member_cards` (Supabase Project 2 `schema.sql` + `router.ts`) and DynamoDB `CARD#<uid>` (`cardAdmin.ts`, `posQuote.ts`, `posRedeem.ts`) to support `MIFARE_CLASSIC_1K` (4-byte UID + 16-byte Block 4 HMAC token / `block4_token_hash`) alongside `NTAG213`/`215`/`216`, gated Member PIN behind `REQUIRE_MEMBER_PIN=false` (1FA default, schema preserved), and added pre-charge balance/shortfall preview so insufficient balances never charge and let cashiers switch to Cash/M-Pesa immediately.
 
 ## Engineering Decisions (v3.3.1)
 

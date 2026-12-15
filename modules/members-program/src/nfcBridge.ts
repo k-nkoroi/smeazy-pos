@@ -16,37 +16,74 @@
  */
 
 import {
+  type MemberCardChipType,
+  type MifareBlock4WritePlan,
   type Ntag21xChipType,
   type Ntag21xWritePlan,
   type ParsedNtag21xTap,
+  formatMifareTapPayload,
   normalizeCardUid,
   parseNtag21xTapPayload,
 } from './ntag21x.ts';
 
-export type NfcBridgeDriver = 'android-tauri' | 'web-nfc' | 'manual';
+export type NfcBridgeDriver = 'pn532-serial' | 'android-tauri' | 'web-nfc' | 'manual';
+
+export interface SerialPortSummary {
+  port_name: string;
+  vid?: number | null;
+  pid?: number | null;
+  product?: string | null;
+  manufacturer?: string | null;
+  is_ch340: boolean;
+}
+
+export interface Pn532ReaderStatus {
+  connected: boolean;
+  port: string | null;
+  manual_override: string | null;
+  firmware: string | null;
+  vid: number | null;
+  pid: number | null;
+  available_ports: SerialPortSummary[];
+  error: string | null;
+}
 
 export interface NfcCapabilities {
   driver: NfcBridgeDriver;
   supported: boolean;
   enabled: boolean;
   canReadRawNtag21x: boolean;
+  canReadWriteMifareClassic: boolean;
   canWriteHardwareMirrorAndPwd: boolean;
   canWriteNdef: boolean;
+  port?: string | null;
+  firmware?: string | null;
   reason?: string;
 }
 
 export interface NfcCardReadEvent {
   driver: NfcBridgeDriver;
-  /** Hardware 7-byte UID from ISO 14443-A anticollision (normalized uppercase hex). */
+  /** Hardware UID (4-byte MIFARE Classic 1K or 7-byte NTAG 21x, uppercase hex). */
   uid: string;
-  chipType?: Ntag21xChipType;
-  /** 24-bit hardware NFC_CNT read directly via READ_CNT (0x39 0x02) on native Android. */
+  sak?: number;
+  chipType?: MemberCardChipType;
+  /** 16-byte Sector 1, Block 4 cryptographic token (32 uppercase hex chars) for MIFARE Classic 1K. */
+  block4TokenHex?: string | null;
+  /** True when a freshly tapped MIFARE Classic 1K Block 4 (or NTAG card) is blank/unprovisioned. */
+  isBlank?: boolean;
+  /** Diagnostic label of the MIFARE key that authenticated Block 4 (e.g. `Key A (FF..FF)`). */
+  authKeyUsed?: string | null;
+  /** Compact `M1:<UID>:<TOKEN>` tap string when a provisioned MIFARE Classic 1K card is read. */
+  mifareTapPayload?: string | null;
+  /** Connected COM port when read via USB-Serial PN532. */
+  port?: string;
+  /** 24-bit hardware NFC_CNT read directly via READ_CNT (0x39 0x02) on NTAG 21x. */
   hardwareCounter?: number;
   /** 32-byte NXP ECC Originality Signature read via READ_SIG (0x3C 0x00) on native Android. */
   originalitySigHex?: string;
-  /** Decoded NDEF URI from the tag (null if blank/unprovisioned card). */
+  /** Decoded NDEF URI from the tag (null if blank/unprovisioned or MIFARE Classic 1K). */
   ndefUri?: string | null;
-  /** Parsed loyalty tap payload if the card is already provisioned for SMEazy Members Program. */
+  /** Parsed NTAG 21x loyalty tap payload if an NTAG 21x card is tapped. */
   parsedTap?: ParsedNtag21xTap;
 }
 
@@ -54,7 +91,12 @@ export interface NfcCardWriteResult {
   driver: NfcBridgeDriver;
   ok: boolean;
   uid: string;
-  chipType?: Ntag21xChipType;
+  chipType?: MemberCardChipType;
+  blockWritten?: number;
+  block4TokenHex?: string;
+  authKeyUsed?: string;
+  port?: string;
+  verified?: boolean;
   hardwareCounter?: number;
   originalitySigHex?: string;
   verifiedUri?: string | null;
@@ -95,6 +137,91 @@ declare global {
   interface Window {
     SmeazyAndroidNfc?: AndroidNfcJsInterface;
     NDEFReader?: new () => WebNfcReader;
+    __TAURI_INTERNALS__?: {
+      invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  }
+}
+
+const PN532_PORT_OVERRIDE_KEY = 'smeazy_pn532_com_port';
+
+type TauriInvokeFn = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+let customTauriInvoke: TauriInvokeFn | null = null;
+
+/** Optionally inject `@tauri-apps/api/core` `invoke` from the frontend entry point. */
+export function registerTauriInvoke(fn: TauriInvokeFn): void {
+  customTauriInvoke = fn;
+}
+
+function getTauriInvoke(): TauriInvokeFn | null {
+  if (customTauriInvoke) return customTauriInvoke;
+  if (typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
+    return window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
+  }
+  return null;
+}
+
+/** True when running inside the Desktop Tauri shell (Windows/macOS/Linux — not Android mobile). */
+export function isDesktopTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.SmeazyAndroidNfc) return false;
+  return Boolean(customTauriInvoke || '__TAURI_INTERNALS__' in window);
+}
+
+/** Read optional manual COM port override (e.g. `"COM5"`) persisted in localStorage. */
+export function getPn532PortOverride(): string | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(PN532_PORT_OVERRIDE_KEY)?.trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persist optional manual COM port override (`null` or `""` restores CH340 auto-detection). */
+export function setPn532PortOverride(port: string | null): void {
+  try {
+    const clean = port?.trim() ?? '';
+    if (!clean) globalThis.localStorage?.removeItem(PN532_PORT_OVERRIDE_KEY);
+    else globalThis.localStorage?.setItem(PN532_PORT_OVERRIDE_KEY, clean);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/** Query the Desktop Rust backend for USB-Serial PN532 connection status & auto-detected COM port. */
+export async function getPn532ReaderStatus(
+  portOverride?: string | null,
+): Promise<Pn532ReaderStatus> {
+  const override = portOverride !== undefined ? portOverride : getPn532PortOverride();
+  const inv = getTauriInvoke();
+  if (!inv || !isDesktopTauriRuntime()) {
+    return {
+      connected: false,
+      port: null,
+      manual_override: override,
+      firmware: null,
+      vid: null,
+      pid: null,
+      available_ports: [],
+      error: 'USB-Serial PN532 reader is available on Desktop SMEazy POS terminals',
+    };
+  }
+  try {
+    return await inv<Pn532ReaderStatus>('pn532_get_reader_status', {
+      portOverride: override || null,
+    });
+  } catch (err) {
+    return {
+      connected: false,
+      port: null,
+      manual_override: override,
+      firmware: null,
+      vid: null,
+      pid: null,
+      available_ports: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -104,14 +231,15 @@ function randomRequestId(): string {
   return `nfc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/** Inspect available smartphone/browser NFC capabilities on the current device. */
-export function detectNfcCapabilities(): NfcCapabilities {
+/** Inspect available NFC/RFID hardware on the current device (sync snapshot; call `getPn532ReaderStatus` on desktop for live COM probe). */
+export function detectNfcCapabilities(pn532Status?: Pn532ReaderStatus | null): NfcCapabilities {
   if (typeof window === 'undefined') {
     return {
       driver: 'manual',
       supported: false,
       enabled: false,
       canReadRawNtag21x: false,
+      canReadWriteMifareClassic: false,
       canWriteHardwareMirrorAndPwd: false,
       canWriteNdef: false,
       reason: 'Non-browser environment',
@@ -130,6 +258,7 @@ export function detectNfcCapabilities(): NfcCapabilities {
         supported: Boolean(parsed.supported),
         enabled: Boolean(parsed.enabled),
         canReadRawNtag21x: Boolean(parsed.supported && parsed.enabled),
+        canReadWriteMifareClassic: false,
         canWriteHardwareMirrorAndPwd: Boolean(parsed.supported && parsed.enabled),
         canWriteNdef: Boolean(parsed.supported && parsed.enabled),
         reason: parsed.reason,
@@ -140,11 +269,30 @@ export function detectNfcCapabilities(): NfcCapabilities {
         supported: false,
         enabled: false,
         canReadRawNtag21x: false,
+        canReadWriteMifareClassic: false,
         canWriteHardwareMirrorAndPwd: false,
         canWriteNdef: false,
         reason: err instanceof Error ? err.message : 'Failed to inspect Android NFC adapter',
       };
     }
+  }
+
+  if (isDesktopTauriRuntime()) {
+    const connected = Boolean(pn532Status?.connected);
+    return {
+      driver: 'pn532-serial',
+      supported: true,
+      enabled: connected,
+      canReadRawNtag21x: connected,
+      canReadWriteMifareClassic: connected,
+      canWriteHardwareMirrorAndPwd: false,
+      canWriteNdef: false,
+      port: pn532Status?.port ?? null,
+      firmware: pn532Status?.firmware ?? null,
+      reason: connected
+        ? `${pn532Status?.firmware ?? 'PN532'} connected on ${pn532Status?.port ?? 'USB-Serial'}`
+        : pn532Status?.error ?? 'Plug in the USB-Serial PN532 reader (CH340) or set COM port override',
+    };
   }
 
   if (typeof window.NDEFReader === 'function') {
@@ -153,6 +301,7 @@ export function detectNfcCapabilities(): NfcCapabilities {
       supported: true,
       enabled: true,
       canReadRawNtag21x: false,
+      canReadWriteMifareClassic: false,
       canWriteHardwareMirrorAndPwd: false,
       canWriteNdef: true,
       reason: 'Android Chrome Web NFC available (install SMEazy Android APK for hardware PWD/mirror provisioning)',
@@ -164,13 +313,14 @@ export function detectNfcCapabilities(): NfcCapabilities {
     supported: false,
     enabled: false,
     canReadRawNtag21x: false,
+    canReadWriteMifareClassic: false,
     canWriteHardwareMirrorAndPwd: false,
     canWriteNdef: false,
-    reason: 'No built-in NFC hardware detected on this device (use an NFC Android phone or manual/USB input)',
+    reason: 'No built-in NFC hardware detected on this device (connect USB PN532 reader or use an NFC Android terminal)',
   };
 }
 
-/** Cancel any pending NFC read/write session. */
+/** Cancel any pending NFC/RFID read or write session (Desktop PN532, Android NFC, or Web NFC). */
 export function cancelNfcOperation(): void {
   if (activeWebNfcAbort) {
     activeWebNfcAbort.abort();
@@ -182,6 +332,150 @@ export function cancelNfcOperation(): void {
     } catch {
       // Ignore cancel cleanup errors
     }
+  }
+  const inv = getTauriInvoke();
+  if (inv && isDesktopTauriRuntime()) {
+    inv('pn532_cancel_operation').catch(() => {});
+  }
+}
+
+/**
+ * Unified Member Card Reader:
+ * - On Desktop Tauri (`pn532-serial`): polls the USB-Serial PN532 reader (115200 baud) for a
+ *   MIFARE Classic 1K (4-byte UID + Sector 1 Block 4 token) OR NTAG 21x card.
+ * - On Android / Web NFC: delegates to `readNtag21xCard()`.
+ */
+export async function readMemberCard(options?: {
+  timeoutMs?: number;
+  portOverride?: string | null;
+  signal?: AbortSignal;
+}): Promise<NfcCardReadEvent> {
+  const inv = getTauriInvoke();
+  if (inv && isDesktopTauriRuntime()) {
+    const timeoutMs = options?.timeoutMs ?? 25_000;
+    const override = options?.portOverride !== undefined ? options.portOverride : getPn532PortOverride();
+    const onAbort = () => {
+      inv('pn532_cancel_operation').catch(() => {});
+    };
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const raw = await inv<{
+        ok: boolean;
+        port: string;
+        uid: string;
+        sak: number;
+        chip_type: string;
+        block4_token_hex?: string | null;
+        is_blank: boolean;
+        auth_key_used?: string | null;
+        ndef_uri?: string | null;
+        hardware_counter?: number | null;
+      }>('pn532_read_member_card', {
+        portOverride: override || null,
+        timeoutMs,
+      });
+
+      const uid = normalizeCardUid(raw.uid);
+      const upperChip = String(raw.chip_type ?? 'MIFARE_CLASSIC_1K').toUpperCase();
+      const chipType: MemberCardChipType =
+        upperChip === 'NTAG213' || upperChip === 'NTAG215' || upperChip === 'NTAG216'
+          ? upperChip
+          : 'MIFARE_CLASSIC_1K';
+
+      let parsedTap: ParsedNtag21xTap | undefined;
+      if (raw.ndef_uri) {
+        try {
+          parsedTap = parseNtag21xTapPayload(raw.ndef_uri, {
+            hardwareUid: uid,
+            chipType: chipType !== 'MIFARE_CLASSIC_1K' ? chipType : undefined,
+            hardwareCounter: raw.hardware_counter ?? undefined,
+          });
+        } catch {
+          // Blank or non-member NDEF URI
+        }
+      }
+
+      const b4 = raw.block4_token_hex ? raw.block4_token_hex.toUpperCase() : null;
+      const mifareTapPayload =
+        chipType === 'MIFARE_CLASSIC_1K' && b4 && !raw.is_blank
+          ? formatMifareTapPayload(uid, b4)
+          : null;
+
+      return {
+        driver: 'pn532-serial',
+        uid,
+        sak: raw.sak,
+        chipType,
+        block4TokenHex: b4,
+        isBlank: Boolean(raw.is_blank),
+        authKeyUsed: raw.auth_key_used ?? null,
+        mifareTapPayload,
+        port: raw.port,
+        hardwareCounter: raw.hardware_counter ?? undefined,
+        ndefUri: raw.ndef_uri ?? null,
+        parsedTap,
+      };
+    } finally {
+      options?.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  return readNtag21xCard(options);
+}
+
+/**
+ * Write a server-generated 16-byte cryptographic member token to MIFARE Classic 1K
+ * Sector 1, Block 4 via the USB-Serial PN532 reader and verify read-back integrity.
+ */
+export async function provisionMifareCardBlock4(
+  plan: MifareBlock4WritePlan,
+  options?: { timeoutMs?: number; portOverride?: string | null; signal?: AbortSignal },
+): Promise<NfcCardWriteResult> {
+  const inv = getTauriInvoke();
+  if (!inv || !isDesktopTauriRuntime()) {
+    throw new Error('USB-Serial PN532 MIFARE Classic 1K writing is only available on Desktop SMEazy POS');
+  }
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const override = options?.portOverride !== undefined ? options.portOverride : getPn532PortOverride();
+  const onAbort = () => {
+    inv('pn532_cancel_operation').catch(() => {});
+  };
+  options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const res = await inv<{
+      ok: boolean;
+      port: string;
+      uid: string;
+      sak: number;
+      chip_type: string;
+      block_written: number;
+      block4_token_hex: string;
+      auth_key_used: string;
+      verified: boolean;
+      message: string;
+    }>('pn532_provision_member_card', {
+      tokenHex: plan.tokenHex,
+      expectedUid: plan.expectedUid || null,
+      portOverride: override || null,
+      timeoutMs,
+    });
+
+    return {
+      driver: 'pn532-serial',
+      ok: Boolean(res.ok),
+      uid: normalizeCardUid(res.uid),
+      chipType: 'MIFARE_CLASSIC_1K',
+      blockWritten: res.block_written,
+      block4TokenHex: res.block4_token_hex,
+      authKeyUsed: res.auth_key_used,
+      port: res.port,
+      verified: Boolean(res.verified),
+      hardwareMirrorLocked: false,
+      message: res.message,
+    };
+  } finally {
+    options?.signal?.removeEventListener('abort', onAbort);
   }
 }
 

@@ -25,9 +25,10 @@ import {
 } from '../lib/http.ts';
 import {
   normalizeCardUid,
-  parseNtag21xTapPayload,
+  parseMemberCardTapPayload,
   verifyCardToken,
   verifyMemberPin,
+  verifyMifareBlock4Token,
 } from '../lib/ntag21x.ts';
 import { SsmConfigProvider, type ConfigProvider } from '../lib/ssm.ts';
 
@@ -44,6 +45,8 @@ interface RedeemReqBody {
   idempotency_key?: unknown;
   nfc_tap_payload?: unknown;
   nfc_sun_payload?: unknown;
+  card_uid?: unknown;
+  block4_token_hex?: unknown;
   hardware_uid?: unknown;
   hardware_ctr?: unknown;
   member_pin?: unknown;
@@ -88,10 +91,14 @@ export function createPosRedeemHandler(deps: PosRedeemDeps = {}) {
       const posOrderId = String(body.pos_order_id ?? '').trim();
       const idempotencyKey = String(body.idempotency_key ?? '').trim();
       const rawTap = String(body.nfc_tap_payload ?? body.nfc_sun_payload ?? '').trim();
+      const explicitCardUid = typeof body.card_uid === 'string' ? body.card_uid.trim() : '';
+      const explicitBlock4 = typeof body.block4_token_hex === 'string' ? body.block4_token_hex.trim() : '';
       const memberPin = body.member_pin !== undefined ? String(body.member_pin).trim() : undefined;
 
-      if (!quoteId || !posOrderId || !idempotencyKey || !rawTap) {
-        return badRequest('quote_id, pos_order_id, idempotency_key, and nfc_tap_payload are required');
+      if (!quoteId || !posOrderId || !idempotencyKey || (!rawTap && !(explicitCardUid && explicitBlock4))) {
+        return badRequest(
+          'quote_id, pos_order_id, idempotency_key, and nfc_tap_payload (or card_uid + block4_token_hex) are required',
+        );
       }
 
       // 1. Check idempotency lock first so safe retries return the original approval
@@ -120,7 +127,7 @@ export function createPosRedeemHandler(deps: PosRedeemDeps = {}) {
         return badRequest('Quote has expired — please request a fresh quote', 'QUOTE_EXPIRED');
       }
 
-      // 3. Parse NTAG 21x tap payload & optional smartphone hardware metadata
+      // 3. Parse MIFARE Classic 1K (Block 4) or NTAG 21x tap payload
       const hardwareUid =
         typeof body.hardware_uid === 'string' && body.hardware_uid.trim()
           ? normalizeCardUid(body.hardware_uid)
@@ -132,18 +139,23 @@ export function createPosRedeemHandler(deps: PosRedeemDeps = {}) {
 
       let tap;
       try {
-        tap = parseNtag21xTapPayload(rawTap, { hardwareUid, hardwareCounter });
+        tap = parseMemberCardTapPayload(rawTap, {
+          hardwareUid,
+          hardwareCounter,
+          cardUid: explicitCardUid || undefined,
+          block4TokenHex: explicitBlock4 || undefined,
+        });
       } catch (err) {
         return badRequest(
-          err instanceof Error ? err.message : 'Invalid NTAG 21x tap payload',
+          err instanceof Error ? err.message : 'Invalid member card tap payload',
           'INVALID_NFC_PAYLOAD',
         );
       }
 
-      // Cross-check hardware anticollision UID vs NDEF-mirrored UID
+      // Cross-check hardware anticollision UID vs tap payload UID
       if (tap.hardwareUid && tap.hardwareUid !== tap.uid) {
         return forbidden(
-          'Card hardware UID does not match NDEF mirror UID (possible cloned tag)',
+          'Card hardware UID does not match tap payload UID (possible cloned tag)',
           'UID_MISMATCH',
         );
       }
@@ -161,73 +173,110 @@ export function createPosRedeemHandler(deps: PosRedeemDeps = {}) {
         return forbidden('Member wallet is currently frozen', 'WALLET_FROZEN');
       }
 
-      // 5. Verify per-card HMAC-SHA256 binding token using SSM master key
+      // 5. Verify per-card cryptographic token (MIFARE Classic 1K Block 4 OR NTAG 21x HMAC)
       const cfg = await configProvider.getConfig();
-      const tokenValid = verifyCardToken(
-        cfg.hmacMasterKey,
-        card.card_uid,
-        card.key_id,
-        card.member_id,
-        tap.cardToken,
-      );
-      if (!tokenValid) {
-        return forbidden('Invalid NTAG 21x card authentication token', 'INVALID_CARD_TOKEN');
+      if (tap.kind === 'MIFARE_CLASSIC_1K') {
+        if (card.chip_type !== 'MIFARE_CLASSIC_1K') {
+          return forbidden('Card type mismatch — expected NTAG 21x card payload', 'CARD_TYPE_MISMATCH');
+        }
+        const okM1 = verifyMifareBlock4Token(
+          cfg.hmacMasterKey,
+          card.card_uid,
+          card.key_id,
+          card.member_id,
+          tap.block4TokenHex,
+          card.block4_token_hash,
+        );
+        if (!okM1) {
+          return forbidden('Invalid MIFARE Classic 1K Block 4 authentication token', 'INVALID_CARD_TOKEN');
+        }
+      } else {
+        const tokenValid = verifyCardToken(
+          cfg.hmacMasterKey,
+          card.card_uid,
+          card.key_id,
+          card.member_id,
+          tap.cardToken,
+        );
+        if (!tokenValid) {
+          return forbidden('Invalid NTAG 21x card authentication token', 'INVALID_CARD_TOKEN');
+        }
+
+        // 6. Anti-replay & clone anomaly check for NTAG 21x monotonic 24-bit counter
+        if (tap.ctr <= card.last_ctr) {
+          await store
+            .updateItem({
+              key: Keys.cardMeta(card.card_uid),
+              updateExpression:
+                'ADD replay_attempts :one SET last_anomaly_at = :now',
+              expressionAttributeValues: { ':one': 1, ':now': now.toISOString() },
+            })
+            .catch(() => null);
+          return conflict(
+            `Replay or cloned card detected (tap counter ${tap.ctr} <= last counter ${card.last_ctr})`,
+            'REPLAY_DETECTED',
+          );
+        }
       }
 
-      // 6. Anti-replay & clone anomaly check BEFORE transaction (also enforced atomically inside transaction!)
-      if (tap.ctr <= card.last_ctr) {
-        // Record security anomaly count on the card for audit/review
-        await store
-          .updateItem({
-            key: Keys.cardMeta(card.card_uid),
-            updateExpression:
-              'ADD replay_attempts :one SET last_anomaly_at = :now',
-            expressionAttributeValues: { ':one': 1, ':now': now.toISOString() },
-          })
-          .catch(() => null);
-        return conflict(
-          `Replay or cloned card detected (tap counter ${tap.ctr} <= last counter ${card.last_ctr})`,
-          'REPLAY_DETECTED',
-        );
+      // 6b. Pre-flight insufficient points check (atomic guard also enforces points_balance >= cost)
+      if (member.points_balance < quote.points_required) {
+        return {
+          statusCode: 400,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            code: 'INSUFFICIENT_POINTS',
+            message: `Insufficient points balance for ${member.name} (required: ${quote.points_required} pts, available: ${member.points_balance} pts, shortfall: ${quote.points_required - member.points_balance} pts)`,
+            member_name: member.name,
+            available_points: member.points_balance,
+            required_points: quote.points_required,
+            shortfall_points: quote.points_required - member.points_balance,
+          }),
+        };
       }
 
-      // 7. Mandatory 2FA: ALL Member card transactions require Member's 4-digit PIN!
-      if (!member.pin_hash) {
-        return badRequest(
-          'Member must set a 4-digit transaction PIN before redeeming points via RFID card',
-          'PIN_NOT_SET',
-        );
-      }
-      if ((member.failed_pin_attempts ?? 0) >= 5) {
-        return tooManyRequests(
-          'Member PIN locked after 5 failed attempts — reset PIN in Members Area or Member Portal',
-          'PIN_LOCKED',
-        );
-      }
-      if (!memberPin) {
-        return badRequest(
-          'Member must enter their 4-digit PIN as 2FA for all Member card transactions',
-          'PIN_REQUIRED',
-        );
-      }
-      if (!verifyMemberPin(memberPin, member.pin_hash)) {
-        await store
-          .updateItem({
-            key: Keys.memberProfile(member.member_id),
-            updateExpression: 'ADD failed_pin_attempts :one SET updated_at = :now',
-            expressionAttributeValues: { ':one': 1, ':now': now.toISOString() },
-          })
-          .catch(() => null);
-        return forbidden('Incorrect 4-digit Member PIN', 'INVALID_PIN');
-      }
-      if ((member.failed_pin_attempts ?? 0) > 0) {
-        await store
-          .updateItem({
-            key: Keys.memberProfile(member.member_id),
-            updateExpression: 'SET failed_pin_attempts = :zero, updated_at = :now',
-            expressionAttributeValues: { ':zero': 0, ':now': now.toISOString() },
-          })
-          .catch(() => null);
+      // 7. Optional 2FA Member PIN — gated behind `REQUIRE_MEMBER_PIN` (defaults to `false` for 1FA card-only checkout)
+      const pinRequired =
+        Boolean(cfg.requireMemberPin) &&
+        (quote.points_required > cfg.pinThresholdPoints || Boolean(member.always_require_pin));
+      if (pinRequired) {
+        if (!member.pin_hash) {
+          return badRequest(
+            'Member must set a 4-digit transaction PIN before redeeming points via RFID card',
+            'PIN_NOT_SET',
+          );
+        }
+        if ((member.failed_pin_attempts ?? 0) >= 5) {
+          return tooManyRequests(
+            'Member PIN locked after 5 failed attempts — reset PIN in Members Area or Member Portal',
+            'PIN_LOCKED',
+          );
+        }
+        if (!memberPin) {
+          return badRequest(
+            'Member must enter their 4-digit PIN to authorize this transaction',
+            'PIN_REQUIRED',
+          );
+        }
+        if (!verifyMemberPin(memberPin, member.pin_hash)) {
+          await store
+            .updateItem({
+              key: Keys.memberProfile(member.member_id),
+              updateExpression: 'ADD failed_pin_attempts :one SET updated_at = :now',
+              expressionAttributeValues: { ':one': 1, ':now': now.toISOString() },
+            })
+            .catch(() => null);
+          return forbidden('Incorrect 4-digit Member PIN', 'INVALID_PIN');
+        }
+        if ((member.failed_pin_attempts ?? 0) > 0) {
+          await store
+            .updateItem({
+              key: Keys.memberProfile(member.member_id),
+              updateExpression: 'SET failed_pin_attempts = :zero, updated_at = :now',
+              expressionAttributeValues: { ':zero': 0, ':now': now.toISOString() },
+            })
+            .catch(() => null);
+        }
       }
 
       // 8. Execute single atomic TransactWriteItems across IDEM, MEMBER, CARD, and TXN
@@ -239,7 +288,8 @@ export function createPosRedeemHandler(deps: PosRedeemDeps = {}) {
           idempotencyKey,
           memberId: member.member_id,
           cardUid: card.card_uid,
-          newCounter: tap.ctr,
+          chipType: card.chip_type,
+          newCounter: tap.kind === 'NTAG21X' ? tap.ctr : (card.last_ctr ?? 0) + 1,
           pointsCost: quote.points_required,
           kesEquivalent: quote.member_total_kes,
           posOrderId,

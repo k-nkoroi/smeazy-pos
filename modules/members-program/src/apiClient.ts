@@ -207,18 +207,21 @@ export class MembersApiClient {
     return this.requestJson<PosQuoteResponse>('POST', '/v1/pos/quote', req);
   }
 
-  /** POST /v1/pos/redeem — Verify NTAG 21x UID + HMAC token + counter & atomically deduct points in DynamoDB. */
+  /** POST /v1/pos/redeem — Verify MIFARE Classic 1K (Block 4) or NTAG 21x card & atomically deduct points. */
   async redeemPosPoints(req: PosRedeemRequest): Promise<PosRedeemResponse> {
     if (!req.quote_id.trim() || !req.pos_order_id.trim() || !req.idempotency_key.trim()) {
       throw new Error('quote_id, pos_order_id, and idempotency_key are required');
     }
     const payloadStr = (req.nfc_tap_payload ?? req.nfc_sun_payload ?? '').trim();
-    if (!payloadStr) {
-      throw new Error('nfc_tap_payload (or nfc_sun_payload) is required');
+    const hasMifareFields = Boolean(req.card_uid?.trim() && req.block4_token_hex?.trim());
+    if (!payloadStr && !hasMifareFields) {
+      throw new Error('nfc_tap_payload (or card_uid + block4_token_hex) is required');
     }
     return this.requestJson<PosRedeemResponse>('POST', '/v1/pos/redeem', {
       ...req,
-      nfc_tap_payload: payloadStr,
+      nfc_tap_payload:
+        payloadStr ||
+        `M1:${req.card_uid!.replace(/[:\s-]/g, '').toUpperCase()}:${req.block4_token_hex!.replace(/[:\s-]/g, '').toUpperCase()}`,
     });
   }
 
@@ -283,10 +286,11 @@ export class MembersApiClient {
     return this.requestJson<MembersProgramSettingsDto>('GET', '/v1/members/config');
   }
 
-  /** POST /v1/members/config — Save member discount % & points rules. */
+  /** POST /v1/members/config — Save member discount %, points rate & optional 1FA/2FA PIN toggle. */
   async updateProgramConfig(patch: {
     kes_to_points_rate?: number;
     default_discount_pct?: number;
+    require_member_pin?: boolean;
     sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
   }): Promise<MembersProgramSettingsDto> {
     return this.requestJson<MembersProgramSettingsDto>('POST', '/v1/members/config', patch);

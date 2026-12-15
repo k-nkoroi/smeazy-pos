@@ -24,9 +24,13 @@ import {
   buildNtag21xWritePlan,
   deriveCardPassword,
   deriveCardToken,
+  deriveMifareBlock4TokenHex,
   hashMemberPin,
   normalizeCardUid,
+  safeEqualStrings,
+  sha256Hex,
   validateOriginalitySignatureHex,
+  type MemberCardChipType,
   type Ntag21xChipType,
 } from '../lib/ntag21x.ts';
 import { SsmConfigProvider, type ConfigProvider } from '../lib/ssm.ts';
@@ -157,11 +161,18 @@ export function createCardAdminHandler(deps: CardAdminDeps = {}) {
         });
       }
 
-      if (method === 'POST' && path.endsWith('/cards/provision')) {
+      if (
+        method === 'POST' &&
+        (path.endsWith('/cards/provision') || path.endsWith('/admin/cards/provision'))
+      ) {
         let body: {
           member_id?: string;
           card_uid?: string;
           chip_type?: string;
+          phase?: string;
+          key_id?: string;
+          block4_token_hex?: string;
+          verified_readback?: boolean;
           originality_sig_hex?: string;
           label?: string;
           lock_config_permanently?: boolean;
@@ -182,18 +193,16 @@ export function createCardAdminHandler(deps: CardAdminDeps = {}) {
           return badRequest(err instanceof Error ? err.message : 'Invalid card_uid');
         }
 
-        const rawChip = String(body.chip_type ?? 'NTAG215').toUpperCase();
-        if (rawChip !== 'NTAG213' && rawChip !== 'NTAG215' && rawChip !== 'NTAG216') {
-          return badRequest('chip_type must be NTAG213, NTAG215, or NTAG216');
+        const rawChip = String(body.chip_type ?? 'MIFARE_CLASSIC_1K').toUpperCase();
+        if (
+          rawChip !== 'MIFARE_CLASSIC_1K' &&
+          rawChip !== 'NTAG213' &&
+          rawChip !== 'NTAG215' &&
+          rawChip !== 'NTAG216'
+        ) {
+          return badRequest('chip_type must be MIFARE_CLASSIC_1K, NTAG213, NTAG215, or NTAG216');
         }
-        const chipType = rawChip as Ntag21xChipType;
-
-        let originalitySigHex: string | undefined;
-        try {
-          originalitySigHex = validateOriginalitySignatureHex(body.originality_sig_hex);
-        } catch (err) {
-          return badRequest(err instanceof Error ? err.message : 'Invalid originality_sig_hex');
-        }
+        const chipType = rawChip as MemberCardChipType;
 
         const member = await store.getItem<MemberProfileItem>(Keys.memberProfile(memberId));
         if (!member) return notFound('Member not found');
@@ -204,18 +213,102 @@ export function createCardAdminHandler(deps: CardAdminDeps = {}) {
         const existingCard = await store.getItem<CardMetaItem>(Keys.cardMeta(cardUid));
         if (existingCard && existingCard.status === 'ACTIVE' && existingCard.member_id !== memberId) {
           return conflict(
-            'This NTAG 21x card is already bound to another active member — revoke it first',
+            'This RFID card is already bound to another active member — revoke it first',
             'CARD_ALREADY_BOUND',
           );
         }
 
         const cfg = await configProvider.getConfig();
+        const phase = String(body.phase ?? '').trim().toLowerCase();
+
+        // ── MIFARE Classic 1K (Sector 1, Block 4 — 16-byte cryptographic token) ──
+        if (chipType === 'MIFARE_CLASSIC_1K') {
+          const keyId =
+            phase === 'commit' && body.key_id?.trim()
+              ? body.key_id.trim()
+              : `k-${nowFn().toISOString().slice(0, 10)}-${uuidFn().slice(0, 6)}`;
+          const expectedTokenHex = deriveMifareBlock4TokenHex(
+            cfg.hmacMasterKey,
+            cardUid,
+            keyId,
+            memberId,
+          );
+          const mifareWritePlan = {
+            chipType: 'MIFARE_CLASSIC_1K' as const,
+            expectedUid: cardUid,
+            sector: 1 as const,
+            block: 4 as const,
+            tokenHex: expectedTokenHex,
+          };
+
+          // Safe 2-phase provisioning: return server token to write & verify read-back BEFORE binding in DynamoDB!
+          if (phase === 'prepare') {
+            return ok({
+              card_uid: cardUid,
+              member_id: memberId,
+              chip_type: chipType,
+              status: 'PENDING_WRITE',
+              key_id: keyId,
+              block4_token_hex: expectedTokenHex,
+              mifare_write_plan: mifareWritePlan,
+            });
+          }
+
+          if (body.block4_token_hex?.trim()) {
+            const presented = body.block4_token_hex.replace(/[:\s-]/g, '').toUpperCase();
+            if (!safeEqualStrings(expectedTokenHex, presented)) {
+              return badRequest(
+                'Verified Block 4 token does not match server-issued token for this card UID',
+                'TOKEN_MISMATCH',
+              );
+            }
+          }
+
+          const nowIso = nowFn().toISOString();
+          const cardItem: CardMetaItem = {
+            ...Keys.cardMeta(cardUid),
+            entity_type: 'CARD_META',
+            card_uid: cardUid,
+            member_id: memberId,
+            chip_type: 'MIFARE_CLASSIC_1K',
+            status: 'ACTIVE',
+            key_id: keyId,
+            block4_token_hash: sha256Hex(expectedTokenHex),
+            last_ctr: existingCard?.last_ctr ?? 0,
+            label: body.label?.trim() || 'MIFARE Classic 1K Member Card',
+            provisioned_at: nowIso,
+            GSI1PK: Keys.memberCardsGsi(memberId),
+            GSI1SK: `CARD#${cardUid}`,
+          };
+
+          await store.putItem(cardItem as unknown as Record<string, unknown>);
+
+          return created({
+            card_uid: cardUid,
+            member_id: memberId,
+            chip_type: 'MIFARE_CLASSIC_1K',
+            status: 'ACTIVE',
+            key_id: keyId,
+            block4_token_hex: expectedTokenHex,
+            mifare_write_plan: mifareWritePlan,
+          });
+        }
+
+        // ── NTAG 213 / 215 / 216 (7-byte UID + NDEF ASCII mirror + PWD/PACK) ──
+        let originalitySigHex: string | undefined;
+        try {
+          originalitySigHex = validateOriginalitySignatureHex(body.originality_sig_hex);
+        } catch (err) {
+          return badRequest(err instanceof Error ? err.message : 'Invalid originality_sig_hex');
+        }
+
+        const ntagChip = chipType as Ntag21xChipType;
         const keyId = `k-${nowFn().toISOString().slice(0, 10)}-v1`;
         const cardToken = deriveCardToken(cfg.hmacMasterKey, cardUid, keyId, memberId);
         const { pwdHex, packHex } = deriveCardPassword(cfg.hmacMasterKey, cardUid);
 
         const writePlan = buildNtag21xWritePlan({
-          chipType,
+          chipType: ntagChip,
           tapBaseUrl: cfg.tapBaseUrl,
           cardToken,
           pwdHex,
@@ -231,13 +324,13 @@ export function createCardAdminHandler(deps: CardAdminDeps = {}) {
           entity_type: 'CARD_META',
           card_uid: cardUid,
           member_id: memberId,
-          chip_type: chipType,
+          chip_type: ntagChip,
           status: 'ACTIVE',
           key_id: keyId,
           // Preserve monotonic counter if re-provisioning an existing physical card!
           last_ctr: existingCard?.last_ctr ?? 0,
           originality_sig_hex: originalitySigHex ?? existingCard?.originality_sig_hex,
-          label: body.label?.trim() || `${chipType} Member Card`,
+          label: body.label?.trim() || `${ntagChip} Member Card`,
           provisioned_at: nowIso,
           GSI1PK: Keys.memberCardsGsi(memberId),
           GSI1SK: `CARD#${cardUid}`,
@@ -248,7 +341,7 @@ export function createCardAdminHandler(deps: CardAdminDeps = {}) {
         return created({
           card_uid: cardUid,
           member_id: memberId,
-          chip_type: chipType,
+          chip_type: ntagChip,
           status: 'ACTIVE',
           key_id: keyId,
           write_plan: writePlan,

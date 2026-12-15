@@ -17,31 +17,57 @@ import {
   cancelNfcOperation,
   clearMembersRuntimeConfig,
   detectNfcCapabilities,
+  getPn532PortOverride,
+  getPn532ReaderStatus,
+  isDesktopTauriRuntime,
   isMembersProgramEnabled,
   loadMembersProgramConfig,
+  provisionMifareCardBlock4,
+  readMemberCard,
   readNtag21xCard,
+  registerTauriInvoke,
   saveMembersRuntimeConfig,
+  setPn532PortOverride,
   writeNtag21xCard,
   type ManualBridgeInstruction,
+  type MemberCardChipType,
   type MembersBridgeMode,
   type MembersCloudProvider,
+  type Pn532ReaderStatus,
   type PosStaffIdentity,
   type SmeazyPosTransport,
 } from '@members-program/index';
 import { authApi, posApi } from './api';
 import { useAuthStore } from '../hooks/useAuth';
 
+// Wire Tauri 2 invoke dynamically so desktop PN532 commands work cleanly without breaking browser builds.
+if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+  import('@tauri-apps/api/core')
+    .then((mod) => {
+      if (typeof mod.invoke === 'function') {
+        registerTauriInvoke((cmd, args) => mod.invoke(cmd, args));
+      }
+    })
+    .catch(() => {});
+}
+
 export {
   cancelNfcOperation,
   clearMembersRuntimeConfig,
   detectNfcCapabilities,
+  getPn532PortOverride,
+  getPn532ReaderStatus,
+  isDesktopTauriRuntime,
   isMembersProgramEnabled,
   loadMembersProgramConfig,
+  provisionMifareCardBlock4,
+  readMemberCard,
   readNtag21xCard,
   saveMembersRuntimeConfig,
+  setPn532PortOverride,
   writeNtag21xCard,
 };
-export type { MembersBridgeMode, MembersCloudProvider };
+export type { MemberCardChipType, MembersBridgeMode, MembersCloudProvider, Pn532ReaderStatus };
 
 const WAITSTAFF_SESSION_KEY = 'smeazy_pos_members_waitstaff_jwt';
 

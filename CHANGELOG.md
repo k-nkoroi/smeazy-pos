@@ -4,6 +4,27 @@ All notable changes to SMEazy POS are documented in this file.
 
 ---
 
+## v3.3.2
+
+### Company Details & Logo Editor in Settings
+- **Editable Onboarding Company Profile (`crates/smeazy-iam`, `frontend/src/pages/SettingsPage.tsx`):** Added `GET /auth/business` and expanded `PUT /auth/business` to update **Business Name**, **Registration Number**, and **Company Logo** (upload PNG/JPG/WebP under 500 KB or clear back to default) with full `business.update` audit logging. Saving updates `useDeviceStore` live across the Sidebar, thermal receipts, login screen, and paired terminals.
+
+### USB-Serial PN532 Reader (CH340) + MIFARE Classic 1K (M1) Cards + 1FA Checkout
+- **Auto-Detecting PN532 USB-Serial Driver (`src-tauri/src/pn532_serial.rs`, `tools/card-provisioner/src/pn532Serial.ts`):**
+  - Automatically discovers CH340 USB-to-Serial PN532 readers (`VID: 0x1A86`, `PID: 0x7523`, `115200` baud) with optional manual COM port override (e.g. `COM5`) in **Settings** and **Members → RFID Card Provisioner**, compiled strictly under `#[cfg(desktop)]` so Android builds stay completely unaffected.
+  - Full PN532 HSU framing (`55 55` + 12×`00` wakeup, `SAMConfiguration 0x14 01 14 01`, bounded `RFConfiguration` passive retries, `InListPassiveTarget 0x4A 01 00`, ACK `00 00 FF 00 FF 00` stripping, and response checksum verification).
+  - Exposed Tauri commands `pn532_get_reader_status`, `pn532_read_member_card`, `pn532_provision_member_card`, and `pn532_cancel_operation`.
+- **Resilient MIFARE Classic 1K (M1) Sector 1, Block 4 Storage & Safety Guardrails:**
+  - Stores a server-generated 16-byte cryptographic HMAC-SHA256 member token in **Sector 1, Block 4** (`0x30` read / `0xA0` write + immediate byte-for-byte read-back verification before binding in cloud DB).
+  - Hard-blocks writes to Block 0 (manufacturer UID) and all Sector Trailer blocks (`3, 7, 11, ...`) so cards can never be bricked.
+  - Automatically tries Key A (`0x60`) & Key B (`0x61`) across `[FF FF FF FF FF FF, D3 F7 D3 F7 D3 F7]` and re-selects the card (`InListPassiveTarget`) whenever auth error `0x14` places the card into `HALT`.
+  - Extensible card family abstraction (`MIFARE_CLASSIC_1K` 4-byte UID / SAK `0x08`/`0x18` alongside `NTAG213`/`215`/`216` 7-byte UID / SAK `0x00`) across both **Supabase Project 2 (`supabase-members/`)** and **AWS Serverless (`infra/members-program/`)**.
+- **Streamlined 1FA Card-Only Checkout & Insufficient Points Protection (`MemberPointsModal.tsx`, `posQuote.ts`, `posRedeem.ts`, `router.ts`):**
+  - Removed the mandatory 4-digit Member PIN prompt by default (`REQUIRE_MEMBER_PIN=false`), keeping `pin_hash` and optional 2FA cleanly toggleable for future phases without rewriting the schema.
+  - Card tap now authenticates the card and previews Member Name, live balance, discounted total, and required points: sufficient balances auto-charge atomically under `member_points` tender, while insufficient balances block charging completely and display exact current balance, required points, and shortfall with a quick **Switch Payment Method (Cash / M-Pesa)** option.
+
+---
+
 ## v3.3.1
 
 ### Zero-CORS Members Cloud Proxy & POS Approval Workflow for Website Signups

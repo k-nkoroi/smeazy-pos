@@ -6,7 +6,11 @@
  * redemptions, Member Portal self-service, and Smartphone NFC card provisioning.
  */
 
-import type { Ntag21xChipType, Ntag21xWritePlan } from './ntag21x.ts';
+import type {
+  MemberCardChipType,
+  MifareBlock4WritePlan,
+  Ntag21xWritePlan,
+} from './ntag21x.ts';
 
 export interface ActiveOrderLineItem {
   sku: string;
@@ -87,6 +91,12 @@ export interface PosQuoteRequest {
   pos_order_id: string;
   regular_total_kes: number;
   line_items?: PosQuoteLineItem[];
+  /** Optional tapped card credentials to authenticate & preview member balance/shortfall before redemption. */
+  card_uid?: string;
+  block4_token_hex?: string;
+  nfc_tap_payload?: string;
+  hardware_uid?: string;
+  hardware_ctr?: number;
 }
 
 export interface PosQuoteResponse {
@@ -94,27 +104,43 @@ export interface PosQuoteResponse {
   member_total_kes: number;
   points_required: number;
   discount_applied_kes: number;
+  /** False in 1FA card-only mode (default); true only if server enables REQUIRE_MEMBER_PIN=true. */
+  require_member_pin?: boolean;
   pin_required_above_points?: number;
   expires_at?: string;
+  /** Populated when card credentials were supplied with the quote request. */
+  member_id?: string;
+  member_name?: string;
+  member_phone?: string;
+  member_points_balance?: number;
+  sufficient_points?: boolean;
+  points_shortfall?: number;
+  card_uid?: string;
+  chip_type?: MemberCardChipType;
 }
 
-/** POST /v1/pos/redeem (Auth: Waitstaff Cognito JWT) */
+/** POST /v1/pos/redeem (Auth: Waitstaff / POS Staff Bridge) */
 export interface PosRedeemRequest {
   quote_id: string;
   pos_order_id: string;
   idempotency_key: string;
   /**
-   * NTAG 21x tap payload (NDEF hardware-mirrored URI `?m=<uid>x<ctr>&t=<token>`,
-   * compact `UID:CTR:TOKEN`, or JSON `{ uid, ctr, card_token }`).
+   * Member card tap payload:
+   * - MIFARE Classic 1K: `M1:<8-HEX-UID>:<32-HEX-BLOCK4-TOKEN>` (or explicit `card_uid` + `block4_token_hex`)
+   * - NTAG 21x: NDEF URI `?m=<uid>x<ctr>&t=<token>`, compact `UID:CTR:TOKEN`, or JSON
    */
   nfc_tap_payload?: string;
   /** Backward-compatible alias accepted identically to `nfc_tap_payload`. */
   nfc_sun_payload?: string;
-  /** Optional hardware UID reported by smartphone NfcA / Web NFC serialNumber for cross-check. */
+  /** MIFARE Classic 1K 4-byte UID (optional explicit field alongside `block4_token_hex`). */
+  card_uid?: string;
+  /** MIFARE Classic 1K 16-byte Sector 1, Block 4 cryptographic token (32 hex chars). */
+  block4_token_hex?: string;
+  /** Optional hardware UID reported by PN532 / smartphone NfcA / Web NFC for cross-check. */
   hardware_uid?: string;
-  /** Optional 24-bit hardware counter read via READ_CNT (0x39 0x02) on native Android. */
+  /** Optional 24-bit hardware counter read via READ_CNT (0x39 0x02) on NTAG 21x. */
   hardware_ctr?: number;
-  /** Optional 4-6 digit Member PIN required when points_required > PIN_THRESHOLD. */
+  /** Optional 4-6 digit Member PIN (only checked when server sets REQUIRE_MEMBER_PIN=true). */
   member_pin?: string;
 }
 
@@ -128,10 +154,10 @@ export interface PosRedeemResponse {
   discount_applied_kes?: number;
 }
 
-/** Bound NTAG 21x RFID card summary (never exposes HMAC secrets or PWD). */
+/** Bound Member RFID card summary (MIFARE Classic 1K or NTAG 21x — never exposes secrets). */
 export interface MemberCardSummary {
   card_uid: string;
-  chip_type: Ntag21xChipType;
+  chip_type: MemberCardChipType;
   status: 'ACTIVE' | 'REVOKED';
   last_ctr: number;
   provisioned_at: string;
@@ -206,26 +232,42 @@ export interface RegisterMemberResponse {
   points_balance: number;
 }
 
-/** POST /v1/cards/provision (Auth: Waitstaff Cognito JWT) */
+/** POST /v1/cards/provision (also aliased at /v1/admin/cards/provision) */
 export interface ProvisionCardRequest {
   member_id: string;
   card_uid: string;
-  chip_type: Ntag21xChipType;
-  /** Optional 32-byte NXP ECC Originality Signature read via READ_SIG (0x3C 0x00). */
+  chip_type: MemberCardChipType;
+  /**
+   * Optional safe 2-phase M1 commit:
+   * - `'prepare'`: derives 16-byte server Block 4 token WITHOUT binding in DB yet
+   * - `'commit'`: binds UID + verified Block 4 token after physical read-back succeeds
+   */
+  phase?: 'prepare' | 'commit';
+  /** Key ID returned by `phase: 'prepare'` (passed back on `phase: 'commit'`). */
+  key_id?: string;
+  /** Verified 16-byte Block 4 token hex read back from MIFARE Classic 1K card. */
+  block4_token_hex?: string;
+  /** True after desktop PN532 read-back confirmed Block 4 matches byte-for-byte. */
+  verified_readback?: boolean;
+  /** Optional 32-byte NXP ECC Originality Signature read via READ_SIG (0x3C 0x00) on NTAG 21x. */
   originality_sig_hex?: string;
   label?: string;
-  /** Set true ONLY if permanently locking CFG0/ACCESS on the chip (irreversible). */
+  /** Set true ONLY if permanently locking CFG0/ACCESS on NTAG 21x (irreversible). */
   lock_config_permanently?: boolean;
 }
 
 export interface ProvisionCardResponse {
   card_uid: string;
   member_id: string;
-  chip_type: Ntag21xChipType;
-  status: 'ACTIVE';
+  chip_type: MemberCardChipType;
+  status: 'ACTIVE' | 'PENDING_WRITE';
   key_id: string;
-  /** Complete NTAG 21x hardware write plan ready for smartphone NfcA or ACR122U writer. */
-  write_plan: Ntag21xWritePlan;
+  /** 16-byte cryptographic member token (32 uppercase hex chars) for MIFARE Classic 1K Block 4. */
+  block4_token_hex?: string;
+  /** MIFARE Classic 1K Sector 1, Block 4 write plan for USB-Serial PN532 writer. */
+  mifare_write_plan?: MifareBlock4WritePlan;
+  /** Complete NTAG 21x hardware write plan (present for NTAG213/215/216 cards). */
+  write_plan?: Ntag21xWritePlan;
 }
 
 /** POST /v1/cards/revoke (Auth: Waitstaff Cognito JWT) */

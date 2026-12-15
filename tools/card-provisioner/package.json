@@ -1,13 +1,14 @@
 {
   "name": "@smeazy/card-provisioner",
-  "version": "3.2.0",
+  "version": "3.3.2",
   "private": true,
   "type": "module",
-  "description": "Optional desktop ACS ACR122U PC/SC utility for NTAG 213/215/216 member cards (primary provisioning runs directly on NFC Android smartphones inside SMEazy POS).",
+  "description": "Desktop USB-Serial PN532 (CH340, 115200 baud, MIFARE Classic 1K Block 4) & optional ACR122U (NTAG 21x) CLI companion.",
   "scripts": {
     "build": "tsc --noEmit",
     "test": "node --experimental-strip-types --test test/**/*.test.ts",
-    "provision:simulate": "node --experimental-strip-types src/cli.ts --simulate"
+    "provision:simulate": "node --experimental-strip-types src/cli.ts --simulate-m1",
+    "provision:simulate:ntag": "node --experimental-strip-types src/cli.ts --simulate-ntag"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

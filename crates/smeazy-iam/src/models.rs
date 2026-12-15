@@ -13,7 +13,8 @@ pub struct TenantRow { pub id: String, pub slug: String, pub name: String, pub p
 #[derive(Debug, sqlx::FromRow)]
 pub struct BusinessRow {
     pub id: String, pub tenant_id: String, pub primary_user_id: String,
-    pub name: String, pub industry_package: String, pub logo_url: Option<String>,
+    pub name: String, pub registration_no: Option<String>,
+    pub industry_package: String, pub logo_url: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -70,7 +71,10 @@ pub struct UpdateProfileRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateBusinessRequest {
-    pub name: Option<String>, pub logo_url: Option<String>,
+    pub name: Option<String>,
+    pub registration_no: Option<String>,
+    pub logo_url: Option<String>,
+    pub clear_logo: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -114,7 +118,13 @@ pub struct UserPublic {
 pub struct TenantPublic { pub id: String, pub slug: String, pub name: String, pub plan_tier: String }
 
 #[derive(Debug, Serialize, Clone)]
-pub struct BusinessPublic { pub id: String, pub name: String, pub industry_package: String, pub logo_url: Option<String> }
+pub struct BusinessPublic {
+    pub id: String,
+    pub name: String,
+    pub registration_no: Option<String>,
+    pub industry_package: String,
+    pub logo_url: Option<String>,
+}
 
 // ── Registers ─────────────────────────────────────────────────────────────────
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]

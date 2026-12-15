@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Smartphone,
+  Usb,
   UserPlus,
   Users,
   XCircle,
@@ -27,17 +28,24 @@ import {
   createMembersApiClient,
   detectNfcCapabilities,
   getLoggedInPosStaffIdentity,
+  getPn532PortOverride,
+  getPn532ReaderStatus,
   getWaitstaffAwsSession,
   hasAutoPosStaffAuth,
   hasMembersCloudAuth,
   hydrateMembersConfigFromServer,
+  isDesktopTauriRuntime,
   loadMembersProgramConfig,
-  readNtag21xCard,
+  provisionMifareCardBlock4,
+  readMemberCard,
   saveMembersRuntimeConfig,
+  setPn532PortOverride,
   signInWaitstaffAws,
   writeNtag21xCard,
+  type MemberCardChipType,
   type MembersBridgeMode,
   type MembersCloudProvider,
+  type Pn532ReaderStatus,
 } from '../lib/membersBridge';
 import { authApi } from '../lib/api';
 import type {
@@ -47,13 +55,15 @@ import type {
   MembersProgramSettingsDto,
   NfcCardReadEvent,
   NfcCardWriteResult,
-  Ntag21xChipType,
 } from '@members-program/index';
 
 type TabId = 'members' | 'cards' | 'discounts' | 'setup';
 
 export default function MembersProgramPage() {
-  const nfcCaps = useMemo(() => detectNfcCapabilities(), []);
+  const [pn532Status, setPn532Status] = useState<Pn532ReaderStatus | null>(null);
+  const [pn532PortInput, setPn532PortInput] = useState<string>(() => getPn532PortOverride() ?? '');
+  const [checkingReader, setCheckingReader] = useState(false);
+  const nfcCaps = useMemo(() => detectNfcCapabilities(pn532Status), [pn532Status]);
   const [cfg, setCfg] = useState(() => loadMembersProgramConfig());
   const [awsSession, setAwsSession] = useState(() => getWaitstaffAwsSession());
   const [activeTab, setActiveTab] = useState<TabId>(() =>
@@ -99,21 +109,40 @@ export default function MembersProgramPage() {
   const [resetPinValue, setResetPinValue] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // NFC Card Provisioning state
+  // NFC / RFID Card Provisioning state (defaults to MIFARE Classic 1K on desktop USB PN532, NTAG215 on mobile)
   const [scannedCard, setScannedCard] = useState<NfcCardReadEvent | null>(null);
   const [manualUid, setManualUid] = useState('');
-  const [chipType, setChipType] = useState<Ntag21xChipType>('NTAG215');
+  const [chipType, setChipType] = useState<MemberCardChipType>(() =>
+    isDesktopTauriRuntime() ? 'MIFARE_CLASSIC_1K' : 'NTAG215',
+  );
   const [cardLabel, setCardLabel] = useState('Club Member Card');
   const [nfcBusy, setNfcBusy] = useState<'idle' | 'reading' | 'writing'>('idle');
   const [lastWrite, setLastWrite] = useState<NfcCardWriteResult | null>(null);
   const [testRead, setTestRead] = useState<NfcCardReadEvent | null>(null);
 
-  // Discount & Points Program Config
+  // Discount, Points & Optional 2FA Program Config
   const [rules, setRules] = useState<MembersProgramSettingsDto | null>(null);
   const [discountPctInput, setDiscountPctInput] = useState('10');
   const [pointsRateInput, setPointsRateInput] = useState('1');
+  const [requirePinInput, setRequirePinInput] = useState(false);
   const [skuOverridesJson, setSkuOverridesJson] = useState('{}');
   const [savingRules, setSavingRules] = useState(false);
+
+  const refreshPn532Reader = useCallback(async (override?: string | null) => {
+    if (!isDesktopTauriRuntime()) return;
+    setCheckingReader(true);
+    try {
+      const st = await getPn532ReaderStatus(override);
+      setPn532Status(st);
+    } finally {
+      setCheckingReader(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshPn532Reader();
+    return () => cancelNfcOperation();
+  }, [refreshPn532Reader]);
 
   const loadDirectory = useCallback(async (query?: string) => {
     if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
@@ -151,6 +180,7 @@ export default function MembersProgramPage() {
       setRules(data);
       setDiscountPctInput(String(data.default_discount_pct));
       setPointsRateInput(String(data.kes_to_points_rate));
+      setRequirePinInput(Boolean(data.require_pin_always));
       setSkuOverridesJson(JSON.stringify(data.sku_overrides ?? {}, null, 2));
     } catch {
       // Optional on legacy AWS stacks without /v1/members/config
@@ -320,8 +350,9 @@ export default function MembersProgramPage() {
 
   async function handleRegisterMember(e: React.FormEvent) {
     e.preventDefault();
-    if (!/^\d{4}$/.test(regPin.trim())) {
-      toast.error('Member must choose a 4-digit numeric 2FA PIN for card transactions');
+    const cleanPin = regPin.trim();
+    if (cleanPin && !/^\d{4}$/.test(cleanPin)) {
+      toast.error('Optional PIN must be exactly 4 digits (or leave blank for 1FA card-only mode)');
       return;
     }
     setBusy(true);
@@ -330,13 +361,13 @@ export default function MembersProgramPage() {
       const created = await client.registerMember({
         name: regName.trim(),
         phone: regPhone.trim(),
-        initial_pin: regPin.trim(),
+        initial_pin: cleanPin || undefined,
       });
       const loaded = await client.lookupMemberByPhone(created.phone);
       setRegName('');
       setRegPhone('2547');
       setRegPin('');
-      toast.success(`Enrolled ${created.name} — ready to provision NTAG 21x card`);
+      toast.success(`Enrolled ${created.name} — ready to provision RFID card`);
       await loadDirectory(searchQuery);
       await selectMember(loaded);
     } catch (err: any) {
@@ -373,13 +404,15 @@ export default function MembersProgramPage() {
     setNfcBusy('reading');
     setLastWrite(null);
     try {
-      const ev = await readNtag21xCard({ timeoutMs: 30_000 });
+      const ev = await readMemberCard({ timeoutMs: 25_000 });
       setScannedCard(ev);
       setManualUid(ev.uid);
       if (ev.chipType) setChipType(ev.chipType);
-      toast.success(`Detected ${ev.chipType || 'NTAG 21x'} card · UID ${ev.uid}`);
+      toast.success(
+        `Detected ${ev.chipType || 'RFID'} card · UID ${ev.uid}${ev.authKeyUsed ? ` (${ev.authKeyUsed})` : ''}`,
+      );
     } catch (err: any) {
-      toast.error(err?.message || 'Could not read NTAG 21x card');
+      toast.error(err?.message || 'Could not read RFID card');
     } finally {
       setNfcBusy('idle');
     }
@@ -390,6 +423,120 @@ export default function MembersProgramPage() {
       toast.error('Select a registered member first');
       return;
     }
+
+    const client = createMembersApiClient();
+
+    // ── MIFARE Classic 1K (USB-Serial PN532): Safe Write + Read-Back Verify BEFORE Cloud Binding! ──
+    if (chipType === 'MIFARE_CLASSIC_1K') {
+      if (nfcCaps.driver === 'pn532-serial' && nfcCaps.enabled) {
+        try {
+          // Step A: If staff hasn't tapped a card yet, read its 4-byte UID directly from PN532 now!
+          let uid = (scannedCard?.uid || manualUid).trim();
+          if (!uid) {
+            setNfcBusy('reading');
+            toast('Place the MIFARE Classic 1K card flat on the USB PN532 reader…');
+            const tapped = await readMemberCard({ timeoutMs: 25_000 });
+            if (tapped.chipType !== 'MIFARE_CLASSIC_1K') {
+              throw new Error(`Tapped card ${tapped.uid} is ${tapped.chipType}; select matching card type or tap an M1 card`);
+            }
+            setScannedCard(tapped);
+            setManualUid(tapped.uid);
+            uid = tapped.uid;
+          }
+
+          // Step B: Request 16-byte server-generated cryptographic Block 4 token WITHOUT binding DB yet
+          setNfcBusy('idle');
+          setBusy(true);
+          const prepared = await client.provisionCard({
+            member_id: selectedMember.member_id,
+            card_uid: uid,
+            chip_type: 'MIFARE_CLASSIC_1K',
+            phase: 'prepare',
+            label: cardLabel.trim() || 'MIFARE Classic 1K Member Card',
+          });
+          if (!prepared.mifare_write_plan || !prepared.block4_token_hex) {
+            throw new Error('Server did not return a MIFARE Classic Block 4 token — deploy latest members-api Edge Function');
+          }
+
+          // Step C: Write 16-byte token to Sector 1, Block 4 via USB PN532 and verify read-back!
+          setBusy(false);
+          setNfcBusy('writing');
+          toast('Keep M1 card flat on USB reader — writing Sector 1, Block 4 & verifying…');
+          const writeRes = await provisionMifareCardBlock4(prepared.mifare_write_plan, {
+            timeoutMs: 30_000,
+          });
+          if (!writeRes.verified) {
+            throw new Error('Block 4 read-back verification did not complete');
+          }
+
+          // Step D: Commit UID + verified Block 4 token to cloud database!
+          setNfcBusy('idle');
+          setBusy(true);
+          await client.provisionCard({
+            member_id: selectedMember.member_id,
+            card_uid: writeRes.uid,
+            chip_type: 'MIFARE_CLASSIC_1K',
+            phase: 'commit',
+            key_id: prepared.key_id,
+            block4_token_hex: writeRes.block4TokenHex,
+            verified_readback: true,
+            label: cardLabel.trim() || 'MIFARE Classic 1K Member Card',
+          });
+
+          setLastWrite(writeRes);
+          toast.success(
+            `Card ${writeRes.uid} written (Block 4 verified) & bound to ${selectedMember.name}!`,
+          );
+          const fresh = await client.lookupMemberByPhone(selectedMember.phone);
+          setSelectedMember(fresh);
+          await loadDirectory(searchQuery);
+        } catch (err: any) {
+          toast.error(err?.message || 'MIFARE Classic card provisioning failed');
+        } finally {
+          setBusy(false);
+          setNfcBusy('idle');
+        }
+        return;
+      }
+
+      // Desktop without USB reader connected -> allow manual UID binding only if entered explicitly
+      const uid = (scannedCard?.uid || manualUid).trim();
+      if (!uid) {
+        toast.error('Connect your USB PN532 reader (CH340) or enter a 4-byte card UID first');
+        return;
+      }
+      setBusy(true);
+      try {
+        const provisioned = await client.provisionCard({
+          member_id: selectedMember.member_id,
+          card_uid: uid,
+          chip_type: 'MIFARE_CLASSIC_1K',
+          label: cardLabel.trim() || 'MIFARE Classic 1K Member Card',
+        });
+        setLastWrite({
+          driver: 'manual',
+          ok: true,
+          uid: provisioned.card_uid,
+          chipType: 'MIFARE_CLASSIC_1K',
+          blockWritten: 4,
+          block4TokenHex: provisioned.block4_token_hex,
+          hardwareMirrorLocked: false,
+          message:
+            'Card bound in cloud database. Connect your USB PN532 reader to write the 16-byte Block 4 token onto the physical card.',
+        });
+        toast.success('M1 card bound in cloud (connect USB PN532 to write Block 4 onto physical card)');
+        const fresh = await client.lookupMemberByPhone(selectedMember.phone);
+        setSelectedMember(fresh);
+        await loadDirectory(searchQuery);
+      } catch (err: any) {
+        toast.error(err?.message || 'Card provisioning failed');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    // ── NTAG 213 / 215 / 216 (Android Smartphone NFC / Web NFC) ──
     const uid = (scannedCard?.uid || manualUid).trim();
     if (!uid) {
       toast.error('Tap an NTAG 21x card (or enter UID) first');
@@ -398,7 +545,6 @@ export default function MembersProgramPage() {
 
     setBusy(true);
     try {
-      const client = createMembersApiClient();
       const provisioned = await client.provisionCard({
         member_id: selectedMember.member_id,
         card_uid: uid,
@@ -407,10 +553,14 @@ export default function MembersProgramPage() {
         label: cardLabel.trim() || `${chipType} Member Card`,
       });
 
-      if (nfcCaps.supported && nfcCaps.enabled) {
+      if (
+        (nfcCaps.driver === 'android-tauri' || nfcCaps.driver === 'web-nfc') &&
+        nfcCaps.enabled &&
+        provisioned.write_plan
+      ) {
         setBusy(false);
         setNfcBusy('writing');
-        toast('Hold the NTAG 21x card flat against the back of this device to write…', { icon: '📱' });
+        toast('Hold the NTAG 21x card flat against the back of this device to write…');
         const writeRes = await writeNtag21xCard(provisioned.write_plan, { timeoutMs: 45_000 });
         setLastWrite(writeRes);
         toast.success(writeRes.message);
@@ -420,11 +570,11 @@ export default function MembersProgramPage() {
           ok: true,
           uid: provisioned.card_uid,
           chipType: provisioned.chip_type,
-          verifiedUri: provisioned.write_plan.ndefUri,
+          verifiedUri: provisioned.write_plan?.ndefUri ?? null,
           hardwareMirrorLocked: false,
-          message: 'Card bound in cloud database. Open SMEazy POS on an NFC Android smartphone to write the card.',
+          message: 'Card bound in cloud database. Open SMEazy POS on an NFC Android smartphone to write the NTAG 21x card.',
         });
-        toast.success('Card bound in database (use an NFC Android terminal to write physical card)');
+        toast.success('Card bound in database (use an NFC Android terminal to write physical NTAG 21x card)');
       }
 
       const fresh = await client.lookupMemberByPhone(selectedMember.phone);
@@ -441,11 +591,21 @@ export default function MembersProgramPage() {
   async function handleTestReadCard() {
     setNfcBusy('reading');
     try {
-      const ev = await readNtag21xCard({ timeoutMs: 30_000 });
+      const ev = await readMemberCard({ timeoutMs: 25_000 });
       setTestRead(ev);
-      toast.success(`Read UID ${ev.uid}${ev.hardwareCounter != null ? ` · Ctr #${ev.hardwareCounter}` : ''}`);
+      toast.success(
+        `Read ${ev.chipType || 'RFID'} UID ${ev.uid}${
+          ev.chipType === 'MIFARE_CLASSIC_1K'
+            ? ev.isBlank
+              ? ' · Blank Block 4'
+              : ' · Block 4 Token OK'
+            : ev.hardwareCounter != null
+              ? ` · Ctr #${ev.hardwareCounter}`
+              : ''
+        }`,
+      );
     } catch (err: any) {
-      toast.error(err?.message || 'NFC read failed');
+      toast.error(err?.message || 'RFID read failed');
     } finally {
       setNfcBusy('idle');
     }
@@ -478,10 +638,16 @@ export default function MembersProgramPage() {
       const updated = await client.updateProgramConfig({
         default_discount_pct: Number(discountPctInput),
         kes_to_points_rate: Number(pointsRateInput),
+        require_member_pin: requirePinInput,
         sku_overrides: parsedOverrides,
       });
       setRules(updated);
-      toast.success(`Saved Member rules (${updated.default_discount_pct}% discount, 1 KES = ${updated.kes_to_points_rate} pt)`);
+      setRequirePinInput(Boolean(updated.require_pin_always));
+      toast.success(
+        `Saved Member rules (${updated.default_discount_pct}% discount, ${
+          updated.require_pin_always ? '2FA PIN On' : '1FA Card-Only'
+        })`,
+      );
     } catch (err: any) {
       toast.error(err?.message || 'Could not save discount rules');
     } finally {
@@ -491,8 +657,8 @@ export default function MembersProgramPage() {
 
   const tabs: Array<{ id: TabId; label: string; icon: any }> = [
     { id: 'members', label: 'Members Directory', icon: Users },
-    { id: 'cards', label: 'NFC Card Provisioner', icon: CreditCard },
-    { id: 'discounts', label: 'Discounts & 2FA', icon: Percent },
+    { id: 'cards', label: 'RFID Card Provisioner', icon: CreditCard },
+    { id: 'discounts', label: 'Discounts & Security', icon: Percent },
     { id: 'setup', label: 'Cloud Setup', icon: Cloud },
   ];
 
@@ -530,13 +696,33 @@ export default function MembersProgramPage() {
                   : 'bg-slate-800 text-slate-300 border border-slate-700'
               }`}
             >
-              <Smartphone className="w-3.5 h-3.5" />
-              {nfcCaps.driver === 'android-tauri'
-                ? 'Android NFC Ready (Read + Write/Lock)'
-                : nfcCaps.driver === 'web-nfc'
-                  ? 'Web NFC Ready'
-                  : 'Desktop Terminal (No NFC Antenna)'}
+              {nfcCaps.driver === 'pn532-serial' ? (
+                <Usb className="w-3.5 h-3.5" />
+              ) : (
+                <Smartphone className="w-3.5 h-3.5" />
+              )}
+              {nfcCaps.driver === 'pn532-serial'
+                ? nfcCaps.enabled
+                  ? `PN532 USB Ready (${nfcCaps.port})`
+                  : 'USB PN532 Not Detected'
+                : nfcCaps.driver === 'android-tauri'
+                  ? 'Android NFC Ready (Read + Write/Lock)'
+                  : nfcCaps.driver === 'web-nfc'
+                    ? 'Web NFC Ready'
+                    : 'Desktop Terminal (No RFID Reader)'}
             </span>
+            {isDesktopTauriRuntime() && (
+              <button
+                type="button"
+                onClick={() => refreshPn532Reader()}
+                disabled={checkingReader}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs inline-flex items-center gap-1"
+                title="Re-scan USB-Serial ports for PN532 (CH340)"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingReader ? 'animate-spin' : ''}`} />
+                Detect USB
+              </button>
+            )}
             {awsSession && (
               <button
                 type="button"
@@ -554,13 +740,19 @@ export default function MembersProgramPage() {
           </div>
         </div>
 
-        {/* Mandatory 2FA Security Banner */}
+        {/* Card Security Mode Banner */}
         <div className="p-3.5 rounded-xl bg-indigo-950/50 border border-indigo-700/40 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-200">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-indigo-400 shrink-0" />
-            <span>
-              <strong>2-Factor Card Security Active:</strong> Waitstaff tap the Member&apos;s NTAG 21x card on the open order tab, and the Member enters their <strong>4-digit PIN</strong> on the POS terminal to authorize every bill settlement.
-            </span>
+            {rules?.require_pin_always ? (
+              <span>
+                <strong>2-Factor Card Security Active:</strong> Staff tap the Member&apos;s RFID card and the Member enters their <strong>4-digit PIN</strong> to settle bills.
+              </span>
+            ) : (
+              <span>
+                <strong>1FA Tap-to-Pay Active (MIFARE Classic 1K &amp; NTAG 21x):</strong> Cashiers tap the Member&apos;s card on the USB PN532 reader (or Android NFC) to verify balance and settle bills instantly with no PIN prompt.
+              </span>
+            )}
           </div>
           {rules && (
             <span className="font-mono font-bold text-emerald-300">
@@ -875,13 +1067,13 @@ export default function MembersProgramPage() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left: Directory + Enroll */}
             <div className="lg:col-span-7 space-y-5">
-              {/* Enroll New Member with Mandatory 4-Digit 2FA PIN */}
+              {/* Enroll New Member (Optional 4-Digit PIN for future 2FA) */}
               <form
                 onSubmit={handleRegisterMember}
                 className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3"
               >
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <UserPlus className="w-4 h-4 text-emerald-400" /> Enroll New Member (Mandatory 4-Digit 2FA PIN)
+                  <UserPlus className="w-4 h-4 text-emerald-400" /> Enroll New Member
                 </h2>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <input
@@ -903,12 +1095,11 @@ export default function MembersProgramPage() {
                   <input
                     type="password"
                     inputMode="numeric"
-                    required
                     pattern="\d{4}"
                     maxLength={4}
                     value={regPin}
                     onChange={(e) => setRegPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    placeholder="4-Digit PIN"
+                    placeholder="4-Digit PIN (optional)"
                     className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono tracking-widest"
                   />
                 </div>
@@ -1148,13 +1339,13 @@ export default function MembersProgramPage() {
           </div>
         )}
 
-        {/* TAB 2: SMARTPHONE NFC CARD PROVISIONER */}
+        {/* TAB 2: USB PN532 & SMARTPHONE NFC CARD PROVISIONER */}
         {activeTab === 'cards' && cfg.enabled && isCloudAuthorized && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <CreditCard className="w-4 h-4 text-sky-400" /> Provision NTAG 213/215/216 Card
+                  <CreditCard className="w-4 h-4 text-sky-400" /> Issue / Provision Member RFID Card
                 </h2>
                 {nfcBusy !== 'idle' && (
                   <button
@@ -1165,10 +1356,60 @@ export default function MembersProgramPage() {
                     }}
                     className="text-xs text-rose-300 underline inline-flex items-center gap-1"
                   >
-                    <XCircle className="w-3.5 h-3.5" /> Cancel NFC
+                    <XCircle className="w-3.5 h-3.5" /> Cancel Scan
                   </button>
                 )}
               </div>
+
+              {/* Desktop USB PN532 Serial Reader Status & Optional COM Port Override */}
+              {isDesktopTauriRuntime() && (
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Usb className="w-3.5 h-3.5 text-sky-400" />
+                      {pn532Status?.connected
+                        ? `${pn532Status.firmware || 'PN532'} bound to ${pn532Status.port} (115200 baud)`
+                        : 'USB-Serial PN532 Reader (CH340 VID:1A86 PID:7523)'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => refreshPn532Reader()}
+                      disabled={checkingReader}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${checkingReader ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                  </div>
+                  {pn532Status && !pn532Status.connected && pn532Status.error && (
+                    <p className="text-[11px] text-amber-300">{pn532Status.error}</p>
+                  )}
+                  <div className="flex gap-2 items-center">
+                    <input
+                      type="text"
+                      value={pn532PortInput}
+                      onChange={(e) => setPn532PortInput(e.target.value.toUpperCase())}
+                      placeholder="Auto-detect CH340 (or override e.g. COM5)"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-[11px] font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPn532PortOverride(pn532PortInput.trim() || null);
+                        refreshPn532Reader(pn532PortInput.trim() || null);
+                        toast.success(
+                          pn532PortInput.trim()
+                            ? `COM override set to ${pn532PortInput.trim()}`
+                            : 'Restored CH340 auto-detection',
+                        );
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-[11px] font-semibold"
+                    >
+                      Apply Port
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs text-slate-400 mb-1">Assign Card to Member</label>
@@ -1198,29 +1439,34 @@ export default function MembersProgramPage() {
                 >
                   <Radio className={`w-4 h-4 ${nfcBusy === 'reading' ? 'animate-ping' : ''}`} />
                   {nfcBusy === 'reading'
-                    ? 'Hold blank NTAG 21x card against phone…'
-                    : 'Step 1: Tap Blank NTAG 21x Card to Read UID & Chip'}
+                    ? nfcCaps.driver === 'pn532-serial'
+                      ? `Place M1 / NTAG card flat on USB reader (${nfcCaps.port})…`
+                      : 'Hold blank card against phone…'
+                    : 'Step 1: Tap Blank Card to Read UID & Chip'}
                 </button>
               )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Card 7-Byte UID</label>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    {chipType === 'MIFARE_CLASSIC_1K' ? 'Card 4-Byte UID' : 'Card 7-Byte UID'}
+                  </label>
                   <input
                     type="text"
                     value={manualUid}
                     onChange={(e) => setManualUid(e.target.value.toUpperCase())}
-                    placeholder="04A1B2C3D4E5F6"
+                    placeholder={chipType === 'MIFARE_CLASSIC_1K' ? 'A1B2C3D4' : '04A1B2C3D4E5F6'}
                     className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">NTAG 21x Variant</label>
+                  <label className="block text-xs text-slate-400 mb-1">Card Hardware Type</label>
                   <select
                     value={chipType}
-                    onChange={(e) => setChipType(e.target.value as Ntag21xChipType)}
+                    onChange={(e) => setChipType(e.target.value as MemberCardChipType)}
                     className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
                   >
+                    <option value="MIFARE_CLASSIC_1K">MIFARE Classic 1K (M1 — Block 4)</option>
                     <option value="NTAG213">NTAG 213 (144 bytes)</option>
                     <option value="NTAG215">NTAG 215 (504 bytes)</option>
                     <option value="NTAG216">NTAG 216 (888 bytes)</option>
@@ -1241,14 +1487,25 @@ export default function MembersProgramPage() {
               <button
                 type="button"
                 onClick={handleProvisionAndWrite}
-                disabled={!selectedMember || !manualUid.trim() || busy || nfcBusy !== 'idle'}
+                disabled={
+                  !selectedMember ||
+                  busy ||
+                  nfcBusy !== 'idle' ||
+                  (!manualUid.trim() && !(chipType === 'MIFARE_CLASSIC_1K' && nfcCaps.driver === 'pn532-serial' && nfcCaps.enabled))
+                }
                 className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-bold"
               >
-                {nfcBusy === 'writing'
-                  ? 'Hold Card Flat Against Device — Writing & Locking…'
-                  : busy
-                    ? 'Registering in Cloud…'
-                    : 'Step 2: Bind to Member & Write Card via Built-In NFC'}
+                {nfcBusy === 'reading'
+                  ? 'Waiting for M1 Card on USB PN532 Reader…'
+                  : nfcBusy === 'writing'
+                    ? chipType === 'MIFARE_CLASSIC_1K'
+                      ? 'Writing 16-Byte Token to Sector 1, Block 4 & Verifying…'
+                      : 'Hold Card Flat Against Device — Writing & Locking…'
+                    : busy
+                      ? 'Binding Verified Card in Cloud…'
+                      : chipType === 'MIFARE_CLASSIC_1K'
+                        ? 'Issue / Provision MIFARE Classic 1K Card (Write Block 4 + Verify)'
+                        : 'Step 2: Bind to Member & Write NTAG 21x Card'}
               </button>
 
               {lastWrite && (
@@ -1256,18 +1513,20 @@ export default function MembersProgramPage() {
                   <p className="font-bold flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" /> {lastWrite.message}
                   </p>
-                  <p className="font-mono text-[11px]">
-                    UID: {lastWrite.uid} · Chip: {lastWrite.chipType} · Hardware Lock:{' '}
-                    {lastWrite.hardwareMirrorLocked ? 'ACTIVE' : 'NDEF Only'}
+                  <p className="font-mono text-[11px] break-all">
+                    UID: {lastWrite.uid} · Chip: {lastWrite.chipType}
+                    {lastWrite.blockWritten ? ` · Sector 1 Block ${lastWrite.blockWritten} Verified` : ''}
+                    {lastWrite.authKeyUsed ? ` · ${lastWrite.authKeyUsed}` : ''}
+                    {lastWrite.port ? ` · ${lastWrite.port}` : ''}
                   </p>
                 </div>
               )}
             </div>
 
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 h-fit">
-              <h2 className="text-sm font-bold text-white">Test Read Any NTAG 21x Card</h2>
+              <h2 className="text-sm font-bold text-white">Test Read Any Member RFID Card</h2>
               <p className="text-xs text-slate-400">
-                Verify a newly provisioned card before handing it to the member — confirms live 7-byte UID, incrementing 24-bit counter, and NDEF mirror.
+                Verify a newly provisioned MIFARE Classic 1K (4-byte UID + Block 4 token) or NTAG 21x card before handing it to the member.
               </p>
               <button
                 type="button"
@@ -1275,17 +1534,36 @@ export default function MembersProgramPage() {
                 disabled={!nfcCaps.supported || !nfcCaps.enabled || nfcBusy !== 'idle'}
                 className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white text-xs font-semibold"
               >
-                Tap Card to Inspect Counter &amp; NDEF Mirror
+                Tap Card to Inspect UID &amp; Stored Token
               </button>
               {testRead && (
                 <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono space-y-1 text-slate-300">
-                  <div>UID: {testRead.uid} ({testRead.chipType || 'NTAG 21x'})</div>
-                  <div>Hardware Counter: {testRead.hardwareCounter ?? 'N/A'}</div>
-                  <div className="break-all">NDEF URI: {testRead.ndefUri || '(blank)'}</div>
-                  {testRead.parsedTap && (
-                    <div className="text-emerald-400">
-                      Parsed Mirror OK · Ctr #{testRead.parsedTap.ctr} · Token {testRead.parsedTap.cardToken.slice(0, 10)}…
-                    </div>
+                  <div>
+                    UID: {testRead.uid} ({testRead.chipType || 'RFID'})
+                    {testRead.sak !== undefined ? ` · SAK 0x${testRead.sak.toString(16).padStart(2, '0').toUpperCase()}` : ''}
+                  </div>
+                  {testRead.chipType === 'MIFARE_CLASSIC_1K' ? (
+                    <>
+                      <div>Auth Key: {testRead.authKeyUsed || 'Default'}</div>
+                      <div className="break-all">
+                        Sector 1, Block 4:{' '}
+                        {testRead.isBlank ? (
+                          <span className="text-amber-400">(blank / unprovisioned)</span>
+                        ) : (
+                          <span className="text-emerald-400">{testRead.block4TokenHex}</span>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>Hardware Counter: {testRead.hardwareCounter ?? 'N/A'}</div>
+                      <div className="break-all">NDEF URI: {testRead.ndefUri || '(blank)'}</div>
+                      {testRead.parsedTap && (
+                        <div className="text-emerald-400">
+                          Parsed Mirror OK · Ctr #{testRead.parsedTap.ctr} · Token {testRead.parsedTap.cardToken.slice(0, 10)}…
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -1349,12 +1627,25 @@ export default function MembersProgramPage() {
               />
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 flex items-center gap-2">
-              <KeyRound className="w-4 h-4 text-sky-400 shrink-0" />
-              <span>
-                <strong>2FA Policy:</strong> Mandatory <strong>4-digit Member PIN</strong> is enforced on 100% of Member card redemptions (threshold = 0 pts).
-              </span>
-            </div>
+            <label className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 flex items-center justify-between gap-3 cursor-pointer">
+              <div className="flex items-start gap-2">
+                <KeyRound className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-white">
+                    Require Member 4-Digit PIN at Checkout (Optional 2FA)
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Disabled by default for streamlined <strong>1FA card-only tap</strong> checkout. Turn on at any time to re-enable PIN verification without changing cards or accounts.
+                  </p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={requirePinInput}
+                onChange={(e) => setRequirePinInput(e.target.checked)}
+                className="w-5 h-5 accent-indigo-600 shrink-0"
+              />
+            </label>
 
             <button
               type="submit"

@@ -47,6 +47,7 @@ Globals:
         TAP_BASE_URL: !Ref TapBaseUrl
         DARAJA_MODE: !Ref DarajaMode
         ENVIRONMENT: !Ref EnvironmentName
+        REQUIRE_MEMBER_PIN: 'false'
         NODE_OPTIONS: --enable-source-maps
 
 Resources:
@@ -457,6 +458,14 @@ Resources:
           Properties:
             ApiId: !Ref MembersHttpApi
             Path: /v1/cards/provision
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwtAuthorizer
+        AdminProvisionCard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MembersHttpApi
+            Path: /v1/admin/cards/provision
             Method: POST
             Auth:
               Authorizer: CognitoJwtAuthorizer

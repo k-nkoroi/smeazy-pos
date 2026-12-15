@@ -1,9 +1,18 @@
-import { useEffect, useState } from 'react'
-import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi, Clock, RotateCcw, Cloud, UploadCloud, DownloadCloud } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi, Clock, RotateCcw, Cloud, UploadCloud, DownloadCloud, Building2, Upload, Usb } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
 import { api, authApi, receiptTemplatesApi, syncApi, getServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
+import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
+import { can } from '../lib/permissions'
+import {
+  getPn532PortOverride,
+  getPn532ReaderStatus,
+  isDesktopTauriRuntime,
+  setPn532PortOverride,
+  type Pn532ReaderStatus,
+} from '../lib/membersBridge'
 import { Spinner } from '../components/shared/Spinner'
 import { checkForUpdate, installUpdate, relaunchApp, isDesktopApp, type UpdateInfo } from '../lib/updater'
 import { useClockStore, COMMON_TIMEZONES, formatPosDateTime, toDateTimeLocalValue } from '../lib/clock'
@@ -15,6 +24,17 @@ const EMPTY_TEMPLATE = {
 }
 
 export default function SettingsPage() {
+  const user = useAuthStore(st => st.user)
+  const deviceBusiness = useDeviceStore(st => st.business)
+  const setDeviceBusiness = useDeviceStore(st => st.setBusiness)
+  const canEditCompany = can(user?.roles, 'settings')
+  const logoInputRef = useRef<HTMLInputElement>(null)
+  const [companyName, setCompanyName] = useState(deviceBusiness?.name ?? '')
+  const [companyRegNo, setCompanyRegNo] = useState(deviceBusiness?.registration_no ?? '')
+  const [companyLogo, setCompanyLogo] = useState<string>(deviceBusiness?.logo_url ?? '')
+  const [logoCleared, setLogoCleared] = useState(false)
+  const [savingCompany, setSavingCompany] = useState(false)
+
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [s, setS] = useState<Record<string, string>>({})
@@ -28,6 +48,10 @@ export default function SettingsPage() {
   // Supabase full-DB cloud sync state
   const [syncStatus, setSyncStatus] = useState<any | null>(null)
   const [syncBusy, setSyncBusy] = useState<'test' | 'push' | 'pull' | 'full' | null>(null)
+  // Desktop USB-Serial PN532 RFID Reader status & manual COM override
+  const [pn532Status, setPn532Status] = useState<Pn532ReaderStatus | null>(null)
+  const [pn532Override, setPn532Override] = useState<string>(() => getPn532PortOverride() ?? '')
+  const [pn532Checking, setPn532Checking] = useState(false)
 
   useEffect(() => {
     const t = setInterval(() => setNowTick(new Date()), 1000)
@@ -70,7 +94,105 @@ export default function SettingsPage() {
     api.get('/discovery').then(r => setServerInfo(r.data)).catch(() => setServerInfo(null))
   }, [])
 
-  useEffect(() => { load(); loadTemplates(); loadSyncStatus() }, [])
+  async function loadCompany() {
+    const res = await authApi.getBusiness().catch(() => null)
+    const biz = res?.data?.data
+    if (biz) {
+      setCompanyName(biz.name ?? '')
+      setCompanyRegNo(biz.registration_no ?? '')
+      setCompanyLogo(biz.logo_url ?? '')
+      setLogoCleared(false)
+      setDeviceBusiness({
+        id: biz.id,
+        name: biz.name,
+        registration_no: biz.registration_no ?? undefined,
+        industry_package: biz.industry_package,
+        logo_url: biz.logo_url ?? undefined,
+      })
+    }
+  }
+
+  function handleCompanyLogoChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    if (!file.type.startsWith('image/')) {
+      toast.error('Please select a PNG, JPG, or WebP image')
+      return
+    }
+    if (file.size > 500 * 1024) {
+      toast.error('Logo must be under 500 KB')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      setCompanyLogo(reader.result as string)
+      setLogoCleared(false)
+    }
+    reader.readAsDataURL(file)
+    e.target.value = ''
+  }
+
+  async function saveCompanyProfile(e: React.FormEvent) {
+    e.preventDefault()
+    if (!canEditCompany) {
+      toast.error('You do not have permission to update company details')
+      return
+    }
+    if (!companyName.trim()) {
+      toast.error('Business name is required')
+      return
+    }
+    setSavingCompany(true)
+    try {
+      const payload: {
+        name: string
+        registration_no: string
+        logo_url?: string
+        clear_logo?: boolean
+      } = {
+        name: companyName.trim(),
+        registration_no: companyRegNo.trim(),
+      }
+      if (logoCleared) {
+        payload.clear_logo = true
+      } else if (companyLogo) {
+        payload.logo_url = companyLogo
+      }
+      const res = await authApi.updateBusiness(payload)
+      const updated = res.data?.data
+      if (updated) {
+        setCompanyName(updated.name ?? '')
+        setCompanyRegNo(updated.registration_no ?? '')
+        setCompanyLogo(updated.logo_url ?? '')
+        setLogoCleared(false)
+        setDeviceBusiness({
+          id: updated.id,
+          name: updated.name,
+          registration_no: updated.registration_no ?? undefined,
+          industry_package: updated.industry_package,
+          logo_url: updated.logo_url ?? undefined,
+        })
+      }
+      toast.success('Company details saved')
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error?.message ?? 'Failed to update company details')
+    } finally {
+      setSavingCompany(false)
+    }
+  }
+
+  async function probePn532(override?: string | null) {
+    if (!isDesktopTauriRuntime()) return
+    setPn532Checking(true)
+    try {
+      const st = await getPn532ReaderStatus(override)
+      setPn532Status(st)
+    } finally {
+      setPn532Checking(false)
+    }
+  }
+
+  useEffect(() => { load(); loadCompany(); loadTemplates(); loadSyncStatus(); probePn532() }, [])
 
   const receiptTemplates = templates.filter(t => t.template_type === 'receipt')
   const orderNoteTemplates = templates.filter(t => t.template_type === 'order_note')
@@ -236,6 +358,103 @@ export default function SettingsPage() {
       </div>
 
       <div className="space-y-6 max-w-2xl">
+        {/* Company Details & Logo (Onboarding details editor) */}
+        <form onSubmit={saveCompanyProfile} id="company" className="card p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Building2 className="w-5 h-5 text-brand-600" />
+              <h2 className="font-semibold text-lg">Company Details &amp; Logo</h2>
+            </div>
+            <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600">
+              Sidebar · Receipts · Paired Devices
+            </span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Update the business name, registration number, and company logo entered during onboarding. Changes apply immediately to receipts, the sidebar, and paired terminals.
+          </p>
+
+          <div className="flex flex-wrap items-center gap-4">
+            <button
+              type="button"
+              disabled={!canEditCompany}
+              onClick={() => logoInputRef.current?.click()}
+              className="w-20 h-20 rounded-2xl border-2 border-dashed border-slate-300 hover:border-brand-500 disabled:opacity-60 flex items-center justify-center overflow-hidden bg-slate-50 shrink-0 transition-colors"
+              title="Click to upload company logo"
+            >
+              {companyLogo ? (
+                <img src={companyLogo} alt="Company logo" className="w-full h-full object-contain p-1" />
+              ) : (
+                <Upload className="w-6 h-6 text-slate-400" />
+              )}
+            </button>
+            <div className="flex-1 min-w-[200px] space-y-1.5">
+              <p className="text-sm font-medium text-slate-800">Company Logo</p>
+              <p className="text-xs text-slate-500">PNG, JPG, or WebP under 500 KB. Printed on thermal receipts when enabled in your receipt template.</p>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={!canEditCompany}
+                  onClick={() => logoInputRef.current?.click()}
+                  className="btn-secondary py-1.5 px-3 text-xs"
+                >
+                  <Upload className="w-3.5 h-3.5" /> {companyLogo ? 'Replace Logo' : 'Upload Logo'}
+                </button>
+                {companyLogo && (
+                  <button
+                    type="button"
+                    disabled={!canEditCompany}
+                    onClick={() => { setCompanyLogo(''); setLogoCleared(true) }}
+                    className="btn-secondary py-1.5 px-3 text-xs text-red-600 hover:text-red-700"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Remove Logo
+                  </button>
+                )}
+              </div>
+              <input
+                ref={logoInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/*"
+                className="hidden"
+                onChange={handleCompanyLogoChange}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="label">Business Name *</label>
+              <input
+                className="input"
+                required
+                disabled={!canEditCompany}
+                value={companyName}
+                onChange={e => setCompanyName(e.target.value)}
+                placeholder="e.g. Cats on the Rocks"
+              />
+            </div>
+            <div>
+              <label className="label">Registration Number (Optional)</label>
+              <input
+                className="input"
+                disabled={!canEditCompany}
+                value={companyRegNo}
+                onChange={e => setCompanyRegNo(e.target.value)}
+                placeholder="e.g. P051234567X / PVT-XXXX"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end">
+            <button
+              type="submit"
+              disabled={!canEditCompany || savingCompany}
+              className="btn-primary py-2 px-4 text-sm flex items-center gap-2"
+            >
+              {savingCompany ? <Spinner size="sm" /> : <><Save className="w-4 h-4" /> Save Company Details</>}
+            </button>
+          </div>
+        </form>
+
         {/* POS Clock & Time */}
         <div id="clock" className="card p-5 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
@@ -605,6 +824,91 @@ export default function SettingsPage() {
                   If a device cannot connect, allow SMEazy POS through Windows Firewall on Private networks. Keep this PC on and the app open while other devices are working.
                 </p>
               </>
+            )}
+          </div>
+        )}
+
+        {/* USB-Serial PN532 RFID Reader (Desktop CH340 115200 baud) */}
+        {isDesktopTauriRuntime() && (
+          <div id="rfid-reader" className="card p-5 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Usb className="w-5 h-5 text-brand-600" />
+                <h2 className="font-semibold text-lg">USB RFID Reader (PN532 Serial)</h2>
+              </div>
+              <span
+                className={clsx(
+                  'text-xs font-semibold px-2.5 py-1 rounded-full',
+                  pn532Status?.connected
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-slate-100 text-slate-600 border border-slate-200',
+                )}
+              >
+                {pn532Status?.connected
+                  ? `Connected · ${pn532Status.port}`
+                  : 'Not Connected'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mb-4">
+              Auto-detects the CH340 USB-Serial PN532 reader (<code className="bg-slate-100 px-1 py-0.5 rounded">VID:1A86 PID:7523</code>, <code className="bg-slate-100 px-1 py-0.5 rounded">115200</code> baud) for MIFARE Classic 1K &amp; NTAG 21x member cards. Leave override blank for automatic discovery, or enter a specific COM port (e.g. <code className="bg-slate-100 px-1 py-0.5 rounded">COM5</code>) if multiple serial devices are attached.
+            </p>
+            {pn532Status?.firmware && (
+              <p className="text-xs text-emerald-700 font-mono mb-3">
+                Detected hardware: {pn532Status.firmware} on {pn532Status.port}
+              </p>
+            )}
+            {pn532Status && !pn532Status.connected && pn532Status.error && (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3">
+                {pn532Status.error}
+              </p>
+            )}
+            <div className="flex flex-wrap gap-2 items-end">
+              <div className="flex-1 min-w-[200px]">
+                <label className="label">Manual COM Port Override (optional)</label>
+                <input
+                  className="input font-mono"
+                  value={pn532Override}
+                  onChange={e => setPn532Override(e.target.value.toUpperCase())}
+                  placeholder="Auto-detect CH340 (e.g. COM5)"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={pn532Checking}
+                onClick={() => {
+                  const clean = pn532Override.trim() || null
+                  setPn532PortOverride(clean)
+                  probePn532(clean)
+                  toast.success(clean ? `PN532 port set to ${clean}` : 'Restored CH340 auto-detection')
+                }}
+                className="btn-secondary flex items-center gap-1.5"
+              >
+                {pn532Checking ? <Spinner size="sm" /> : <RefreshCw className="w-4 h-4" />}
+                Apply &amp; Detect
+              </button>
+            </div>
+            {pn532Status && pn532Status.available_ports.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                {pn532Status.available_ports.map(p => (
+                  <button
+                    key={p.port_name}
+                    type="button"
+                    onClick={() => {
+                      setPn532Override(p.port_name)
+                      setPn532PortOverride(p.port_name)
+                      probePn532(p.port_name)
+                    }}
+                    className={clsx(
+                      'text-[11px] font-mono px-2.5 py-1 rounded-lg border transition-colors',
+                      p.is_ch340
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100',
+                    )}
+                  >
+                    {p.port_name}{p.is_ch340 ? ' (CH340)' : ''}
+                  </button>
+                ))}
+              </div>
             )}
           </div>
         )}

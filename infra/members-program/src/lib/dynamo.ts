@@ -8,7 +8,7 @@ import {
   UpdateCommand,
   type TransactWriteCommandInput,
 } from '@aws-sdk/lib-dynamodb';
-import type { Ntag21xChipType } from './ntag21x.ts';
+import type { MemberCardChipType } from './ntag21x.ts';
 
 // ── Single-Table Key Builders (`MembersProgramTable`) ────────────────────────
 export const Keys = {
@@ -50,11 +50,13 @@ export interface CardMetaItem {
   entity_type: 'CARD_META';
   card_uid: string;
   member_id: string;
-  chip_type: Ntag21xChipType;
+  chip_type: MemberCardChipType;
   status: 'ACTIVE' | 'REVOKED';
-  /** Key version identifier used to derive the per-card HMAC-SHA256 binding token. */
+  /** Key version identifier used to derive the per-card HMAC-SHA256 binding / Block 4 token. */
   key_id: string;
-  /** Monotonic 24-bit NTAG 21x anti-replay counter (enforced strictly increasing in DynamoDB). */
+  /** SHA-256 hex digest of the verified 16-byte Sector 1 Block 4 token for MIFARE Classic 1K cards. */
+  block4_token_hash?: string;
+  /** Monotonic 24-bit NTAG 21x anti-replay counter (or server tap count for MIFARE Classic 1K). */
   last_ctr: number;
   originality_sig_hex?: string;
   label?: string;
@@ -415,6 +417,7 @@ export async function atomicRedeemNtag21xPoints(
     memberId: string;
     cardUid: string;
     newCounter: number;
+    chipType?: MemberCardChipType;
     pointsCost: number;
     kesEquivalent: number;
     posOrderId: string;
@@ -424,6 +427,37 @@ export async function atomicRedeemNtag21xPoints(
   },
 ): Promise<void> {
   const ttl = Math.floor(Date.now() / 1000) + 90 * 24 * 3600;
+  const isMifare = params.chipType === 'MIFARE_CLASSIC_1K';
+  const cardUpdateItem: NonNullable<TransactWriteCommandInput['TransactItems']>[number] = isMifare
+    ? {
+        Update: {
+          TableName: '',
+          Key: Keys.cardMeta(params.cardUid),
+          UpdateExpression: 'ADD last_ctr :one SET updated_at = :now',
+          ConditionExpression: '#status = :active',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: {
+            ':active': 'ACTIVE',
+            ':one': 1,
+            ':now': params.nowIso,
+          },
+        },
+      }
+    : {
+        Update: {
+          TableName: '',
+          Key: Keys.cardMeta(params.cardUid),
+          UpdateExpression: 'SET last_ctr = :new_ctr, updated_at = :now',
+          ConditionExpression: '#status = :active AND last_ctr < :new_ctr',
+          ExpressionAttributeNames: { '#status': 'status' },
+          ExpressionAttributeValues: {
+            ':active': 'ACTIVE',
+            ':new_ctr': params.newCounter,
+            ':now': params.nowIso,
+          },
+        },
+      };
+
   const transactItems: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     {
       Put: {
@@ -457,20 +491,7 @@ export async function atomicRedeemNtag21xPoints(
         },
       },
     },
-    {
-      Update: {
-        TableName: '',
-        Key: Keys.cardMeta(params.cardUid),
-        UpdateExpression: 'SET last_ctr = :new_ctr, updated_at = :now',
-        ConditionExpression: '#status = :active AND last_ctr < :new_ctr',
-        ExpressionAttributeNames: { '#status': 'status' },
-        ExpressionAttributeValues: {
-          ':active': 'ACTIVE',
-          ':new_ctr': params.newCounter,
-          ':now': params.nowIso,
-        },
-      },
-    },
+    cardUpdateItem,
     {
       Put: {
         TableName: '',

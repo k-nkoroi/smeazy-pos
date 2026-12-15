@@ -181,6 +181,7 @@ export const authApi = {
   resetPin:        (uid: string) => api.post(`/staff/${uid}/reset-pin`),
   getProfile:      ()       => api.get('/auth/profile'),
   updateProfile:   (d: any) => api.put('/auth/profile', d),
+  getBusiness:     ()       => api.get('/auth/business'),
   updateBusiness:  (d: any) => api.put('/auth/business', d),
 }
 

@@ -94,7 +94,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Exec · v3.3.1' : execOnly ? 'Executive Suite · v3.3.1' : 'SMEazy POS · v3.3.1'}
+              {isRemoteExec ? 'Remote Exec · v3.3.2' : execOnly ? 'Executive Suite · v3.3.2' : 'SMEazy POS · v3.3.2'}
             </p>
           </div>
         </div>

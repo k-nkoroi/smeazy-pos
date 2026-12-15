@@ -9,6 +9,8 @@ export interface DiscountRulesConfig {
 export interface MembersRuntimeConfig {
   kesToPointsRate: number;
   pinThresholdPoints: number;
+  /** Optional 2FA gate (defaults to `false` for streamlined 1FA card-only checkout). */
+  requireMemberPin?: boolean;
   discountRules: DiscountRulesConfig;
   hmacMasterKey: string;
   webhookSecretToken: string;
@@ -43,6 +45,7 @@ export class SsmConfigProvider implements ConfigProvider {
     const keys = [
       `${this.prefix}/kes-to-points-rate`,
       `${this.prefix}/pin-threshold-points`,
+      `${this.prefix}/require-member-pin`,
       `${this.prefix}/discount-rules`,
       `${this.prefix}/ntag21x/hmac-master-key`,
       `${this.prefix}/webhook/secret-token`,
@@ -91,10 +94,13 @@ export class SsmConfigProvider implements ConfigProvider {
       0,
       Number(get('pin-threshold-points', 'PIN_THRESHOLD_POINTS', '500')) || 500,
     );
+    const requireMemberPin =
+      get('require-member-pin', 'REQUIRE_MEMBER_PIN', 'false').trim().toLowerCase() === 'true';
 
     const config: MembersRuntimeConfig = {
       kesToPointsRate,
       pinThresholdPoints,
+      requireMemberPin,
       discountRules,
       hmacMasterKey: get('ntag21x/hmac-master-key', 'NTAG21X_HMAC_MASTER_KEY', ''),
       webhookSecretToken: get('webhook/secret-token', 'MPESA_WEBHOOK_SECRET_TOKEN', ''),

@@ -1,15 +1,35 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
   buildNtag21xWritePlan,
+  formatMifareTapPayload,
   normalizeCardUid,
+  parseMemberCardTapPayload,
   parseNtag21xTapPayload,
+  type MemberCardChipType,
+  type MifareBlock4WritePlan,
   type Ntag21xChipType,
   type Ntag21xWritePlan,
+  type ParsedMemberCardTap,
+  type ParsedMifareTap,
   type ParsedNtag21xTap,
 } from '../../../../modules/members-program/src/ntag21x.ts';
 
-export { buildNtag21xWritePlan, normalizeCardUid, parseNtag21xTapPayload };
-export type { Ntag21xChipType, Ntag21xWritePlan, ParsedNtag21xTap };
+export {
+  buildNtag21xWritePlan,
+  formatMifareTapPayload,
+  normalizeCardUid,
+  parseMemberCardTapPayload,
+  parseNtag21xTapPayload,
+};
+export type {
+  MemberCardChipType,
+  MifareBlock4WritePlan,
+  Ntag21xChipType,
+  Ntag21xWritePlan,
+  ParsedMemberCardTap,
+  ParsedMifareTap,
+  ParsedNtag21xTap,
+};
 
 /**
  * Derive a deterministic per-card HMAC-SHA256 binding token (32 URL-safe chars = 192 bits).
@@ -50,6 +70,55 @@ export function deriveCardPassword(
   const pwdHex = digest.subarray(0, 4).toString('hex').toUpperCase();
   const packHex = digest.subarray(4, 6).toString('hex').toUpperCase();
   return { pwdHex, packHex };
+}
+
+/**
+ * Derive a deterministic 16-byte (32 uppercase hex chars) server-side cryptographic
+ * member token stored in MIFARE Classic 1K (M1) Sector 1, Block 4.
+ * Byte-for-byte identical to the Web Crypto derivation in `supabase-members`.
+ */
+export function deriveMifareBlock4TokenHex(
+  masterKey: string,
+  cardUid: string,
+  keyId: string,
+  memberId: string,
+): string {
+  if (!masterKey || masterKey.length < 16) {
+    throw new Error('Card HMAC master key is not configured in SSM Parameter Store');
+  }
+  const uid = normalizeCardUid(cardUid);
+  const digest = createHmac('sha256', masterKey)
+    .update(`MIFARE_M1_B4:${uid}:${keyId}:${memberId}`)
+    .digest();
+  return digest.subarray(0, 16).toString('hex').toUpperCase();
+}
+
+/** Uppercase SHA-256 hex hash (stored as `block4_token_hash` on `CARD#<uid>`). */
+export function sha256Hex(raw: string): string {
+  return createHash('sha256').update(raw, 'utf8').digest('hex').toUpperCase();
+}
+
+/** Constant-time verification of a MIFARE Classic 1K 16-byte Block 4 token. */
+export function verifyMifareBlock4Token(
+  masterKey: string,
+  cardUid: string,
+  keyId: string,
+  memberId: string,
+  presentedTokenHex: string,
+  storedTokenHash?: string | null,
+): boolean {
+  try {
+    const clean = presentedTokenHex.replace(/[:\s-]/g, '').toUpperCase();
+    if (!/^[0-9A-F]{32}$/.test(clean)) return false;
+    const expected = deriveMifareBlock4TokenHex(masterKey, cardUid, keyId, memberId);
+    if (!safeEqualStrings(expected, clean)) return false;
+    if (storedTokenHash) {
+      return safeEqualStrings(storedTokenHash.toUpperCase(), sha256Hex(clean));
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Constant-time HMAC verification of a tapped NTAG 21x card's binding token. */

@@ -8,11 +8,17 @@ import {
 import {
   deriveCardPassword as awsDeriveCardPassword,
   deriveCardToken as awsDeriveCardToken,
+  deriveMifareBlock4TokenHex as awsDeriveMifareBlock4TokenHex,
 } from '../../infra/members-program/src/lib/ntag21x.ts';
 import { SimulatedNtag21xTag } from '../../tools/card-provisioner/src/acr122u.ts';
 import {
+  Pn532SerialClient,
+  SimulatedPn532M1Transport,
+} from '../../tools/card-provisioner/src/pn532Serial.ts';
+import {
   deriveCardPassword,
   deriveCardToken,
+  deriveMifareBlock4TokenHex,
 } from '../supabase/functions/_shared/crypto.ts';
 import type { DarajaClient, StkQueryResponse } from '../supabase/functions/_shared/daraja.ts';
 import {
@@ -47,6 +53,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
   settings: ProgramSettings = {
     kesToPointsRate: 1,
     pinThresholdPoints: 500,
+    requireMemberPin: false,
     discountRules: {
       defaultDiscountPct: 10,
       skuOverrides: { 'TUSKER-500': { memberPriceKes: 250 } },
@@ -65,6 +72,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
     this.settings = {
       kesToPointsRate: patch.kesToPointsRate ?? this.settings.kesToPointsRate,
       pinThresholdPoints: patch.pinThresholdPoints ?? this.settings.pinThresholdPoints,
+      requireMemberPin: patch.requireMemberPin ?? this.settings.requireMemberPin,
       discountRules: patch.discountRules ?? this.settings.discountRules,
     };
     return this.settings;
@@ -370,7 +378,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
     const card = this.cards.get(params.cardUid);
     if (!card) return { ok: false, code: 'CARD_NOT_FOUND', message: 'Card not found' };
     if (card.status !== 'ACTIVE') return { ok: false, code: 'CARD_REVOKED', message: 'Card revoked' };
-    if (params.newCounter <= card.last_ctr) {
+    if (card.chip_type !== 'MIFARE_CLASSIC_1K' && params.newCounter <= card.last_ctr) {
       card.replay_attempts += 1;
       card.last_anomaly_at = this.nowFn().toISOString();
       return { ok: false, code: 'REPLAY_DETECTED', message: 'Replay or cloned card detected' };
@@ -387,7 +395,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
       updated_at: now,
     });
     member.points_balance -= params.pointsCost;
-    card.last_ctr = params.newCounter;
+    card.last_ctr = card.chip_type === 'MIFARE_CLASSIC_1K' ? card.last_ctr + 1 : params.newCounter;
     const txnId = crypto.randomUUID();
     this.ledger.push({
       txn_id: txnId,
@@ -424,6 +432,11 @@ test('Web Crypto (Supabase Edge Functions) produces byte-for-byte identical NTAG
   const supaPwd = await deriveCardPassword(masterKey, uid);
   const awsPwd = awsDeriveCardPassword(masterKey, uid);
   assert.deepEqual(supaPwd, awsPwd);
+
+  const supaM1 = await deriveMifareBlock4TokenHex(masterKey, 'A1B2C3D4', keyId, memberId);
+  const awsM1 = awsDeriveMifareBlock4TokenHex(masterKey, 'A1B2C3D4', keyId, memberId);
+  assert.equal(supaM1, awsM1);
+  assert.match(supaM1, /^[0-9A-F]{32}$/);
 });
 
 test('2nd-Supabase E2E: Daraja STK Top-Up -> Webhook -> Duplicate Skip -> 3m pg_cron Reconciler -> NTAG 21x Redemption -> Replay Block -> Freeze Lost Card', async () => {
@@ -463,6 +476,8 @@ test('2nd-Supabase E2E: Daraja STK Top-Up -> Webhook -> Duplicate Skip -> 3m pg_
       cronSecret: 'supa-pg-cron-secret-445566',
       webhookPublicBaseUrl: 'https://members-proj.supabase.co/functions/v1/mpesa-webhook',
       tapBaseUrl: 'https://members.smeazypos.app',
+      // Verify optional 2FA gate works when explicitly enabled
+      requireMemberPin: true,
     },
     now,
   };
@@ -597,7 +612,7 @@ test('2nd-Supabase E2E: Daraja STK Top-Up -> Webhook -> Duplicate Skip -> 3m pg_
     chip_type: 'NTAG215',
     originality_sig_hex: card.originalitySigHex,
   });
-  card.applyWritePlan(provisioned.write_plan);
+  card.applyWritePlan(provisioned.write_plan!);
 
   // 6. Quote via PosLoyaltyAdapter + Tap NTAG 215 + PIN + Atomic Redemption + PROGRAMMATIC settlement
   const mockPos = { status: 'open', discount: 0, paidMethod: '', paidRef: '' };
@@ -673,7 +688,8 @@ test('2nd-Supabase E2E: Daraja STK Top-Up -> Webhook -> Duplicate Skip -> 3m pg_
   assert.equal(mockPos.paidMethod, 'member_points');
   assert.equal(mockPos.paidRef, approved.receipt_ref);
 
-  // 7. Even small bills (<500 pts) MUST require 4-digit PIN as mandatory 2FA!
+  // 7. When optional 2FA is enabled + pinThresholdPoints = 0, small bills also enforce 4-digit PIN
+  store.settings.pinThresholdPoints = 0;
   const q2 = await waitstaffClient.requestPosQuote({ pos_order_id: 'ORD-SUPA-2', regular_total_kes: 200 });
   const tapSmall = card.tap(); // ctr = 2
   await assert.rejects(
@@ -929,4 +945,147 @@ test('Website member registration (no email verification) -> POS Cashier+ approv
   assert.equal(dir.items.length, 1);
   const afterPending = await cashierClient.listRegistrationRequests('PENDING');
   assert.equal(afterPending.pending_count, 0);
+});
+
+test('2nd-Supabase E2E: MIFARE Classic 1K (PN532 Block 4) + 1FA Card-Only Checkout + Insufficient Points Shortfall', async () => {
+  const store = new InMemorySupabaseMembersStore();
+  // Default 1FA card-only mode (requireMemberPin = false)
+  const deps: RouterDeps = {
+    store,
+    daraja: {
+      async initiateStkPush() {
+        return { MerchantRequestID: 'M1', CheckoutRequestID: 'C1', ResponseCode: '0', ResponseDescription: 'OK' };
+      },
+      async queryStkStatus(id) {
+        return { ResponseCode: '0', ResponseDescription: 'OK', CheckoutRequestID: id };
+      },
+    },
+    verifyAuthToken: async () => null,
+    secrets: {
+      hmacMasterKey: 'supabase-m1-hmac-master-secret-key-2026-0123456789abcdef',
+      webhookSecretToken: 'wh-m1',
+      cronSecret: 'cron-m1',
+      webhookPublicBaseUrl: 'https://members-proj.supabase.co/functions/v1/mpesa-webhook',
+      tapBaseUrl: 'https://adira.co.ke/members',
+      posStaffApiKey: 'pos-bridge-m1-secret',
+      requireMemberPin: false,
+    },
+  };
+
+  const mockFetch: typeof fetch = async (input, init) =>
+    handleMembersApiRequest(new Request(String(input), init), deps);
+
+  const cashierClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://members-proj.supabase.co',
+      supabaseAnonKey: 'sb_publishable_m1_test',
+      posStaffApiKey: 'pos-bridge-m1-secret',
+    },
+    getPosStaffIdentity: () => ({
+      id: 'staff-cashier-1',
+      email: 'cashier@adira.co.ke',
+      name: 'Reception Cashier',
+      roles: ['cashier'],
+    }),
+    fetchFn: mockFetch,
+  });
+
+  // 1. Register member WITHOUT a PIN (1FA card-only mode!) & credit 800 points
+  const created = await cashierClient.registerMember({
+    name: 'Kiraithe Nkoroi',
+    phone: '254758919311',
+  });
+  await store.atomicCreditMpesaTopUp({
+    memberId: created.member_id,
+    mpesaReceipt: 'MPESA_M1_800',
+    amountKes: 800,
+    pointsToCredit: 800,
+  });
+
+  // 2. 2-phase safe MIFARE Classic 1K provisioning via PN532 simulator (NDEF key fallback + Block 4 read-back)
+  const transport = new SimulatedPn532M1Transport({ uidHex: 'DEADBEEF', sak: 0x08, keyMode: 'ndef' });
+  const pn532 = new Pn532SerialClient(transport);
+  await pn532.wakeup();
+  await pn532.configureSam();
+  const blank = await pn532.readMifareBlock4();
+  assert.equal(blank.isBlank, true);
+
+  const prep = await cashierClient.provisionCard({
+    member_id: created.member_id,
+    card_uid: blank.uid,
+    chip_type: 'MIFARE_CLASSIC_1K',
+    phase: 'prepare',
+  });
+  assert.equal(prep.status, 'PENDING_WRITE');
+  assert.match(prep.block4_token_hex ?? '', /^[0-9A-F]{32}$/);
+  assert.equal(await store.getCardByUid('DEADBEEF'), null);
+
+  const written = await pn532.provisionMifareBlock4(prep.block4_token_hex!, blank.uid);
+  assert.equal(written.verified, true);
+
+  const committed = await cashierClient.provisionCard({
+    member_id: created.member_id,
+    card_uid: written.uid,
+    chip_type: 'MIFARE_CLASSIC_1K',
+    phase: 'commit',
+    key_id: prep.key_id,
+    block4_token_hex: written.block4TokenHex,
+    verified_readback: true,
+    label: 'VIP M1 Card',
+  });
+  assert.equal(committed.status, 'ACTIVE');
+
+  // 3. Tap M1 card at checkout -> Quote previews balance + sufficient_points = true + require_member_pin = false
+  const tap = await pn532.readMifareBlock4();
+  const q1 = await cashierClient.requestPosQuote({
+    pos_order_id: 'ORD-SUPA-M1-1',
+    regular_total_kes: 500, // 10% discount -> 450 pts
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(q1.member_name, 'Kiraithe Nkoroi');
+  assert.equal(q1.member_points_balance, 800);
+  assert.equal(q1.points_required, 450);
+  assert.equal(q1.sufficient_points, true);
+  assert.equal(q1.require_member_pin, false);
+
+  // 4. Redeem atomically with ZERO PIN (1FA!) -> remaining 350 pts
+  const redeemed = await cashierClient.redeemPosPoints({
+    quote_id: q1.quote_id,
+    pos_order_id: 'ORD-SUPA-M1-1',
+    idempotency_key: 'idem-supa-m1-1',
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(redeemed.status, 'APPROVED');
+  assert.equal(redeemed.remaining_points, 350);
+
+  // 5. Insufficient points check (350 pts left, order costs 540 pts -> shortfall 190, ZERO charge!)
+  const q2 = await cashierClient.requestPosQuote({
+    pos_order_id: 'ORD-SUPA-M1-2',
+    regular_total_kes: 600,
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(q2.sufficient_points, false);
+  assert.equal(q2.member_points_balance, 350);
+  assert.equal(q2.points_required, 540);
+  assert.equal(q2.points_shortfall, 190);
+
+  await assert.rejects(
+    () =>
+      cashierClient.redeemPosPoints({
+        quote_id: q2.quote_id,
+        pos_order_id: 'ORD-SUPA-M1-2',
+        idempotency_key: 'idem-supa-m1-2',
+        card_uid: tap.uid,
+        block4_token_hex: tap.block4TokenHex!,
+      }),
+    /Insufficient points balance/,
+  );
+  // Balance untouched!
+  const after = await store.getMemberById(created.member_id);
+  assert.equal(after?.points_balance, 350);
 });

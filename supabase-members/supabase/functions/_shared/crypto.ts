@@ -94,6 +94,53 @@ export async function deriveCardPassword(
   };
 }
 
+/**
+ * Derive a deterministic 16-byte (32 uppercase hex chars) cryptographic member token
+ * stored in MIFARE Classic 1K (M1) Sector 1, Block 4.
+ * Byte-for-byte identical to `infra/members-program/src/lib/ntag21x.ts`.
+ */
+export async function deriveMifareBlock4TokenHex(
+  masterKey: string,
+  cardUid: string,
+  keyId: string,
+  memberId: string,
+): Promise<string> {
+  if (!masterKey || masterKey.length < 16) {
+    throw new Error('NTAG21X_HMAC_MASTER_KEY secret is not configured');
+  }
+  const uid = normalizeCardUid(cardUid);
+  const digest = await hmacSha256(masterKey, `MIFARE_M1_B4:${uid}:${keyId}:${memberId}`);
+  return toHex(digest.subarray(0, 16));
+}
+
+export async function sha256Hex(raw: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(raw));
+  return toHex(new Uint8Array(digest));
+}
+
+export async function verifyMifareBlock4Token(
+  masterKey: string,
+  cardUid: string,
+  keyId: string,
+  memberId: string,
+  presentedTokenHex: string,
+  storedTokenHash?: string | null,
+): Promise<boolean> {
+  try {
+    const clean = presentedTokenHex.replace(/[:\s-]/g, '').toUpperCase();
+    if (!/^[0-9A-F]{32}$/.test(clean)) return false;
+    const expected = await deriveMifareBlock4TokenHex(masterKey, cardUid, keyId, memberId);
+    if (!safeEqualStrings(expected, clean)) return false;
+    if (storedTokenHash) {
+      const hash = await sha256Hex(clean);
+      return safeEqualStrings(storedTokenHash.toUpperCase(), hash);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function verifyCardToken(
   masterKey: string,
   cardUid: string,

@@ -1,4 +1,4 @@
-use axum::{middleware, routing::{delete, get, post, put}, Router};
+use axum::{middleware, routing::{get, post, put}, Router};
 use smeazy_common::middleware::{require_auth, AuthState};
 use super::{handlers::*, service::IamService};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ pub fn iam_routes(svc: Arc<IamService>, auth: AuthState) -> Router {
         .route("/auth/verify-pin",      post(verify_pin))
         .route("/auth/staff",           get(list_staff_pos))
         .route("/auth/profile",         get(get_profile).put(update_profile))
-        .route("/auth/business",        put(update_business))
+        .route("/auth/business",        get(get_business).put(update_business))
         .route("/staff",                get(list_staff).post(create_staff))
         .route("/staff/:uid",           put(update_staff))
         .route("/staff/:uid/reset-pin", post(reset_pin))

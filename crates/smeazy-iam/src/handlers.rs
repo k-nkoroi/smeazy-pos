@@ -55,11 +55,31 @@ pub async fn verify_pin(State(s): State<IamState>, Extension(ctx): Extension<Ten
 pub async fn me(Extension(ctx): Extension<TenantContext>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "user_id": ctx.user_id, "tenant_id": ctx.tenant_id, "business_id": ctx.business_id, "role": ctx.role }))
 }
+pub async fn get_business(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<BusinessPublic>>), ApiError> {
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    Ok(ApiResponse::ok(s.get_business(&bid).await?))
+}
+
 pub async fn update_business(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Json(req): Json<UpdateBusinessRequest>) -> Result<(StatusCode, Json<ApiResponse<BusinessPublic>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Insufficient permission to update business details")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let logo_updated = req.logo_url.as_ref().map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let logo_cleared = req.clear_logo == Some(true);
+    let reg_updated = req.registration_no.is_some();
     let biz = s.update_business(&bid, req).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "business.update", "business", format!("Updated business details ({})", biz.name)).actor(ctx.user_id.to_string()).entity(&biz.id, biz.name.clone())).await;
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(&bid, "business.update", "business", format!("Updated company profile ({})", biz.name))
+            .actor(ctx.user_id.to_string())
+            .entity(&biz.id, biz.name.clone())
+            .meta(&serde_json::json!({
+                "name": biz.name,
+                "registration_no": biz.registration_no,
+                "registration_no_updated": reg_updated,
+                "logo_updated": logo_updated,
+                "logo_cleared": logo_cleared,
+            })),
+    ).await;
     Ok(ApiResponse::ok(biz))
 }
 

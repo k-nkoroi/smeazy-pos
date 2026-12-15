@@ -3,7 +3,7 @@
  */
 
 import type { DiscountRulesConfig } from './discounts.ts';
-import type { Ntag21xChipType } from './ntag21x.ts';
+import type { MemberCardChipType } from './ntag21x.ts';
 
 export interface MemberProfileRow {
   member_id: string;
@@ -22,9 +22,10 @@ export interface MemberProfileRow {
 export interface MemberCardRow {
   card_uid: string;
   member_id: string;
-  chip_type: Ntag21xChipType;
+  chip_type: MemberCardChipType;
   status: 'ACTIVE' | 'REVOKED';
   key_id: string;
+  block4_token_hash?: string | null;
   last_ctr: number;
   originality_sig_hex?: string | null;
   label?: string | null;
@@ -105,6 +106,8 @@ export interface MemberRegistrationRequestRow {
 export interface ProgramSettings {
   kesToPointsRate: number;
   pinThresholdPoints: number;
+  /** Optional 2FA Member PIN toggle (defaults to `false` for 1FA card-only checkout). */
+  requireMemberPin?: boolean;
   discountRules: DiscountRulesConfig;
 }
 
@@ -270,7 +273,8 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
     }
     return {
       kesToPointsRate: Math.max(0.01, Number(map.get('kes_to_points_rate') ?? '1') || 1),
-      pinThresholdPoints: Math.max(0, Number(map.get('pin_threshold_points') ?? '0') || 0),
+      pinThresholdPoints: Math.max(0, Number(map.get('pin_threshold_points') ?? '500') || 500),
+      requireMemberPin: (map.get('require_member_pin') ?? 'false').trim().toLowerCase() === 'true',
       discountRules,
     };
   }
@@ -283,6 +287,9 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
     }
     if (patch.pinThresholdPoints !== undefined) {
       rows.push({ key: 'pin_threshold_points', value: String(patch.pinThresholdPoints), updated_at: now });
+    }
+    if (patch.requireMemberPin !== undefined) {
+      rows.push({ key: 'require_member_pin', value: patch.requireMemberPin ? 'true' : 'false', updated_at: now });
     }
     if (patch.discountRules !== undefined) {
       rows.push({ key: 'discount_rules', value: JSON.stringify(patch.discountRules), updated_at: now });

@@ -7,6 +7,25 @@
 import { normalizeCardUid } from './crypto.ts';
 
 export type Ntag21xChipType = 'NTAG213' | 'NTAG215' | 'NTAG216';
+export type MemberCardChipType = Ntag21xChipType | 'MIFARE_CLASSIC_1K';
+
+export interface MifareBlock4WritePlan {
+  chipType: 'MIFARE_CLASSIC_1K';
+  expectedUid: string;
+  sector: 1;
+  block: 4;
+  tokenHex: string;
+}
+
+export type ParsedMemberCardTap =
+  | {
+      kind: 'MIFARE_CLASSIC_1K';
+      uid: string;
+      block4TokenHex: string;
+      chipType: 'MIFARE_CLASSIC_1K';
+      hardwareUid?: string;
+    }
+  | ({ kind: 'NTAG21X' } & ParsedNtag21xTap);
 
 export interface Ntag21xPageWrite {
   page: number;
@@ -155,6 +174,77 @@ export function buildNtag21xWritePlan(params: {
     ],
     existingPwdHex: params.existingPwdHex,
   };
+}
+
+export function parseMemberCardTapPayload(
+  raw: string,
+  extra?: {
+    hardwareUid?: string;
+    hardwareCounter?: number;
+    cardUid?: string;
+    block4TokenHex?: string;
+  },
+): ParsedMemberCardTap {
+  if (extra?.cardUid && extra?.block4TokenHex) {
+    const uid = normalizeCardUid(extra.cardUid);
+    const tok = extra.block4TokenHex.replace(/[:\s-]/g, '').toUpperCase();
+    if (!/^[0-9A-F]{32}$/.test(tok)) {
+      throw new Error('MIFARE Classic Block 4 token must be exactly 16 bytes (32 hex chars)');
+    }
+    return {
+      kind: 'MIFARE_CLASSIC_1K',
+      uid,
+      block4TokenHex: tok,
+      chipType: 'MIFARE_CLASSIC_1K',
+      hardwareUid: extra.hardwareUid ? normalizeCardUid(extra.hardwareUid) : uid,
+    };
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed.toUpperCase().startsWith('M1:')) {
+    const parts = trimmed.split(':');
+    if (parts.length !== 3) {
+      throw new Error('Invalid MIFARE Classic tap format (expected M1:<UID>:<32-HEX-TOKEN>)');
+    }
+    const uid = normalizeCardUid(parts[1]);
+    const tok = parts[2].replace(/[:\s-]/g, '').toUpperCase();
+    if (!/^[0-9A-F]{32}$/.test(tok)) {
+      throw new Error('Invalid MIFARE Classic Block 4 token (expected 32 hex chars)');
+    }
+    return {
+      kind: 'MIFARE_CLASSIC_1K',
+      uid,
+      block4TokenHex: tok,
+      chipType: 'MIFARE_CLASSIC_1K',
+      hardwareUid: extra?.hardwareUid ? normalizeCardUid(extra.hardwareUid) : undefined,
+    };
+  }
+
+  if (trimmed.startsWith('{')) {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const rawChip = String(obj.chip_type ?? obj.chipType ?? '').toUpperCase();
+    const rawB4 = String(obj.block4_token_hex ?? obj.block4TokenHex ?? '').trim();
+    if (rawChip === 'MIFARE_CLASSIC_1K' || rawB4) {
+      const uid = normalizeCardUid(String(obj.uid ?? obj.card_uid ?? ''));
+      const tok = rawB4.replace(/[:\s-]/g, '').toUpperCase();
+      if (!/^[0-9A-F]{32}$/.test(tok)) {
+        throw new Error('Invalid MIFARE Classic Block 4 token (expected 32 hex chars)');
+      }
+      return {
+        kind: 'MIFARE_CLASSIC_1K',
+        uid,
+        block4TokenHex: tok,
+        chipType: 'MIFARE_CLASSIC_1K',
+        hardwareUid: extra?.hardwareUid ? normalizeCardUid(extra.hardwareUid) : undefined,
+      };
+    }
+  }
+
+  const parsed = parseNtag21xTapPayload(trimmed, {
+    hardwareUid: extra?.hardwareUid,
+    hardwareCounter: extra?.hardwareCounter,
+  });
+  return { kind: 'NTAG21X', ...parsed };
 }
 
 export function parseNtag21xTapPayload(
