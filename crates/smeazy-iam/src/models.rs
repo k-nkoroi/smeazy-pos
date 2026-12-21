@@ -35,6 +35,28 @@ pub struct RegisterRequest {
     pub account_type: Option<String>,
     pub industry_package: Option<String>,
     pub activate_solopreneur: Option<bool>,
+    /// Serialized SMEazy POS License Number (SMZ-XXXX-XXXX-XXXX-XXXX), required for new company onboarding.
+    pub license_key: Option<String>,
+}
+
+/// Verified Ed25519 license activation record persisted atomically inside the company onboarding transaction.
+#[derive(Debug, Clone)]
+pub struct ActivatedLicenseInput {
+    pub license_id: String,
+    pub license_number_masked: String,
+    pub license_number_stored: String,
+    pub anon_company_id: String,
+    pub company_hash: String,
+    pub plan_code: String,
+    pub activation_date: String,
+    pub renewal_date: String,
+    pub grace_deadline_at: String,
+    pub grace_hours: i64,
+    pub status: String,
+    pub cert_version: i64,
+    pub signed_certificate: String,
+    pub last_seen_utc: String,
+    pub last_verified_at: String,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,6 +1,6 @@
 [package]
 name = "smeazy-api"
-version = "3.3.4"
+version = "4.0.0"
 edition = "2021"
 
 [lib]
@@ -37,3 +37,8 @@ smeazy-kitchen   = { workspace = true }
 smeazy-analytics = { workspace = true }
 smeazy-accommodation = { workspace = true }
 smeazy-tables    = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+base64 = { workspace = true }
+tower = { workspace = true, features = ["util"] }

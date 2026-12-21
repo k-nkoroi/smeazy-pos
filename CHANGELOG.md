@@ -4,6 +4,32 @@ All notable changes to SMEazy POS are documented in this file.
 
 ---
 
+## v4.0.0
+
+### Dynamic Event & Conference Venues (`migrations/1004_v4_0_0_dynamic_venues_and_updater.sql`)
+- **Replaced Hardcoded KES 3,000 Flat-Rate Conference Hall with Dynamic Managed Venues (`crates/smeazy-accommodation`, `frontend/src/pages/BookingsPage.tsx`, `PosOrderPage.tsx`, `wordpress-plugins/smeazy-bookings/`):**
+  - Added `event_venues` table (synced as table #36 in `crates/smeazy-api/src/sync.rs` and `supabase/full_schema.sql` / `reset_and_recreate.sql`) supporting unlimited event spaces (conference halls, boardrooms, gardens, lawns, poolside decks) with per-venue `capacity_pax`, `pricing_unit` (`HOURLY` | `HALF_DAY` | `FULL_DAY` | `PER_EVENT`), `rate_kes`, `deposit_pct`, `amenities`, and operational lifecycle (`READY` | `BOOKED` | `READYING` | `MAINTENANCE`).
+  - Added full `/venues` CRUD API (`GET/POST /venues`, `PUT/DELETE /venues/:id`, `PATCH /venues/:id/status`) with audit logging (`venue.create`, `venue.update`, `venue.status_change`, `venue.delete`), non-breaking migration of legacy `CONF-HALL` rows, optional manager `rate_override_kes`, and per-venue double-booking `409 Conflict` guards across POS and Bookings.
+  - Added **Venues Manager** tab inside `BookingsPage.tsx` mirroring the Accommodation Room board and upgraded the `smeazy-bookings` WordPress plugin (`v4.0.0`) with dynamic multi-venue selection and live per-venue calendars.
+
+### License-Gated Software Updater & Graceful Sidecar Shutdown (`crates/smeazy-api/src/internal.rs`, `src-tauri/src/lib.rs`, `SettingsPage.tsx`)
+- **Zero-GitHub License-Gated Release Channel:** Added `POST /wp-json/smeazy-licensing/v1/updates/check`, `GET /updates/manifest?token=...`, and `GET /updates/download?token=...` (Ed25519 `SMZCERT1` verification + 15-min HMAC download tokens + Tauri minisign `.sig` support in `smeazy-digital-catalog` v1.1.0 & `smeazy-licensing-engine` v1.1.0).
+- **Safe WAL-Checkpointed Sidecar Shutdown:** Added loopback-only, constant-time `X-Shutdown-Token` protected `POST /internal/shutdown` (`PRAGMA wal_checkpoint(TRUNCATE);` + graceful Axum shutdown) and `GET /internal/license-cert` in `smeazy-api`. Managed `CommandChild` inside `SidecarState` in `src-tauri/src/lib.rs`, wired `RunEvent::Exit` cleanup, and sequenced desktop updates (`download + verify signature -> graceful sidecar shutdown -> NSIS install -> relaunch`) with live multi-stage progress UI in `SettingsPage.tsx`.
+
+### Exact In-Browser POS Live Demo & Off-Site Cloudflare Pages Hosting (`VITE_DEMO_MODE=true`)
+- **Real React POS Mirror (`frontend/src/demo/`, `frontend/public/seed-data.json`):** Replaced the miniature HTML prototype with a dedicated `npm run build:demo` Vite build (`base: './'`, `HashRouter`, route-level `React.lazy` code splitting + vendor chunks + `AppErrorBoundary`, minified `seed-data.json`) seeded with **Savannah Breeze Resort & Grill** (136 orders, 6 RBAC roles with quick switcher & PINs, Executive 2×2 Menu Matrix, FEFO batches, two-stage WIP processing, 4 Dynamic Event Venues, 6 Accommodation Rooms, QR Table #14 call simulator, simulated PN532 1FA RFID checkout, and manual Cash/M-Pesa top-up verification). Zero network calls leave the browser; dead-code gated from desktop/Android builds.
+- **Fast Off-Site Hosting & Direct Redirect (`smeazy-digital-catalog` v1.1.0):** Added first-class **Off-Site Hosted Demo URL (Cloudflare Pages / Netlify / Vercel)** mode in **SMEazy Products → Edit** (defaulting to instant HTTP `302` redirect from `/{product-slug}/demo/` with `?buy_url=...` passed to `DemoRibbon.tsx`, keeping on-site Static Demo ZIP extraction as a collapsible fallback).
+
+### Members Program Offline / Manual Cash & M-Pesa Top-Ups + Verification
+- **Zero-Daraja Manual Top-Up Workflow (`supabase-members/schema.sql`, `store.ts`, `router.ts`, `modules/members-program/`):** Added `member_manual_topup_requests`, `member_ledger_txns.{payment_method,verified_by}`, configurable `manual_payment_instructions`, and PostgreSQL `FOR UPDATE` ACID RPCs `atomic_credit_manual_topup` & `atomic_approve_manual_topup_request` with strict duplicate M-Pesa confirmation code (`409 DUPLICATE_RECEIPT`) protection across both STK Push and manual channels.
+- **POS Cashier Verification & Offline Queue (`frontend/src/pages/MembersProgramPage.tsx`, `Sidebar.tsx`):** Added **Top-Ups & Verification** tab for direct counter Cash / offline M-Pesa point loading, a pending verification queue for Member Portal payment proofs (included in the Sidebar `Members` badge), and a durable `localStorage` offline outbox (`smeazy_offline_manual_topups_v1`) with deterministic idempotency keys that syncs automatically when connectivity returns.
+- **Member Portal Manual Proof Submission (`apps/member-portal/src/pages/MemberDashboard.tsx`, `wordpress-plugins/smeazy-members-portal/`):** Added **Manual M-Pesa / Cash** submission mode (default alongside M-Pesa STK Push) displaying venue payment instructions, live points preview, M-Pesa confirmation code entry, and submission status tracking (`PENDING` / `APPROVED` / `REJECTED`).
+
+### Pure `SaasLauncher` Child Theme & WXR 1.2 Site Import (`licensing-engine/`)
+- Replaced custom child theme with zero-custom-CSS `saaslauncher-structellect-child` inheriting 100% of `SaasLauncher` (`2.0.21`) styling, fixing the parent `style.css` child enqueue bug, preserving native FSE `wp:navigation`, overriding footer copyright dynamically (`All Rights reserved © Structellect Industries <year>`), adding native `styles/structellect-light.json` style variation, and shipping validated WXR 1.2 import `structellect-saaslauncher-import.xml`.
+
+---
+
 ## v3.3.4
 
 ### Member Points Checkout HTTP 415 Fix & Documentation Refresh

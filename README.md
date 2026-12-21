@@ -1,8 +1,8 @@
-# SMEazy POS — Offline-First Hospitality Point of Sale (v3.3.4)
+# SMEazy POS — Offline-First Hospitality Point of Sale (v4.0.0)
 
-A modular, production-grade point-of-sale and hospitality management platform built for bars, restaurants, pools, accommodation cottages, and conference venues. **100% offline-first**: the Rust API binary embeds SQLite and applies all schema migrations automatically on first run — no Docker, no local PostgreSQL, and no network connection required to trade. Ships natively for **Windows** and **Android** via Tauri 2, with LAN Network Pairing, dual concurrent Supabase cloud datastreams, auto-detecting **USB-Serial PN532** desktop RFID reader + built-in **Android NFC** for **MIFARE Classic 1K (M1)** and **NTAG 213/215/216** member cards, and turnkey WordPress 7.2 plugins for online bookings and the Member Portal.
+A modular, production-grade point-of-sale and hospitality management platform built for bars, restaurants, pools, accommodation cottages, and dynamic event/conference venues. **100% offline-first**: the Rust API binary embeds SQLite and applies all schema migrations automatically on first run — no Docker, no local PostgreSQL, and no network connection required to trade. Ships natively for **Windows** and **Android** via Tauri 2, with offline-first company licensing + license-gated desktop auto-updates (`https://smeazy.structellect.co.ke`), LAN Network Pairing, dual concurrent Supabase cloud datastreams, auto-detecting **USB-Serial PN532** desktop RFID reader + built-in **Android NFC** for **MIFARE Classic 1K (M1)** and **NTAG 213/215/216** member cards, manual/offline Cash & M-Pesa loyalty top-ups, an exact zero-network in-browser **Live Demo** (ready for Cloudflare Pages), and turnkey WordPress 7.2 plugins.
 
-> **Release history:** See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes from v2.1 through v3.3.4.
+> **Release history:** See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes from v2.1 through v4.0.0.
 
 ---
 
@@ -10,10 +10,12 @@ A modular, production-grade point-of-sale and hospitality management platform bu
 
 - **Offline-First POS & Floor Plan:** Color-coded tables, transfer/merge, table rename, per-item & cart discounts, Director's rates, split payments (Cash / M-Pesa / Card / Member Points), Customer Tabs with item-level settlement, Proforma Bills, Order Notes, customizable black-only thermal receipt templates, **Company Details & Logo Editor** in Settings, and 15-second PIN screen lock.
 - **Kitchen Display & Dual Inventory:** Real-time KDS dispatch, FEFO batch & expiry tracking, Purchase Orders, Ingredients with automatic **CoG/Unit** (`Cost / Per Unit`), One-step & Staged recipe production, Category deactivation/deletion, and scoped **Counter** vs **Kitchen** stock takes (flagging recipe-less Kitchen items as **Unmanaged**).
-- **Accommodation & Bookings Calendar:** System-managed `Accommodation` rooms (`Ready → Occupied → Readying (Key Returned) → Ready` with 11:00 AM sweeps), **Conference Hall** bookings at flat **KES 3,000/day**, strict API & POS double-booking prevention, interactive monthly **Bookings Calendar**, one-tap **Check In → POS Order**, and live **Unread Web Booking** notification flags.
+- **Accommodation, Dynamic Event Venues & Bookings Calendar:** System-managed `Accommodation` rooms (`Ready → Occupied → Readying (Key Returned) → Ready` with 11:00 AM sweeps), **Dynamic Manageable Event Venues** (`event_venues` CRUD with per-venue pricing units `HOURLY | HALF_DAY | FULL_DAY | PER_EVENT`, capacity, amenities, lifecycle statuses, and optional manager rate overrides), strict API & POS double-booking `409 Conflict` guards, interactive monthly **Bookings Calendar**, one-tap **Check In → POS Order**, and live **Unread Web Booking** notification flags.
+- **Offline-First Licensing & License-Gated Auto-Updater:** Single-company, unlimited-devices Ed25519 `SMZCERT1` licensing persisted locally inside `smeazy.db` with 12-month validity, 48-hour grace countdown, offline clock-rollback protection, and Axum `402` enforcement. Desktop updates stream from `https://smeazy.structellect.co.ke` via verified Ed25519 certificates + Tauri minisign `.sig` verification + loopback WAL-checkpointed graceful sidecar shutdown (`POST /internal/shutdown`).
 - **Dual Concurrent Cloud Datastreams (Zero AWS Required):**
-  - **Datastream 1 (Supabase Project 1 — Core POS Sync & Online Bookings):** Bidirectional 35-table mirror for POS backup, pull-only **Remote Executive Portal** JSON snapshots on Android/Windows, and live website room/conference bookings via WordPress.
-  - **Datastream 2 (2nd Free-Tier Supabase Project — Members' Loyalty & RFID Points Wallet):** Strictly isolated points wallet (`supabase-members/`) with PostgreSQL `FOR UPDATE` ACID RPCs, M-Pesa Daraja STK Push top-ups, **Zero-CORS Rust proxy** (`POST /members-cloud/proxy`), **Website Membership Applications → POS Staff Approval**, auto-detecting **CH340 USB-Serial PN532** (`115200` baud) + **built-in Android NFC** for **MIFARE Classic 1K (M1)** (primary, Sector 1 Block 4 HMAC token) and **NTAG 213/215/216** cards, **1FA tap-to-pay checkout by default** (with optional toggleable 4-digit Member PIN 2FA and pre-charge insufficient-points guard), automatic Cashier+/Waitstaff POS authorization, and an optional AWS SAM fallback (`infra/members-program/`).
+  - **Datastream 1 (Supabase Project 1 — Core POS Sync & Online Bookings):** Bidirectional **36-table** mirror for POS backup, pull-only **Remote Executive Portal** JSON snapshots on Android/Windows, and live website room & dynamic event venue bookings via WordPress.
+  - **Datastream 2 (2nd Free-Tier Supabase Project — Members' Loyalty & RFID Points Wallet):** Strictly isolated points wallet (`supabase-members/`) with PostgreSQL `FOR UPDATE` ACID RPCs, **Manual / Offline Cash & M-Pesa Top-Ups + Cashier Verification Queue + Offline Sync Outbox** (zero Daraja dependency!) alongside optional M-Pesa Daraja STK Push, **Zero-CORS Rust proxy** (`POST /members-cloud/proxy`), **Website Membership Applications → POS Staff Approval**, auto-detecting **CH340 USB-Serial PN532** (`115200` baud) + **built-in Android NFC** for **MIFARE Classic 1K (M1)** (primary, Sector 1 Block 4 HMAC token) and **NTAG 213/215/216** cards, **1FA tap-to-pay checkout by default** (with optional toggleable 4-digit Member PIN 2FA and pre-charge insufficient-points guard), automatic Cashier+/Waitstaff POS authorization, and an optional AWS SAM fallback (`infra/members-program/`).
+- **Exact In-Browser Live Demo (`VITE_DEMO_MODE=true`):** Builds the real React POS app (`cd frontend && npm run build:demo`) over an isolated per-visitor browser JSON store (`seed-data.json`), ready for fast off-site hosting on **Cloudflare Pages** (with WordPress `302` direct redirect) or on-site static hosting.
 - **Role-Based Security & Complete Audit Trail:** Append-only `audit_logs` covering every state-changing action, CSV/JSON export, Refund/Reversal approval workflow, and strict separation between **Owner**, **Executive**, **Admin**, **Cashier**, **Storekeeper**, and **Waitstaff**.
 
 ---
@@ -24,28 +26,29 @@ A modular, production-grade point-of-sale and hospitality management platform bu
 smeazy-pos/
 ├── crates/
 │   ├── smeazy-domain          # Shared types (Money, roles, statuses)
-│   ├── smeazy-common          # HTTP helpers, JWT middleware, audit trail, test fixtures
+│   ├── smeazy-common          # HTTP helpers, JWT middleware, Ed25519 SMZCERT1 licensing, audit trail, test fixtures
 │   ├── smeazy-iam             # Auth, PIN login, staff/roles, registers, settings, business profile & logo, members config
 │   ├── smeazy-inventory       # Products, ingredients (CoG/Unit), recipes, FEFO batches, POs, scoped stock takes
 │   ├── smeazy-pos             # Open orders, split checkout, tabs, refunds, receipts, space guards
 │   ├── smeazy-tables          # Floor plan CRUD, rename, transfer, merge, QR service requests
 │   ├── smeazy-kitchen         # Kitchen Display tickets & per-item dispatch
-│   ├── smeazy-accommodation   # System-managed rooms, Conference Hall (KES 3,000), Bookings Calendar & check-in
+│   ├── smeazy-accommodation   # System-managed rooms, dynamic Event Venues CRUD, Bookings Calendar & check-in
 │   ├── smeazy-analytics       # Revenue, product/category/staff analytics & Executive Insights
-│   └── smeazy-api             # Axum binary + 35-table Supabase sync engine + Zero-CORS Members Cloud proxy
-├── migrations/                # Auto-applied SQLite migrations (001 through 1002)
-├── frontend/                  # React + Vite + TypeScript POS & Dashboard UI
-├── src-tauri/                 # Tauri 2 Windows & Android shell
+│   └── smeazy-api             # Axum binary + 36-table Supabase sync + Zero-CORS Members proxy + license guard + loopback shutdown
+├── migrations/                # Auto-applied SQLite migrations (001 through 1004)
+├── frontend/                  # React + Vite + TypeScript POS, Dashboard UI & VITE_DEMO_MODE Live Demo
+├── src-tauri/                 # Tauri 2 Windows & Android shell (license-gated updater, graceful sidecar shutdown)
 │   ├── src/pn532_serial.rs    # Desktop CH340 USB-Serial PN532 driver (MIFARE Classic 1K Block 4 + NTAG 21x)
 │   └── gen/android/...        # Native Android NFC (`SmeazyNfcBridge.kt`: MifareClassic + NfcA NTAG 21x)
+├── licensing-engine/          # Isolated WordPress portal, licensing server, SaasLauncher child theme, WXR import & Cloudflare D1 backup
 ├── supabase/
-│   ├── full_schema.sql        # Project 1 schema (35 tables + RLS + public WordPress booking RPCs)
+│   ├── full_schema.sql        # Project 1 schema (36 tables + RLS + public WordPress booking & venue RPCs)
 │   └── reset_and_recreate.sql # Clean drop-and-recreate script for conflicted Project 1 databases
-├── supabase-members/          # Datastream 2: 2nd Free-Tier Supabase backend (schema + 3 Edge Functions)
+├── supabase-members/          # Datastream 2: 2nd Free-Tier Supabase backend (manual Cash/M-Pesa + STK Push + 3 Edge Functions)
 ├── modules/members-program/   # Isolated PosLoyaltyAdapter, M1/NTAG 21x crypto & write-plan, NFC bridge
 ├── apps/member-portal/        # Member Portal source (also builds Shadow DOM assets for the WP plugin)
 ├── wordpress-plugins/
-│   ├── smeazy-bookings/       # WP Plugin #1: [smeazy_bookings] multi-step Room & Conference Hall calendar
+│   ├── smeazy-bookings/       # WP Plugin #1: [smeazy_bookings] multi-step Room & Dynamic Event Venue calendar
 │   └── smeazy-members-portal/ # WP Plugin #2: [smeazy_members_portal] Shadow DOM Member Portal plugin
 ├── infra/members-program/     # Optional AWS SAM serverless fallback (full M1 & NTAG 21x parity)
 ├── tools/card-provisioner/    # Desktop CLI & simulators for USB-Serial PN532 (M1) and ACS ACR122U (NTAG 21x)
@@ -83,15 +86,16 @@ $env:JWT_SECRET    = "replace-with-a-random-32-char-secret"
 ```powershell
 cd frontend
 npm install
-npm run dev      # Dev server on http://localhost:3000
-npm run build    # Production type-check + Vite bundle
+npm run dev        # Dev server on http://localhost:3000
+npm run build      # Production type-check + Vite bundle
+npm run build:demo # Exact zero-network Live Demo into frontend/dist-demo/ (for Cloudflare Pages)
 ```
 
 ### 3. First-Time Onboarding, Company Profile & Catalog Import
 
-1. Open `http://localhost:3000/register`, create the Owner account, and enter your business name & logo. You can edit your **Business Name**, **Registration Number**, and **Company Logo** anytime later in **Settings → Company Details & Logo**.
+1. Open `http://localhost:3000/register`, create the Owner account, activate your License Number (`SMZ-...`), and enter your business name & logo. You can edit your **Business Name**, **Registration Number**, and **Company Logo** anytime later in **Settings → Company Details & Logo**.
 2. Import your catalog under **Inventory → Import CSV** (supports `seeds/products_cotr.csv`, WooCommerce exports, or SMEazy normalized CSV).
-3. Create Accommodation Rooms under **Accommodation → Add Room** (never via Inventory). The **Conference Hall** (KES 3,000 flat/day) is automatically provisioned the first time you open **Bookings**.
+3. Create Accommodation Rooms under **Accommodation → Add Room** (never via Inventory) and configure your **Event & Conference Venues** under **Bookings → Venues Manager**.
 
 ---
 
@@ -111,7 +115,7 @@ If an earlier version of SMEazy POS created tables in Supabase Project 1 whose c
 
 1. Make a backup copy of `smeazy.db` on your main POS PC (for extra safety).
 2. Open Supabase Project 1 → **SQL Editor**, paste the full contents of [`supabase/reset_and_recreate.sql`](./supabase/reset_and_recreate.sql), and click **Run**.
-   - This drops all 35 SMEazy tables in reverse foreign-key order (`DROP TABLE ... CASCADE`), recreates the clean schema, enables RLS policies, installs the 4 public WordPress booking RPCs, and reloads the PostgREST schema cache (`NOTIFY pgrst, 'reload schema'`).
+   - This drops all 36 SMEazy tables in reverse foreign-key order (`DROP TABLE ... CASCADE`), recreates the clean schema, enables RLS policies, installs the public WordPress booking & dynamic event venue RPCs, and reloads the PostgREST schema cache (`NOTIFY pgrst, 'reload schema'`).
 3. Return to SMEazy POS → **Settings → Supabase Cloud Database Sync** and click **Sync Now / Push to Cloud**. All local records push cleanly with zero structural conflicts.
 
 ---
@@ -120,7 +124,7 @@ If an earlier version of SMEazy POS created tables in Supabase Project 1 whose c
 
 Both plugins in [`wordpress-plugins/`](./wordpress-plugins/) are completely self-contained (zero Node build or Cloudflare required on HostAfrica).
 
-### Plugin 1: `SMEazy Bookings` (Online Room & Conference Hall Calendar)
+### Plugin 1: `SMEazy Bookings` (Online Room & Dynamic Event Venues Calendar)
 
 1. Zip [`wordpress-plugins/smeazy-bookings/`](./wordpress-plugins/smeazy-bookings/) into `smeazy-bookings.zip`.
 2. In WordPress Admin → **Plugins → Add New → Upload Plugin** → upload `smeazy-bookings.zip` → **Activate**.
@@ -132,7 +136,7 @@ Both plugins in [`wordpress-plugins/`](./wordpress-plugins/) are completely self
    ```text
    [smeazy_bookings]
    ```
-5. Visitors step through **Space Type (Room vs Conference Hall KES 3,000 flat)** → **Choose Room** (only shown for rooms) → **Live Availability Calendar** → **Contact Details**. Submitted bookings sync directly into SMEazy POS **Bookings**, triggering the Sidebar unread notification flag and highlighting the calendar date.
+5. Visitors step through **Space Type (Room vs Event / Conference Venue)** → **Choose Room or Venue** (with live rate, pricing unit, capacity & amenities) → **Live Availability Calendar** → **Contact Details**. Submitted bookings sync directly into SMEazy POS **Bookings**, triggering the Sidebar unread notification flag and highlighting the calendar date.
 
 ### Plugin 2: `SMEazy Members Portal` (Shadow DOM Embed + POS Approval Queue)
 
@@ -157,6 +161,9 @@ See [`supabase-members/README.md`](./supabase-members/README.md) for the complet
 - **Supported Card Hardware & Readers:**
   - **Primary Desktop Hardware:** CH340 USB-Serial **PN532** reader (`VID: 1A86`, `PID: 7523`, `115200` baud — auto-detected with optional manual COM override in **Settings** and **Members → RFID Card Provisioner**) writing a server-derived 16-byte HMAC token to **MIFARE Classic 1K (M1) Sector 1, Block 4** with resilient `Key A/B` fallback and read-back verification (Block 0 and Sector Trailers are hard-blocked so cards cannot be bricked).
   - **Native Android NFC & NTAG 21x:** Any NFC-enabled Android device running SMEazy POS natively reads and provisions both **MIFARE Classic 1K (M1)** and **NTAG 213/215/216** cards via `SmeazyNfcBridge.kt`.
+- **Manual / Offline Cash & M-Pesa Top-Ups + Verification (Zero Daraja Required):**
+  - Cashiers+ can credit points directly at reception in **Members → Top-Ups & Verification** for **Cash** or **Offline M-Pesa** (with strict duplicate M-Pesa confirmation code blocking and an automatic offline queue when internet drops).
+  - Members can also submit offline M-Pesa confirmation codes or Cash notices from the **Member Portal** for one-click cashier verification inside SMEazy POS (included in the Sidebar `Members` badge). Credited points immediately power the standard RFID card redemption workflow.
 - **Streamlined 1FA Checkout (Optional 2FA Toggle):**
   - By default (`require_member_pin = false`), tapping a member's RFID card at POS checkout verifies the card, previews the member's balance and discounted total, and automatically settles the bill under the `member_points` tender (or blocks charging with exact shortfall details if points are insufficient).
   - Cashiers+ can toggle **Require Member 4-Digit PIN at Checkout (Optional 2FA)** on or off anytime under **Members → Discounts & Security**.
@@ -167,25 +174,11 @@ See [`supabase-members/README.md`](./supabase-members/README.md) for the complet
 
 ---
 
-## Building & Publishing Releases (GitHub Actions / Tauri 2)
+## Building & Publishing Releases (License-Gated Updater & Tauri 2)
 
-`.github/workflows/build.yml` builds the Rust sidecar (`smeazy-api-x86_64-pc-windows-msvc.exe`), compiles the React frontend, signs the Windows installer, and publishes a GitHub Release with `latest.json` for in-app **Settings → Software Update**.
+Desktop updates are served strictly from `https://smeazy.structellect.co.ke` via the license-gated release channel (`smeazy-licensing-engine` + `smeazy-digital-catalog` in [`licensing-engine/`](./licensing-engine/)). `.github/workflows/build.yml` also supports signed CI builds with `TAURI_SIGNING_PRIVATE_KEY` matching `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
 
-### One-Time Signing Setup
-
-1. Generate a signing keypair: `cargo tauri signer generate -w ~/.tauri/smeazy-pos.key`
-2. Paste the **public key** into `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`.
-3. Add `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) in GitHub **Settings → Secrets and variables → Actions**.
-4. Enable **Read and write permissions** under **Settings → Actions → General → Workflow permissions**.
-
-### Trigger a Versioned Release
-
-```bash
-git tag -a v3.3.4 -m "Release v3.3.4"
-git push origin main v3.3.4
-```
-
-See [`TAURI-BUILD-GUIDE.md`](./TAURI-BUILD-GUIDE.md) for local Windows & Android APK build instructions.
+See [`TAURI-BUILD-GUIDE.md`](./TAURI-BUILD-GUIDE.md) for local Windows & Android builds and [`licensing-engine/README.md`](./licensing-engine/README.md) for hosting the licensing portal and Cloudflare Pages Live Demo.
 
 ---
 
@@ -193,10 +186,10 @@ See [`TAURI-BUILD-GUIDE.md`](./TAURI-BUILD-GUIDE.md) for local Windows & Android
 
 All protected routes require `Authorization: Bearer <jwt_token>`.
 
-| Group                         | Key Endpoints                                                                                                                                                                                                                                                                    |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Auth, Company & Settings**  | `POST /auth/register`, `POST /auth/login`, `POST /auth/pin-login`, `GET /auth/me`, `GET/PUT /auth/business`, `GET/PUT /settings`, `GET /payment-config`, `GET/PUT /members-config`, `POST /members-cloud/proxy`                                                                   |
-| **Accommodation & Bookings**  | `GET/POST /accommodation/rooms`, `PUT/DELETE /accommodation/rooms/:item_id`, `PUT /accommodation/rooms/:item_id/{ready,readying,occupied}`, `GET/POST /bookings`, `GET /bookings/unread-count`, `GET /bookings/availability`, `POST /bookings/:id/{check-in,acknowledge,cancel}` |
-| **POS & Floor**               | `GET/POST /tables`, `PUT/DELETE /tables/:id`, `POST /tables/{transfer,merge}`, `GET/POST /pos/orders`, `POST /pos/orders/:id/{items,kitchen,checkout,pay,settle,void,discount}`                                                                                                  |
-| **Inventory & KDS**           | `GET/POST /inventory/categories`, `GET/POST /inventory/items`, `PUT /inventory/items/:id/recipe`, `POST /inventory/stocktakes`, `GET /kitchen/orders`, `PUT /kitchen/items/:id/dispatch`                                                                                         |
-| **Analytics, Refunds & Sync** | `GET /analytics/{revenue,products,categories,staff,executive}`, `GET/POST /pos/refund-requests`, `POST /sync/{now,push,pull,bootstrap}`, `GET /audit-logs`                                                                                                                       |
+| Group                             | Key Endpoints                                                                                                                                                                                                                                                                                                  |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Auth, Company & Licensing**     | `POST /auth/register`, `POST /auth/login`, `POST /auth/pin-login`, `GET /auth/me`, `GET/PUT /auth/business`, `GET/PUT /settings`, `GET/PUT /members-config`, `POST /members-cloud/proxy`, `GET /license/status`, `POST /license/{refresh,apply-token,activate-existing}`                                         |
+| **Rooms, Event Venues & Bookings**| `GET/POST /accommodation/rooms`, `PUT/DELETE /accommodation/rooms/:item_id`, `PUT /accommodation/rooms/:item_id/{ready,readying,occupied}`, `GET/POST /venues`, `PUT/DELETE /venues/:id`, `PATCH /venues/:id/status`, `GET/POST /bookings`, `GET /bookings/{unread-count,availability}`, `POST /bookings/:id/{check-in,acknowledge,cancel}` |
+| **POS & Floor**                   | `GET/POST /tables`, `PUT/DELETE /tables/:id`, `POST /tables/{transfer,merge}`, `GET/POST /pos/orders`, `POST /pos/orders/:id/{items,kitchen,checkout,pay,settle,void,discount}`                                                                                                                                |
+| **Inventory & KDS**               | `GET/POST /inventory/categories`, `GET/POST /inventory/items`, `PUT /inventory/items/:id/recipe`, `POST /inventory/stocktakes`, `GET /kitchen/orders`, `PUT /kitchen/items/:id/dispatch`                                                                                                                       |
+| **Analytics, Refunds & Sync**     | `GET /analytics/{revenue,products,categories,staff,executive}`, `GET/POST /pos/refund-requests`, `POST /sync/{now,push,pull,bootstrap}`, `GET /audit-logs`                                                                                                                                                     |

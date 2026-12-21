@@ -55,6 +55,9 @@ pub async fn verify_pin(State(s): State<IamState>, Extension(ctx): Extension<Ten
 pub async fn me(Extension(ctx): Extension<TenantContext>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "user_id": ctx.user_id, "tenant_id": ctx.tenant_id, "business_id": ctx.business_id, "role": ctx.role }))
 }
+pub async fn logout() -> (StatusCode, Json<ApiResponse<serde_json::Value>>) {
+    ApiResponse::ok(serde_json::json!({ "logged_out": true }))
+}
 pub async fn get_business(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>) -> Result<(StatusCode, Json<ApiResponse<BusinessPublic>>), ApiError> {
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     Ok(ApiResponse::ok(s.get_business(&bid).await?))

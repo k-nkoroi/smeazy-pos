@@ -393,6 +393,8 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         has_pin: Boolean(member.pin_hash),
         always_require_pin: Boolean(member.always_require_pin),
         pin_threshold_points: settings.pinThresholdPoints,
+        kes_to_points_rate: settings.kesToPointsRate,
+        manual_payment_instructions: settings.manualPaymentInstructions,
         cards: cards.map((c) => ({
           card_uid: c.card_uid,
           chip_type: c.chip_type,
@@ -421,8 +423,114 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
           kes_equivalent: Number(t.kes_equivalent),
           pos_order_id: t.pos_order_id ?? undefined,
           mpesa_receipt: t.mpesa_receipt ?? undefined,
+          receipt_ref: t.receipt_ref ?? undefined,
+          payment_method: t.payment_method ?? undefined,
+          verified_by: t.verified_by ?? undefined,
           idempotency_key: t.idempotency_key,
           notes: t.notes ?? undefined,
+        })),
+      });
+    }
+
+    if (method === 'POST' && route === '/v1/wallet/manual-topup-request') {
+      const body = (await req.json().catch(() => ({}))) as {
+        amount_kes?: unknown;
+        payment_method?: unknown;
+        payment_reference?: unknown;
+        payer_phone?: unknown;
+        notes?: unknown;
+      };
+      const amountKes = Number(body.amount_kes);
+      const paymentMethod = String(body.payment_method ?? 'MPESA_MANUAL').trim().toUpperCase();
+      const paymentReference = String(body.payment_reference ?? '').trim().toUpperCase();
+      const payerPhone = String(body.payer_phone ?? '').trim();
+
+      if (!Number.isFinite(amountKes) || amountKes <= 0 || amountKes > 500_000) {
+        return errJson(400, 'BAD_REQUEST', 'amount_kes must be a positive amount up to 500,000 KES');
+      }
+      if (paymentMethod !== 'MPESA_MANUAL' && paymentMethod !== 'CASH') {
+        return errJson(400, 'BAD_REQUEST', 'payment_method must be MPESA_MANUAL or CASH');
+      }
+      if (paymentMethod === 'MPESA_MANUAL' && !/^[A-Z0-9]{6,20}$/.test(paymentReference)) {
+        return errJson(
+          400,
+          'BAD_REQUEST',
+          'Enter a valid M-Pesa confirmation code (6–20 letters/numbers, e.g. TL48ABCD9X)',
+        );
+      }
+
+      const [settings, member] = await Promise.all([
+        deps.store.getProgramSettings(),
+        resolveOrBootstrapMember(deps.store, caller),
+      ]);
+      if (member.status !== 'ACTIVE') {
+        return errJson(403, 'WALLET_FROZEN', 'Wallet is currently frozen; unfreeze before submitting top-ups');
+      }
+
+      if (paymentMethod === 'MPESA_MANUAL') {
+        const dup = await deps.store.hasMpesaReceiptBeenUsed(paymentReference);
+        if (dup) {
+          return errJson(
+            409,
+            'DUPLICATE_RECEIPT',
+            `M-Pesa confirmation code ${paymentReference} has already been submitted or credited`,
+          );
+        }
+      }
+
+      const pointsExpected = Math.max(1, Math.round(amountKes * settings.kesToPointsRate));
+      const created = await deps.store.createManualTopUpRequest({
+        member_id: member.member_id,
+        payment_method: paymentMethod as 'MPESA_MANUAL' | 'CASH',
+        amount_kes: amountKes,
+        points_expected: pointsExpected,
+        payment_reference: paymentReference || null,
+        payer_phone: payerPhone || member.phone,
+        notes: typeof body.notes === 'string' ? body.notes.trim() || null : null,
+      });
+
+      return json(201, {
+        request_id: created.request_id,
+        member_id: created.member_id,
+        member_name: member.name,
+        member_phone: member.phone,
+        payment_method: created.payment_method,
+        amount_kes: Number(created.amount_kes),
+        points_expected: created.points_expected,
+        payment_reference: created.payment_reference ?? undefined,
+        payer_phone: created.payer_phone ?? undefined,
+        notes: created.notes ?? undefined,
+        status: created.status,
+        created_at: created.created_at,
+      });
+    }
+
+    if (method === 'GET' && route === '/v1/wallet/manual-topup-requests') {
+      const [settings, member] = await Promise.all([
+        deps.store.getProgramSettings(),
+        resolveOrBootstrapMember(deps.store, caller),
+      ]);
+      const rows = await deps.store.listManualTopUpRequestsByMember(member.member_id, 50);
+      return json(200, {
+        kes_to_points_rate: settings.kesToPointsRate,
+        manual_payment_instructions: settings.manualPaymentInstructions,
+        items: rows.map((r) => ({
+          request_id: r.request_id,
+          member_id: r.member_id,
+          member_name: member.name,
+          member_phone: member.phone,
+          payment_method: r.payment_method,
+          amount_kes: Number(r.amount_kes),
+          points_expected: r.points_expected,
+          payment_reference: r.payment_reference ?? undefined,
+          payer_phone: r.payer_phone ?? undefined,
+          notes: r.notes ?? undefined,
+          status: r.status,
+          reviewed_by: r.reviewed_by ?? undefined,
+          reviewed_at: r.reviewed_at ?? undefined,
+          review_notes: r.review_notes ?? undefined,
+          txn_id: r.txn_id ?? undefined,
+          created_at: r.created_at,
         })),
       });
     }
@@ -1075,6 +1183,245 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       return json(200, { request_id: requestId, status: 'REJECTED' });
     }
 
+    // ── MANUAL / OFFLINE CASH & M-PESA TOP-UPS + VERIFICATION QUEUE (Cashier+) ──
+    if (method === 'POST' && route === '/v1/members/manual-topup') {
+      const body = (await req.json().catch(() => ({}))) as {
+        member_id?: string;
+        payment_method?: string;
+        amount_kes?: unknown;
+        payment_reference?: string;
+        idempotency_key?: string;
+        notes?: string;
+      };
+      const memberId = String(body.member_id ?? '').trim();
+      const paymentMethod = String(body.payment_method ?? 'CASH').trim().toUpperCase();
+      const amountKes = Number(body.amount_kes);
+      const rawRef = String(body.payment_reference ?? '').trim().toUpperCase();
+      const idempotencyKey = String(body.idempotency_key ?? '').trim();
+      const notes = String(body.notes ?? '').trim();
+
+      if (!memberId) return errJson(400, 'BAD_REQUEST', 'member_id is required');
+      if (paymentMethod !== 'MPESA_MANUAL' && paymentMethod !== 'CASH') {
+        return errJson(400, 'BAD_REQUEST', 'payment_method must be MPESA_MANUAL or CASH');
+      }
+      if (!Number.isFinite(amountKes) || amountKes <= 0 || amountKes > 500_000) {
+        return errJson(400, 'BAD_REQUEST', 'amount_kes must be positive and <= 500,000');
+      }
+      if (paymentMethod === 'MPESA_MANUAL' && !/^[A-Z0-9]{6,20}$/.test(rawRef)) {
+        return errJson(
+          400,
+          'BAD_REQUEST',
+          'M-Pesa confirmation code (6–20 letters/numbers) is required for manual M-Pesa top-ups',
+        );
+      }
+
+      const [settings, member] = await Promise.all([
+        deps.store.getProgramSettings(),
+        deps.store.getMemberById(memberId),
+      ]);
+      if (!member) return errJson(404, 'MEMBER_NOT_FOUND', 'Member not found');
+      if (member.status !== 'ACTIVE') return errJson(403, 'WALLET_FROZEN', 'Member wallet is frozen');
+
+      const pointsToCredit = Math.max(1, Math.round(amountKes * settings.kesToPointsRate));
+      const effectiveRef =
+        rawRef || (paymentMethod === 'CASH' ? `CASH-${nowFn().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomUUID().slice(0, 4).toUpperCase()}` : '');
+      const effectiveIdem = idempotencyKey || `MANUAL_TXN#${crypto.randomUUID()}`;
+      const verifiedBy = caller.name || caller.email || caller.id;
+
+      const rpcRes = await deps.store.atomicCreditManualTopUp({
+        memberId,
+        paymentMethod: paymentMethod as 'MPESA_MANUAL' | 'CASH',
+        amountKes,
+        pointsToCredit,
+        paymentReference: effectiveRef,
+        idempotencyKey: effectiveIdem,
+        verifiedBy,
+        notes:
+          notes ||
+          `Manual ${paymentMethod === 'CASH' ? 'Cash' : 'M-Pesa'} top-up verified by ${verifiedBy}`,
+      });
+
+      if (!rpcRes.ok) {
+        if (rpcRes.code === 'DUPLICATE_RECEIPT') {
+          return errJson(409, 'DUPLICATE_RECEIPT', rpcRes.message || 'M-Pesa confirmation code already credited');
+        }
+        if (rpcRes.code === 'WALLET_FROZEN') {
+          return errJson(403, 'WALLET_FROZEN', rpcRes.message || 'Member wallet is frozen');
+        }
+        if (rpcRes.code === 'MEMBER_NOT_FOUND') {
+          return errJson(404, 'MEMBER_NOT_FOUND', rpcRes.message || 'Member not found');
+        }
+        return errJson(400, rpcRes.code || 'BAD_REQUEST', rpcRes.message || 'Manual top-up failed');
+      }
+
+      return json(200, {
+        ok: true,
+        already_processed: Boolean(rpcRes.already_processed),
+        member_id: member.member_id,
+        member_name: member.name,
+        payment_method: paymentMethod,
+        payment_reference: effectiveRef,
+        amount_kes: amountKes,
+        points_credited: pointsToCredit,
+        new_balance: rpcRes.new_balance ?? member.points_balance + pointsToCredit,
+        txn_id: rpcRes.txn_id,
+        verified_by: verifiedBy,
+      });
+    }
+
+    if (method === 'GET' && route === '/v1/members/topup-requests') {
+      const rawStatus = (url.searchParams.get('status') ?? 'PENDING').trim().toUpperCase();
+      const statusFilter =
+        rawStatus === 'ALL'
+          ? undefined
+          : rawStatus === 'APPROVED' || rawStatus === 'REJECTED'
+            ? (rawStatus as 'APPROVED' | 'REJECTED')
+            : ('PENDING' as const);
+      const rows = await deps.store.listManualTopUpRequests(statusFilter, 100);
+      const pendingRows =
+        statusFilter === 'PENDING'
+          ? rows
+          : await deps.store.listManualTopUpRequests('PENDING', 100);
+
+      const memberCache = new Map<string, MemberProfileRow | null>();
+      const enriched = await Promise.all(
+        rows.map(async (r) => {
+          if (!memberCache.has(r.member_id)) {
+            memberCache.set(r.member_id, await deps.store.getMemberById(r.member_id));
+          }
+          const m = memberCache.get(r.member_id);
+          return {
+            request_id: r.request_id,
+            member_id: r.member_id,
+            member_name: m?.name ?? 'Member',
+            member_phone: m?.phone ?? r.payer_phone ?? '',
+            payment_method: r.payment_method,
+            amount_kes: Number(r.amount_kes),
+            points_expected: r.points_expected,
+            payment_reference: r.payment_reference ?? undefined,
+            payer_phone: r.payer_phone ?? undefined,
+            notes: r.notes ?? undefined,
+            status: r.status,
+            reviewed_by: r.reviewed_by ?? undefined,
+            reviewed_at: r.reviewed_at ?? undefined,
+            review_notes: r.review_notes ?? undefined,
+            txn_id: r.txn_id ?? undefined,
+            created_at: r.created_at,
+          };
+        }),
+      );
+
+      return json(200, {
+        pending_count: pendingRows.length,
+        items: enriched,
+      });
+    }
+
+    if (
+      method === 'POST' &&
+      (route === '/v1/members/topup-requests/approve' ||
+        /^\/v1\/members\/topup-requests\/[^/]+\/approve$/.test(route))
+    ) {
+      const body = (await req.json().catch(() => ({}))) as {
+        request_id?: string;
+        review_notes?: string;
+      };
+      const pathMatch = route.match(/^\/v1\/members\/topup-requests\/([^/]+)\/approve$/);
+      const requestId = String(pathMatch?.[1] ?? body.request_id ?? '').trim();
+      if (!requestId) return errJson(400, 'BAD_REQUEST', 'request_id is required');
+
+      const pending = await deps.store.getManualTopUpRequestById(requestId);
+      if (!pending) return errJson(404, 'NOT_FOUND', 'Manual top-up request not found');
+      if (pending.status !== 'PENDING') {
+        return errJson(409, 'ALREADY_REVIEWED', `Request has already been ${pending.status.toLowerCase()}`);
+      }
+
+      const settings = await deps.store.getProgramSettings();
+      const pointsToCredit = Math.max(
+        1,
+        Math.round(Number(pending.amount_kes) * settings.kesToPointsRate),
+      );
+      const reviewedBy = caller.name || caller.email || caller.id;
+      const rpcRes = await deps.store.atomicApproveManualTopUpRequest({
+        requestId,
+        pointsToCredit,
+        reviewedBy,
+        reviewNotes: body.review_notes?.trim() || null,
+      });
+
+      if (!rpcRes.ok) {
+        if (rpcRes.code === 'DUPLICATE_RECEIPT') {
+          return errJson(409, 'DUPLICATE_RECEIPT', rpcRes.message || 'M-Pesa confirmation code already credited');
+        }
+        if (rpcRes.code === 'ALREADY_REVIEWED') {
+          return errJson(409, 'ALREADY_REVIEWED', rpcRes.message || 'Request already reviewed');
+        }
+        if (rpcRes.code === 'WALLET_FROZEN') {
+          return errJson(403, 'WALLET_FROZEN', rpcRes.message || 'Member wallet is frozen');
+        }
+        return errJson(400, rpcRes.code || 'BAD_REQUEST', rpcRes.message || 'Could not approve top-up');
+      }
+
+      const member = await deps.store.getMemberById(pending.member_id);
+      const cards = member ? await deps.store.listCardsByMember(member.member_id) : [];
+
+      return json(200, {
+        request_id: requestId,
+        status: 'APPROVED',
+        points_credited: rpcRes.points_credited ?? pointsToCredit,
+        new_balance: rpcRes.new_balance ?? member?.points_balance ?? 0,
+        txn_id: rpcRes.txn_id,
+        member: member
+          ? {
+              member_id: member.member_id,
+              phone: member.phone,
+              name: member.name,
+              status: member.status,
+              points_balance: member.points_balance,
+              has_pin: Boolean(member.pin_hash),
+              always_require_pin: Boolean(member.always_require_pin),
+              pin_threshold_points: settings.pinThresholdPoints,
+              cards: cards.map((c) => ({
+                card_uid: c.card_uid,
+                chip_type: c.chip_type,
+                status: c.status,
+                last_ctr: c.last_ctr,
+                provisioned_at: c.provisioned_at,
+                revoked_at: c.revoked_at ?? undefined,
+                label: c.label ?? undefined,
+              })),
+            }
+          : undefined,
+      });
+    }
+
+    if (
+      method === 'POST' &&
+      (route === '/v1/members/topup-requests/reject' ||
+        /^\/v1\/members\/topup-requests\/[^/]+\/reject$/.test(route))
+    ) {
+      const body = (await req.json().catch(() => ({}))) as {
+        request_id?: string;
+        reason?: string;
+      };
+      const pathMatch = route.match(/^\/v1\/members\/topup-requests\/([^/]+)\/reject$/);
+      const requestId = String(pathMatch?.[1] ?? body.request_id ?? '').trim();
+      if (!requestId) return errJson(400, 'BAD_REQUEST', 'request_id is required');
+
+      const pending = await deps.store.getManualTopUpRequestById(requestId);
+      if (!pending) return errJson(404, 'NOT_FOUND', 'Manual top-up request not found');
+      if (pending.status !== 'PENDING') {
+        return errJson(409, 'ALREADY_REVIEWED', `Request has already been ${pending.status.toLowerCase()}`);
+      }
+
+      await deps.store.rejectManualTopUpRequest(
+        requestId,
+        caller.name || caller.email || caller.id,
+        body.reason?.trim() || 'Payment could not be verified',
+      );
+      return json(200, { request_id: requestId, status: 'REJECTED' });
+    }
+
     if (method === 'GET' && route === '/v1/members') {
       const q = url.searchParams.get('search') ?? undefined;
       const limit = Number(url.searchParams.get('limit') ?? '100');
@@ -1127,6 +1474,9 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
           kes_equivalent: Number(t.kes_equivalent),
           pos_order_id: t.pos_order_id ?? undefined,
           mpesa_receipt: t.mpesa_receipt ?? undefined,
+          receipt_ref: t.receipt_ref ?? undefined,
+          payment_method: t.payment_method ?? undefined,
+          verified_by: t.verified_by ?? undefined,
           idempotency_key: t.idempotency_key,
           notes: t.notes ?? undefined,
         })),
@@ -1155,12 +1505,13 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
       const settings = await deps.store.getProgramSettings();
       const requirePin = resolveRequireMemberPin(settings, deps.secrets.requireMemberPin);
       return json(200, {
-        api_version: '3.3.3',
+        api_version: '4.0.0',
         kes_to_points_rate: settings.kesToPointsRate,
         pin_threshold_points: settings.pinThresholdPoints,
         require_pin_always: requirePin,
         default_discount_pct: settings.discountRules.defaultDiscountPct,
         sku_overrides: settings.discountRules.skuOverrides,
+        manual_payment_instructions: settings.manualPaymentInstructions,
       });
     }
 
@@ -1170,6 +1521,7 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
         default_discount_pct?: number;
         require_member_pin?: boolean;
         sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
+        manual_payment_instructions?: string;
       };
       const current = await deps.store.getProgramSettings();
       const nextRate =
@@ -1192,14 +1544,19 @@ export async function handleMembersApiRequest(req: Request, deps: RouterDeps): P
           defaultDiscountPct: nextPct,
           skuOverrides: body.sku_overrides ?? current.discountRules.skuOverrides,
         },
+        manualPaymentInstructions:
+          body.manual_payment_instructions !== undefined
+            ? String(body.manual_payment_instructions)
+            : current.manualPaymentInstructions,
       });
       return json(200, {
-        api_version: '3.3.3',
+        api_version: '4.0.0',
         kes_to_points_rate: updated.kesToPointsRate,
         pin_threshold_points: updated.pinThresholdPoints,
         require_pin_always: resolveRequireMemberPin(updated, deps.secrets.requireMemberPin),
         default_discount_pct: updated.discountRules.defaultDiscountPct,
         sku_overrides: updated.discountRules.skuOverrides,
+        manual_payment_instructions: updated.manualPaymentInstructions,
       });
     }
 

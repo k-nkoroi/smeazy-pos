@@ -1,0 +1,28 @@
+name = "smeazy-license-backup"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[triggers]
+# Check every 6 hours whether HostAfrica missed a nightly snapshot (>36h stale)
+crons = ["0 */6 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "smeazy-license-backup"
+database_id = "REPLACE_WITH_CLOUDFLARE_D1_DATABASE_ID"
+
+# Optional R2 bucket for full encrypted nightly JSON/gzip snapshots.
+# Leave commented out if R2 is not enabled yet — the Worker gracefully falls back
+# to storing snapshot checksums and record counts in D1!
+# [[r2_buckets]]
+# binding = "SNAPSHOT_BUCKET"
+# bucket_name = "smeazy-license-snapshots"
+
+[vars]
+SNAPSHOT_MAX_AGE_HOURS = "36"
+RETENTION_DAILY_DAYS = "30"
+RETENTION_MONTHLY_MONTHS = "12"
+# Secrets (set via `wrangler secret put`, NEVER commit):
+#   BACKUP_HMAC_SECRET
+#   ADMIN_READ_TOKEN
+#   ALERT_WEBHOOK_URL (optional email/Telegram/Slack webhook for missed snapshot alert)

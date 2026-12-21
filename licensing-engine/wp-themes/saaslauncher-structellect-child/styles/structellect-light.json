@@ -1,0 +1,171 @@
+{
+  "$schema": "https://schemas.wp.org/trunk/theme.json",
+  "title": "Structellect Light",
+  "version": 3,
+  "settings": {
+    "color": {
+      "palette": [
+        {
+          "slug": "primary",
+          "color": "#2A5EE8",
+          "name": "Primary (Structellect Blue)"
+        },
+        {
+          "slug": "secondary",
+          "color": "#6087C2",
+          "name": "Secondary (Pyramid Steel Blue)"
+        },
+        {
+          "slug": "primary-shade-one",
+          "color": "#5DA6FF",
+          "name": "Primary Shade 1 (Pyramid Sky Blue)"
+        },
+        {
+          "slug": "primary-shade-2",
+          "color": "#EAF2FC",
+          "name": "Primary Shade 2 (Ice Tint)"
+        },
+        {
+          "slug": "secondary-shade-1",
+          "color": "#1D2848",
+          "name": "Secondary Shade 1 (Deep Navy)"
+        },
+        {
+          "slug": "secondary-shade-2",
+          "color": "#2A3964",
+          "name": "Secondary Shade 2 (Slate Navy)"
+        },
+        {
+          "slug": "light-color",
+          "color": "#FFFFFF",
+          "name": "Light Color"
+        },
+        {
+          "slug": "black-color",
+          "color": "#000000",
+          "name": "Black Color"
+        },
+        {
+          "slug": "dark-shade",
+          "color": "#192650",
+          "name": "Dark Shade (Structellect Navy)"
+        },
+        {
+          "slug": "heading-color",
+          "color": "#192650",
+          "name": "Heading Color (Structellect Navy)"
+        },
+        {
+          "slug": "background",
+          "color": "#FFFFFF",
+          "name": "Background"
+        },
+        {
+          "slug": "background-alt",
+          "color": "#F4F7FB",
+          "name": "Background Alt"
+        },
+        {
+          "slug": "foreground",
+          "color": "#57677E",
+          "name": "Foreground (Pyramid Slate)"
+        },
+        {
+          "slug": "foreground-alt",
+          "color": "#DCE5F0",
+          "name": "Foreground Alternative"
+        },
+        {
+          "slug": "meta-color",
+          "color": "#6D81A4",
+          "name": "Meta Color"
+        },
+        {
+          "slug": "border-color",
+          "color": "#DCE5F0",
+          "name": "Border Color"
+        },
+        {
+          "slug": "sticky-bg-color",
+          "color": "#192650",
+          "name": "Sticky Background Color"
+        },
+        {
+          "slug": "transparent",
+          "color": "#ffffff00",
+          "name": "Transparent"
+        }
+      ],
+      "duotone": [
+        {
+          "colors": ["#2A5EE8", "#ffffff"],
+          "slug": "primary-secondary",
+          "name": "Duo 1"
+        },
+        {
+          "colors": ["#192650", "#ffffff"],
+          "slug": "dark-shade",
+          "name": "Dark Shade"
+        },
+        {
+          "colors": ["#5DA6FF", "#192650"],
+          "slug": "secondary-primary",
+          "name": "Duo 2"
+        },
+        {
+          "colors": ["#2A5EE8", "#192650"],
+          "slug": "primary-dark",
+          "name": "Duo 3"
+        },
+        {
+          "colors": ["#192650", "#5DA6FF"],
+          "slug": "dark-primary",
+          "name": "Duo 4"
+        },
+        {
+          "colors": ["#5DA6FF", "#ffffff"],
+          "slug": "primary-light",
+          "name": "Duo 5"
+        },
+        {
+          "colors": ["#ffffff", "#2A5EE8"],
+          "slug": "light-primary",
+          "name": "Duo 6"
+        },
+        {
+          "colors": ["#6087C2", "#192650"],
+          "slug": "secondary-dark",
+          "name": "Duo 7"
+        },
+        {
+          "colors": ["#192650", "#6087C2"],
+          "slug": "dark-secondary",
+          "name": "Duo 8"
+        },
+        {
+          "colors": ["#ffffff", "#6087C2"],
+          "slug": "light-secondary",
+          "name": "Duo 10"
+        }
+      ]
+    }
+  },
+  "styles": {
+    "elements": {
+      "h1": { "typography": { "fontWeight": "600" } },
+      "h2": { "typography": { "fontWeight": "600" } },
+      "h3": { "typography": { "fontWeight": "600" } },
+      "h4": { "typography": { "fontWeight": "600" } },
+      "h5": { "typography": { "fontWeight": "500" } },
+      "h6": { "typography": { "fontWeight": "500" } },
+      "heading": {
+        "typography": {
+          "fontFamily": "var(--wp--preset--font-family--mona-sans)"
+        }
+      }
+    },
+    "typography": {
+      "fontFamily": "var(--wp--preset--font-family--inter)"
+    }
+  }
+}

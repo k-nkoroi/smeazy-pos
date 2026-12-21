@@ -1,6 +1,6 @@
 import { useState, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Upload, Building2, Wifi, ArrowLeft, CheckCircle2, Cloud } from 'lucide-react'
+import { Upload, Building2, Wifi, ArrowLeft, CheckCircle2, Cloud, KeyRound } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { authApi, apiErrorMessage, probeServer, setServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
@@ -29,9 +29,11 @@ export default function RegisterPage() {
   const [loading, setLoading] = useState(false)
   const [logoPreview, setLogoPreview] = useState<string>('')
   const [form, setForm] = useState({
+    license_key: '',
     business_name: '', registration_no: '',
     username: '', email: '', password: '', confirm: '',
   })
+  const [regError, setRegError] = useState('')
 
   function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
@@ -97,6 +99,13 @@ export default function RegisterPage() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
+    setRegError('')
+    const cleanKey = form.license_key.trim().toUpperCase().replace(/\s+/g, '')
+    if (!cleanKey) {
+      const m = 'A valid SMEazy POS License Number (SMZ-XXXX-XXXX-XXXX-XXXX) is required to register a new company.'
+      setRegError(m)
+      return toast.error(m)
+    }
     if (!form.business_name.trim()) return toast.error('Business name required')
     if (!form.username.trim() || form.username.length < 3) return toast.error('Username must be at least 3 characters')
     if (!form.email.trim()) return toast.error('Email required')
@@ -105,16 +114,19 @@ export default function RegisterPage() {
     setLoading(true)
     try {
       const res = await authApi.register({
+        license_key: cleanKey,
         business_name: form.business_name,
         registration_no: form.registration_no || undefined,
         logo_url: logoPreview || undefined,
         username: form.username, email: form.email, password: form.password,
       })
       setAuth(res.data.data)
-      toast.success(`Welcome to SMEazy POS, ${form.business_name}!`)
+      toast.success(`License activated! Welcome to SMEazy POS, ${form.business_name}!`)
       navigate('/dashboard')
     } catch (err: any) {
-      toast.error(apiErrorMessage(err, 'Registration failed'))
+      const msg = apiErrorMessage(err, 'Registration failed')
+      setRegError(msg)
+      toast.error(msg)
     } finally { setLoading(false) }
   }
 
@@ -269,8 +281,34 @@ export default function RegisterPage() {
           <ArrowLeft className="w-4 h-4" /> Back
         </button>
         <form onSubmit={submit} className="bg-slate-800 rounded-2xl p-6 space-y-4 border border-slate-700">
+          {/* License section */}
+          <div className="flex items-center gap-2 text-emerald-400 text-xs font-semibold uppercase tracking-widest">
+            <KeyRound className="w-3.5 h-3.5" /> SMEazy POS License Number
+          </div>
+          <div>
+            <input
+              value={form.license_key}
+              onChange={e => { setForm(p => ({ ...p, license_key: e.target.value.toUpperCase() })); setRegError('') }}
+              className="w-full bg-slate-900 border border-slate-600 rounded-lg px-3.5 py-2.5 text-white font-mono text-sm tracking-wider placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+              placeholder="SMZ-XXXX-XXXX-XXXX-XXXX *"
+              autoCapitalize="characters"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <p className="text-slate-400 text-xs mt-1.5 leading-relaxed">
+              Issued in your SMEazy account at{' '}
+              <span className="text-slate-200">smeazy.structellect.co.ke</span> after purchase. Required once per company — unlimited devices. Internet is required only for initial activation.
+            </p>
+          </div>
+
+          {regError && (
+            <div className="rounded-xl bg-rose-950/80 border border-rose-700 text-rose-200 px-3.5 py-2.5 text-xs leading-relaxed">
+              {regError}
+            </div>
+          )}
+
           {/* Business section */}
-          <div className="flex items-center gap-2 text-brand-400 text-xs font-semibold uppercase tracking-widest">
+          <div className="flex items-center gap-2 text-brand-400 text-xs font-semibold uppercase tracking-widest pt-1">
             <Building2 className="w-3.5 h-3.5" /> Business Details
           </div>
           <div className="flex items-center gap-4">

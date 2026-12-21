@@ -1,13 +1,13 @@
 === SMEazy POS — Members Loyalty Portal ===
 Contributors: smeazypos
-Tags: loyalty, members, mpesa, rfid, nfc, supabase, smeazy pos
+Tags: loyalty, members, mpesa, cash, rfid, nfc, supabase, smeazy pos
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.3.1
+Stable tag: 4.0.0
 License: GPLv2 or later
 
-Embeds the SMEazy Members' Loyalty & RFID Points Wallet (MIFARE Classic 1K & NTAG 21x cards, M-Pesa STK Push top-ups, live points balance, transaction history, optional 4-digit PIN management, Freeze Lost Card, and POS Staff-approved website membership applications) directly on any WordPress page inside an isolated Shadow DOM container via `[smeazy_members_portal]`.
+Embeds the SMEazy Members' Loyalty & RFID Points Wallet (MIFARE Classic 1K & NTAG 21x cards, Manual / Offline M-Pesa & Cash payment proof submission with cashier verification, optional M-Pesa STK Push top-ups, live points balance, transaction history, optional 4-digit PIN management, Freeze Lost Card, and POS Staff-approved website membership applications) directly on any WordPress page inside an isolated Shadow DOM container via `[smeazy_members_portal]`.
 
 == Installation ==
 

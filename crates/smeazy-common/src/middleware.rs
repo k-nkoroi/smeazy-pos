@@ -40,3 +40,13 @@ fn verify_jwt(token: &str, secret: &str) -> Result<Claims, ()> {
     decode::<Claims>(token, &DecodingKey::from_secret(secret.as_bytes()), &Validation::new(Algorithm::HS256))
         .map(|d| d.claims).map_err(|_| ())
 }
+
+/// Extract verified JWT `business_id` (if a valid Bearer token is present) without failing
+/// unauthenticated routes — used by the outer license lockout middleware.
+pub fn extract_verified_business_id(headers: &axum::http::HeaderMap, jwt_secret: &str) -> Option<String> {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))?;
+    verify_jwt(token, jwt_secret).ok()?.business_id
+}

@@ -1,12 +1,13 @@
 # Members' Loyalty & RFID Points Wallet Module
 
-Isolated integration module connecting SMEazy POS to Datastream 2 — **2nd Free-Tier Supabase Project** (`supabase-members/`, default) or optional **AWS Serverless SAM** fallback (`infra/members-program/`) — without modifying SMEazy's core offline-first SQLite flows or its concurrent Project 1 Supabase 35-table full-system sync.
+Isolated integration module connecting SMEazy POS to Datastream 2 — **2nd Free-Tier Supabase Project** (`supabase-members/`, default) or optional **AWS Serverless SAM** fallback (`infra/members-program/`) — without modifying SMEazy's core offline-first SQLite flows or its concurrent Project 1 Supabase 36-table full-system sync.
 
 ## Hard Guardrails
 
 - **Feature Flag Isolated (`ENABLE_MEMBERS_PROGRAM=false` by default):** No Datastream 2 network requests or POS checkout mutations can execute unless explicitly enabled (`VITE_ENABLE_MEMBERS_PROGRAM=true` or configured in **Members → Cloud Setup**).
-- **Zero Breaking Changes:** Legacy Cash / M-Pesa / Card tenders, customer tabs, VAT math, thermal receipt templates, and Project 1 Supabase 35-table sync remain completely untouched.
+- **Zero Breaking Changes:** Legacy Cash / M-Pesa / Card tenders, customer tabs, VAT math, thermal receipt templates, and Project 1 Supabase 36-table sync remain completely untouched.
 - **Server-Side Source of Truth:** Point balances, Block 4 HMAC token hashes, and anti-replay counters (`last_ctr`) are never stored or trusted on RFID cards, browser `localStorage`, or local SQLite — all balance mutations occur atomically in PostgreSQL (`FOR UPDATE` RPCs) or AWS DynamoDB (`TransactWriteItems`).
+- **Manual / Offline Cash & M-Pesa Top-Ups + Optional STK Push:** Supports direct counter Cash & offline M-Pesa confirmation-code loading (`POST /v1/members/manual-topup` with duplicate code `409` guards and durable offline sync queue) plus Member Portal payment proof submissions (`POST /v1/wallet/manual-topup-request` → POS Cashier verification), feeding the exact same authoritative points wallet used at RFID checkout.
 - **Dual Card Hardware & Multi-Platform Readers:**
   - **MIFARE Classic 1K (M1 — Primary):** 4-byte UID + server-derived 16-byte cryptographic HMAC-SHA256 token stored in **Sector 1, Block 4** with resilient `Key A/B` (`FF..FF` / `D3F7..F7`) fallback, automatic `InListPassiveTarget` re-select after `0x14` HALT, read-back verification before cloud binding, and hard write-block guardrails protecting Block 0 and all Sector Trailers.
   - **NTAG 213 / 215 / 216:** 7-byte UID + 24-bit monotonic `NFC_CNT` ASCII mirror + 32-bit `PWD`/`PACK` write-protection.

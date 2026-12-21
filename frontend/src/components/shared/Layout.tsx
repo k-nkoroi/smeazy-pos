@@ -5,7 +5,9 @@ import clsx from 'clsx'
 import { Sidebar } from './Sidebar'
 import { TableAlertsWidget } from './TableAlertsWidget'
 import { PosClock } from './PosClock'
+import { LicenseGuard } from './LicenseGuard'
 import { useAuthStore } from '../../hooks/useAuth'
+import { isLicenseLocked, useLicenseStore } from '../../hooks/useLicenseStore'
 import { can, isExecutiveOnly } from '../../lib/permissions'
 import { getServerUrl, getSupabaseCloudConfig } from '../../lib/api'
 
@@ -14,6 +16,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const location = useLocation()
   const roles = useAuthStore(s => s.user?.roles)
   const isRemoteExec = useAuthStore(s => s.isRemoteExec)
+  const licenseInfo = useLicenseStore(s => s.info)
+  const licenseLocked = !isRemoteExec && isLicenseLocked(licenseInfo)
   const execOnly = isExecutiveOnly(roles) || isRemoteExec
   const pairedLan = getServerUrl()
   const cloudCfg = getSupabaseCloudConfig()
@@ -68,13 +72,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
           <div className="flex items-center gap-2 shrink-0">
             <PosClock />
-            {!execOnly && <TableAlertsWidget />}
+            {!execOnly && !licenseLocked && <TableAlertsWidget />}
           </div>
         </header>
 
-        <div className="p-3 sm:p-5 lg:p-6 max-w-screen-2xl mx-auto print:p-0 print:max-w-none">
-          {children}
-        </div>
+        <LicenseGuard>
+          <div className="p-3 sm:p-5 lg:p-6 max-w-screen-2xl mx-auto print:p-0 print:max-w-none">
+            {children}
+          </div>
+        </LicenseGuard>
       </main>
 
       {/* Adaptive Mobile Bottom Navigation Bar */}
@@ -82,6 +88,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-slate-900 border-t border-slate-800 flex items-center justify-around px-1 py-1.5 safe-bottom print:hidden">
           {mobileTabs.map(({ href, label, icon: Icon }) => {
             const active = location.pathname === href || location.pathname.startsWith(href + '/')
+            if (licenseLocked) {
+              return (
+                <span
+                  key={href}
+                  className="flex flex-col items-center justify-center gap-0.5 px-2.5 py-1 rounded-lg text-[11px] font-medium min-w-[56px] text-slate-600 opacity-40 pointer-events-none select-none"
+                >
+                  <Icon className="w-4 h-4" />
+                  <span className="truncate">{label}</span>
+                </span>
+              )
+            }
             return (
               <Link
                 key={href}

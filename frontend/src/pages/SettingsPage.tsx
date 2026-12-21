@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi, Clock, RotateCcw, Cloud, UploadCloud, DownloadCloud, Building2, Upload, Usb } from 'lucide-react'
+import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi, Clock, RotateCcw, Cloud, UploadCloud, DownloadCloud, Building2, Upload, Usb, KeyRound, Copy, Eye, EyeOff, ShieldAlert, ExternalLink, Mail } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
-import { api, authApi, receiptTemplatesApi, syncApi, getServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
+import { api, apiErrorMessage, authApi, receiptTemplatesApi, syncApi, getServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
+import { formatGraceCountdown, isLicenseLocked, useLicenseStore } from '../hooks/useLicenseStore'
 import { can } from '../lib/permissions'
 import {
   getPn532PortOverride,
@@ -14,7 +15,7 @@ import {
   type Pn532ReaderStatus,
 } from '../lib/membersBridge'
 import { Spinner } from '../components/shared/Spinner'
-import { checkForUpdate, installUpdate, relaunchApp, isDesktopApp, type UpdateInfo } from '../lib/updater'
+import { checkForUpdate, installUpdate, listenUpdateStatus, relaunchApp, isDesktopApp, type UpdateInfo, type UpdateProgressEvent } from '../lib/updater'
 import { useClockStore, COMMON_TIMEZONES, formatPosDateTime, toDateTimeLocalValue } from '../lib/clock'
 
 const EMPTY_TEMPLATE = {
@@ -41,6 +42,8 @@ export default function SettingsPage() {
   const [checking, setChecking] = useState(false)
   const [installing, setInstalling] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null)
+  const [confirmUpdateModal, setConfirmUpdateModal] = useState(false)
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null)
   const [nowTick, setNowTick] = useState(() => new Date())
   const [customDateTimeInput, setCustomDateTimeInput] = useState('')
@@ -52,6 +55,20 @@ export default function SettingsPage() {
   const [pn532Status, setPn532Status] = useState<Pn532ReaderStatus | null>(null)
   const [pn532Override, setPn532Override] = useState<string>(() => getPn532PortOverride() ?? '')
   const [pn532Checking, setPn532Checking] = useState(false)
+  // Company License & Subscription state
+  const licenseInfo = useLicenseStore(st => st.info)
+  const licenseServerOffsetMs = useLicenseStore(st => st.serverOffsetMs)
+  const licenseRefreshing = useLicenseStore(st => st.refreshing)
+  const fetchLicenseStatus = useLicenseStore(st => st.fetchStatus)
+  const refreshLicenseOnline = useLicenseStore(st => st.refreshOnline)
+  const applyOfflineLicenseToken = useLicenseStore(st => st.applyOfflineToken)
+  const activateExistingLicense = useLicenseStore(st => st.activateExisting)
+  const [revealLicenseKey, setRevealLicenseKey] = useState(false)
+  const [showOfflineTokenModal, setShowOfflineTokenModal] = useState(false)
+  const [offlineTokenInput, setOfflineTokenInput] = useState('')
+  const [legacyKeyInput, setLegacyKeyInput] = useState('')
+  const [activatingLegacy, setActivatingLegacy] = useState(false)
+  const licenseLocked = isLicenseLocked(licenseInfo)
 
   useEffect(() => {
     const t = setInterval(() => setNowTick(new Date()), 1000)
@@ -192,7 +209,59 @@ export default function SettingsPage() {
     }
   }
 
-  useEffect(() => { load(); loadCompany(); loadTemplates(); loadSyncStatus(); probePn532() }, [])
+  useEffect(() => { load(); loadCompany(); loadTemplates(); loadSyncStatus(); probePn532(); fetchLicenseStatus() }, [])
+
+  async function handleRefreshLicense() {
+    try {
+      const updated = await refreshLicenseOnline()
+      if (updated.status === 'ACTIVE') {
+        toast.success('License status verified — Active!')
+      } else {
+        toast(`License status: ${updated.status}`)
+      }
+    } catch (err: any) {
+      toast.error(apiErrorMessage(err, 'Unable to reach smeazy.structellect.co.ke. If offline, use Apply Offline Renewal Code.'))
+    }
+  }
+
+  async function handleApplyOfflineToken(e: React.FormEvent) {
+    e.preventDefault()
+    if (!offlineTokenInput.trim()) return toast.error('Paste the signed SMZCERT1... renewal token first')
+    try {
+      const updated = await applyOfflineLicenseToken(offlineTokenInput.trim())
+      setShowOfflineTokenModal(false)
+      setOfflineTokenInput('')
+      toast.success(`Offline renewal applied! New renewal date: ${updated.renewal_date ? new Date(updated.renewal_date).toLocaleDateString() : 'updated'}`)
+    } catch (err: any) {
+      toast.error(apiErrorMessage(err, 'Invalid or mismatched offline renewal token'))
+    }
+  }
+
+  async function handleActivateLegacy(e: React.FormEvent) {
+    e.preventDefault()
+    if (!legacyKeyInput.trim()) return toast.error('Enter your License Number (SMZ-XXXX-XXXX-XXXX-XXXX)')
+    setActivatingLegacy(true)
+    try {
+      await activateExistingLicense(legacyKeyInput.trim())
+      setLegacyKeyInput('')
+      toast.success('SMEazy POS license activated for this company!')
+    } catch (err: any) {
+      toast.error(apiErrorMessage(err, 'License activation failed'))
+    } finally {
+      setActivatingLegacy(false)
+    }
+  }
+
+  const liveGraceSecs = (() => {
+    if (!licenseInfo || licenseInfo.status !== 'EXPIRED_GRACE') return 0
+    if (licenseInfo.grace_deadline_at) {
+      const dl = Date.parse(licenseInfo.grace_deadline_at)
+      if (!Number.isNaN(dl)) {
+        return Math.max(0, Math.floor((dl - (nowTick.getTime() + licenseServerOffsetMs)) / 1000))
+      }
+    }
+    return Math.max(0, licenseInfo.seconds_until_disconnect)
+  })()
 
   const receiptTemplates = templates.filter(t => t.template_type === 'receipt')
   const orderNoteTemplates = templates.filter(t => t.template_type === 'order_note')
@@ -321,29 +390,37 @@ export default function SettingsPage() {
   }
 
   async function handleCheckForUpdate() {
-    const owner = s.update_repo_owner || 'k-nkoroi'
-    const repo = s.update_repo_name || 'smeazy-pos'
-    setChecking(true); setUpdateInfo(null)
+    setChecking(true); setUpdateInfo(null); setUpdateProgress(null)
     try {
-      const info = await checkForUpdate(owner, repo)
+      const info = await checkForUpdate()
       setUpdateInfo(info)
-      if (!info.available) toast.success("You're on the latest version")
+      if (info.license_error) {
+        toast.error(info.license_error)
+      } else if (!info.available) {
+        toast.success(`You're on the latest version (v${info.current_version})`)
+      }
     } catch (e: any) {
       toast.error(e.message ?? 'Update check failed')
     } finally { setChecking(false) }
   }
 
   async function handleInstallUpdate() {
-    const owner = s.update_repo_owner || 'k-nkoroi'
-    const repo = s.update_repo_name || 'smeazy-pos'
+    setConfirmUpdateModal(false)
     setInstalling(true)
+    setUpdateProgress({ phase: 'checking', message: 'Verifying active SMEazy license...', downloaded: 0, total: null, percent: null })
+    const unlisten = await listenUpdateStatus((ev) => setUpdateProgress(ev))
     try {
-      await installUpdate(owner, repo)
+      await installUpdate()
+      setUpdateProgress({ phase: 'relaunching', message: 'Update installed — restarting SMEazy POS...', downloaded: 100, total: 100, percent: 100 })
       toast.success('Update installed — restarting...')
       await relaunchApp()
     } catch (e: any) {
       toast.error(e.message ?? 'Update install failed')
-    } finally { setInstalling(false) }
+      setUpdateProgress(null)
+    } finally {
+      unlisten()
+      setInstalling(false)
+    }
   }
 
   const darajaOn = s.daraja_enabled === 'true'
@@ -358,6 +435,211 @@ export default function SettingsPage() {
       </div>
 
       <div className="space-y-6 max-w-2xl">
+        {/* License & Subscription — ALWAYS interactive even when DISCONNECTED */}
+        <div id="license" className="card p-5 sm:p-6 space-y-4 border-2 border-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-5 h-5 text-brand-600" />
+              <h2 className="font-semibold text-lg">License &amp; Subscription</h2>
+            </div>
+            {licenseInfo && (
+              <span
+                className={clsx(
+                  'text-xs font-bold px-3 py-1 rounded-full uppercase tracking-wide',
+                  licenseInfo.status === 'ACTIVE' && 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+                  licenseInfo.status === 'EXPIRED_GRACE' && 'bg-amber-50 text-amber-800 border border-amber-300',
+                  (licenseInfo.status === 'DISCONNECTED' || licenseInfo.status === 'SUSPENDED') && 'bg-rose-50 text-rose-700 border border-rose-300',
+                  licenseInfo.status === 'UNLICENSED' && 'bg-slate-100 text-slate-700 border border-slate-300',
+                )}
+              >
+                {licenseInfo.status === 'ACTIVE'
+                  ? 'Active'
+                  : licenseInfo.status === 'EXPIRED_GRACE'
+                    ? 'Expired'
+                    : licenseInfo.status === 'DISCONNECTED'
+                      ? 'Disconnected'
+                      : licenseInfo.status === 'SUSPENDED'
+                        ? 'Suspended'
+                        : 'Not Activated'}
+              </span>
+            )}
+          </div>
+
+          <p className="text-xs text-slate-500">
+            Single-company annual license (unlimited authorized devices) issued by <strong>Structellect Industries — SMEazy Digital Solutions</strong>. Stored offline inside your company database.
+          </p>
+
+          {licenseInfo?.clock_rollback_warning && (
+            <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 px-3.5 py-2.5 text-xs flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>System clock rollback detected.</strong> License validity is evaluated against the last recorded POS timestamp. Check your PC date and time settings.
+              </span>
+            </div>
+          )}
+
+          {licenseInfo?.status === 'ACTIVE' && licenseInfo.days_until_renewal <= 30 && licenseInfo.days_until_renewal >= 0 && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 text-amber-900 px-3.5 py-2.5 text-xs">
+              Renewal approaching: <strong>{licenseInfo.days_until_renewal} day{licenseInfo.days_until_renewal === 1 ? '' : 's'}</strong> remaining until{' '}
+              <strong>{licenseInfo.renewal_date ? new Date(licenseInfo.renewal_date).toLocaleDateString() : '—'}</strong>. Renew early at{' '}
+              <a href={licenseInfo.portal_url} target="_blank" rel="noreferrer" className="underline font-semibold">smeazy.structellect.co.ke</a> — early renewals add +12 calendar months without losing any days.
+            </div>
+          )}
+
+          {licenseInfo?.status === 'EXPIRED_GRACE' && (
+            <div className="rounded-xl bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 text-xs space-y-1">
+              <p className="font-semibold">
+                Grace Period Active — Disconnection in{' '}
+                <span className="font-mono font-bold bg-amber-200/80 px-1.5 py-0.5 rounded">
+                  {formatGraceCountdown(liveGraceSecs)}
+                </span>
+              </p>
+              <p className="text-amber-800">
+                Renew on your User Account at{' '}
+                <a href={licenseInfo.portal_url} target="_blank" rel="noreferrer" className="underline font-semibold">smeazy.structellect.co.ke</a>{' '}
+                or contact <a href={`mailto:${licenseInfo.support_email}`} className="underline font-semibold">{licenseInfo.support_email}</a>.
+              </p>
+            </div>
+          )}
+
+          {licenseInfo && !licenseInfo.is_legacy_unlicensed ? (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs">
+                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+                  <div>
+                    <p className="text-slate-500">License Number</p>
+                    <p className="font-mono font-bold text-sm text-slate-900 mt-0.5">
+                      {revealLicenseKey && licenseInfo.license_number
+                        ? licenseInfo.license_number
+                        : licenseInfo.license_number_masked ?? '—'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {licenseInfo.license_number && (
+                      <button
+                        type="button"
+                        onClick={() => setRevealLicenseKey(v => !v)}
+                        className="btn-secondary py-1 px-2.5 text-xs"
+                      >
+                        {revealLicenseKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {revealLicenseKey ? 'Mask' : 'Reveal'}
+                      </button>
+                    )}
+                    {(licenseInfo.license_number || licenseInfo.license_number_masked) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(licenseInfo.license_number || licenseInfo.license_number_masked || '')
+                          toast.success('License Number copied')
+                        }}
+                        className="btn-secondary py-1 px-2.5 text-xs"
+                      >
+                        <Copy className="w-3.5 h-3.5" /> Copy
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-slate-500">Activation Date</p>
+                  <p className="font-semibold text-slate-800 mt-0.5">
+                    {licenseInfo.activation_date ? new Date(licenseInfo.activation_date).toLocaleString() : '—'}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-slate-500">Renewal Date (+12 Months)</p>
+                  <p className="font-semibold text-slate-800 mt-0.5">
+                    {licenseInfo.renewal_date ? new Date(licenseInfo.renewal_date).toLocaleString() : '—'}
+                    {licenseInfo.status === 'ACTIVE' && (
+                      <span className="ml-1.5 text-emerald-700 font-medium">({licenseInfo.days_until_renewal}d left)</span>
+                    )}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-slate-500">Company Identifier</p>
+                  <p className="font-mono text-slate-700 mt-0.5">{licenseInfo.anon_company_id ?? '—'}</p>
+                </div>
+                <div>
+                  <p className="text-slate-500">Last Online Check</p>
+                  <p className="text-slate-700 mt-0.5">
+                    {licenseInfo.last_verified_at ? new Date(licenseInfo.last_verified_at).toLocaleString() : 'Offline only'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleRefreshLicense}
+                  disabled={licenseRefreshing}
+                  className="btn-primary text-xs sm:text-sm"
+                >
+                  {licenseRefreshing ? <Spinner size="sm" /> : <RefreshCw className="w-4 h-4" />}
+                  Check Renewal Status
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowOfflineTokenModal(true)}
+                  className="btn-secondary text-xs sm:text-sm"
+                >
+                  <KeyRound className="w-4 h-4" /> Apply Offline Renewal Code
+                </button>
+              </div>
+            </>
+          ) : (
+            <form onSubmit={handleActivateLegacy} className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+              <p className="text-xs font-semibold text-slate-900">Activate Existing / Beta Install</p>
+              <p className="text-xs text-slate-700">
+                This existing company database does not have an activated License Number yet. Enter your serialized License Number from{' '}
+                <strong>smeazy.structellect.co.ke</strong> (including admin-provisioned beta migration keys) to bind this company without losing any local data.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  className="input font-mono flex-1 min-w-[220px]"
+                  value={legacyKeyInput}
+                  onChange={e => setLegacyKeyInput(e.target.value.toUpperCase())}
+                  placeholder="SMZ-XXXX-XXXX-XXXX-XXXX"
+                />
+                <button type="submit" disabled={activatingLegacy} className="btn-primary text-xs sm:text-sm">
+                  {activatingLegacy ? <Spinner size="sm" /> : 'Activate Existing Install'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <a
+              href={licenseInfo?.portal_url || 'https://smeazy.structellect.co.ke'}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-brand-600 hover:underline font-medium"
+            >
+              <ExternalLink className="w-3.5 h-3.5" /> smeazy.structellect.co.ke
+            </a>
+            <div className="flex items-center gap-2">
+              <a
+                href={`mailto:${licenseInfo?.support_email || 'support@structellect.co.ke'}`}
+                className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 font-medium"
+              >
+                <Mail className="w-3.5 h-3.5" /> {licenseInfo?.support_email || 'support@structellect.co.ke'}
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(licenseInfo?.support_email || 'support@structellect.co.ke')
+                  toast.success('Support email copied')
+                }}
+                className="text-slate-400 hover:text-slate-700"
+                title="Copy support email"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Remaining operational settings are greyed out & non-interactive while DISCONNECTED */}
+        <div className={clsx('space-y-6', licenseLocked && 'grayscale opacity-50 pointer-events-none select-none')}>
         {/* Company Details & Logo (Onboarding details editor) */}
         <form onSubmit={saveCompanyProfile} id="company" className="card p-5 sm:p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -913,56 +1195,192 @@ export default function SettingsPage() {
           </div>
         )}
 
-        {/* Software Update */}
+        {/* Software Update (License-Gated Structellect Release Channel) */}
         <div className="card p-6">
-          <div className="flex items-center gap-2 mb-4">
-            <Download className="w-5 h-5 text-brand-600" />
-            <h2 className="font-semibold text-lg">Software Update</h2>
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <Download className="w-5 h-5 text-brand-600" />
+              <h2 className="font-semibold text-lg">Software Update</h2>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">
+              Current: v{updateInfo?.current_version ?? '4.0.0'}
+            </span>
           </div>
           {!isDesktopApp() ? (
-            <p className="text-sm text-slate-500">Updates are only available in the installed desktop app.</p>
+            <p className="text-sm text-slate-500">
+              In-app updates are available in the Windows desktop app. For Android updates, download the latest APK from your{' '}
+              <a href="https://smeazy.structellect.co.ke/my-purchases/" target="_blank" rel="noopener noreferrer" className="text-brand-600 underline font-medium">
+                My Purchases
+              </a>{' '}
+              portal.
+            </p>
           ) : (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-                <div>
-                  <label className="label">GitHub owner</label>
-                  <input className="input" value={s.update_repo_owner ?? 'k-nkoroi'} onChange={e => set('update_repo_owner', e.target.value)} placeholder="e.g. k-nkoroi" />
-                </div>
-                <div>
-                  <label className="label">Repository</label>
-                  <input className="input" value={s.update_repo_name ?? 'smeazy-pos'} onChange={e => set('update_repo_name', e.target.value)} placeholder="e.g. smeazy-pos" />
-                </div>
-              </div>
-              <p className="text-xs text-slate-400 mb-4">
-                The app checks this repository's GitHub Releases for a newer signed version. Your data stays on this device — updates only replace the application files.
+              <p className="text-xs text-slate-500 mb-4">
+                Updates are delivered securely from <strong>smeazy.structellect.co.ke</strong> using your company&apos;s active license certificate and cryptographic signature verification. Your local SQLite database is safely saved and untouched across updates.
               </p>
 
-              <div className="flex items-center gap-3">
-                <button onClick={handleCheckForUpdate} disabled={checking} className="btn-secondary flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={handleCheckForUpdate} disabled={checking || installing} className="btn-secondary flex items-center gap-2">
                   {checking ? <Spinner size="sm" /> : <RefreshCw className="w-4 h-4" />} Check for Updates
                 </button>
-                {updateInfo && !updateInfo.available && (
-                  <span className="flex items-center gap-1.5 text-sm text-emerald-600"><CheckCircle2 className="w-4 h-4" /> Up to date (v{updateInfo.current_version})</span>
+                {updateInfo && !updateInfo.available && !updateInfo.license_error && (
+                  <span className="flex items-center gap-1.5 text-sm text-emerald-600 font-medium">
+                    <CheckCircle2 className="w-4 h-4" /> Up to date (v{updateInfo.current_version})
+                  </span>
                 )}
               </div>
 
+              {updateInfo?.license_error && (
+                <div className="mt-4 p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-2">
+                  <p className="font-semibold">{updateInfo.license_error}</p>
+                  <a
+                    href="https://smeazy.structellect.co.ke/my-purchases/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-bold text-amber-900 underline"
+                  >
+                    Open My Purchases &amp; Renew License
+                  </a>
+                </div>
+              )}
+
               {updateInfo?.available && (
-                <div className="mt-4 p-4 rounded-xl bg-brand-50 border border-brand-200">
-                  <p className="font-medium text-sm text-brand-800">Version {updateInfo.latest_version} is available (current: v{updateInfo.current_version})</p>
-                  {updateInfo.notes && <p className="text-xs text-slate-600 mt-1 whitespace-pre-wrap">{updateInfo.notes}</p>}
-                  <button onClick={handleInstallUpdate} disabled={installing} className="btn-primary mt-3 flex items-center gap-2">
-                    {installing ? <Spinner size="sm" /> : <Download className="w-4 h-4" />} Install &amp; Restart
-                  </button>
+                <div className="mt-4 p-4 rounded-xl bg-brand-50 border border-brand-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-sm text-brand-900">
+                      SMEazy POS v{updateInfo.latest_version} is available (installed: v{updateInfo.current_version})
+                    </p>
+                    {updateInfo.file_size ? (
+                      <span className="text-xs text-slate-600 font-mono">
+                        {(updateInfo.file_size / (1024 * 1024)).toFixed(1)} MB
+                      </span>
+                    ) : null}
+                  </div>
+                  {updateInfo.notes && (
+                    <p className="text-xs text-slate-700 whitespace-pre-wrap bg-white/70 p-3 rounded-lg border border-brand-100">
+                      {updateInfo.notes}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {updateInfo.signed ? (
+                      <button
+                        onClick={() => setConfirmUpdateModal(true)}
+                        disabled={installing}
+                        className="btn-primary flex items-center gap-2"
+                      >
+                        {installing ? <Spinner size="sm" /> : <Download className="w-4 h-4" />} Update Now &amp; Restart
+                      </button>
+                    ) : (
+                      <a
+                        href={updateInfo.portal_url || 'https://smeazy.structellect.co.ke/smeazy-pos/downloads/'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn-primary inline-flex items-center gap-2"
+                      >
+                        <Download className="w-4 h-4" /> Download Installer from Portal
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {updateProgress && (
+                <div className="mt-4 p-4 rounded-xl bg-slate-900 text-white space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">{updateProgress.message}</span>
+                    {typeof updateProgress.percent === 'number' && (
+                      <span className="font-mono text-brand-300">{updateProgress.percent}%</span>
+                    )}
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-700 overflow-hidden">
+                    <div
+                      className="h-full bg-brand-400 transition-all duration-200"
+                      style={{ width: `${typeof updateProgress.percent === 'number' ? updateProgress.percent : 25}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Do not power off this terminal while the database is being saved and updated.
+                  </p>
                 </div>
               )}
             </>
           )}
         </div>
 
+        {/* Confirm Safe Sidecar Shutdown & Update Modal */}
+        {confirmUpdateModal && updateInfo?.available && (
+          <div className="fixed inset-0 bg-black/55 flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
+              <h3 className="font-bold text-lg text-slate-900">
+                Install SMEazy POS v{updateInfo.latest_version}?
+              </h3>
+              <p className="text-sm text-slate-600">
+                SMEazy POS will download and cryptographically verify the signed update, safely flush and close your local database service, install the new version, and relaunch automatically.
+              </p>
+              <p className="text-xs text-slate-500">
+                All orders, inventory, staff records, and license data remain safely preserved in your app data folder.
+              </p>
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={handleInstallUpdate}
+                  className="btn-primary flex-1 flex items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" /> Update Now &amp; Restart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmUpdateModal(false)}
+                  className="btn-secondary"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <button onClick={save} disabled={saving} className="btn-primary flex items-center gap-2">
           {saving ? <Spinner size="sm" /> : <><Save className="w-4 h-4" /> Save Settings</>}
         </button>
+        </div>
       </div>
+
+      {/* Offline Renewal Certificate Modal */}
+      {showOfflineTokenModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-55 flex items-center justify-center z-50 p-4">
+          <form onSubmit={handleApplyOfflineToken} className="bg-white rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+            <div className="p-5 border-b border-slate-100 flex items-center justify-between">
+              <h2 className="font-bold text-lg flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-brand-600" /> Apply Offline Renewal Code
+              </h2>
+              <button type="button" onClick={() => setShowOfflineTokenModal(false)} className="p-1 rounded hover:bg-slate-100">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                For air-gapped or offline POS venues: sign in to your account at <strong>smeazy.structellect.co.ke</strong>, open <strong>My Licenses → Offline Token</strong>, and paste the signed <code className="bg-slate-100 px-1 py-0.5 rounded">SMZCERT1...</code> string below. Verified cryptographically offline via Ed25519.
+              </p>
+              <textarea
+                className="input font-mono text-xs min-h-[120px]"
+                value={offlineTokenInput}
+                onChange={e => setOfflineTokenInput(e.target.value)}
+                placeholder="SMZCERT1.eyJhY3RpdmF0ZWRfYXQi..."
+                required
+                autoFocus
+              />
+            </div>
+            <div className="p-5 border-t border-slate-100 flex gap-2 justify-end">
+              <button type="button" onClick={() => setShowOfflineTokenModal(false)} className="btn-secondary">Cancel</button>
+              <button type="submit" disabled={licenseRefreshing} className="btn-primary">
+                {licenseRefreshing ? <Spinner size="sm" /> : 'Verify & Apply Renewal'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Receipt template editor modal */}
       {showTemplateModal && (

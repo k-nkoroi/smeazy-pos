@@ -165,7 +165,7 @@ export interface MemberCardSummary {
   label?: string;
 }
 
-/** Read-only member balance & profile fetched directly from AWS DynamoDB. */
+/** Read-only member balance & profile fetched directly from Datastream 2. */
 export interface MemberProfileSummary {
   member_id: string;
   phone: string;
@@ -175,6 +175,8 @@ export interface MemberProfileSummary {
   has_pin: boolean;
   always_require_pin: boolean;
   pin_threshold_points: number;
+  kes_to_points_rate?: number;
+  manual_payment_instructions?: string;
   cards: MemberCardSummary[];
 }
 
@@ -186,6 +188,9 @@ export interface MemberLedgerEntry {
   kes_equivalent: number;
   pos_order_id?: string;
   mpesa_receipt?: string;
+  receipt_ref?: string;
+  payment_method?: string;
+  verified_by?: string;
   idempotency_key: string;
   notes?: string;
 }
@@ -283,6 +288,80 @@ export interface MembersProgramSettingsDto {
   require_pin_always: boolean;
   default_discount_pct: number;
   sku_overrides: Record<string, { memberPriceKes?: number; discountPct?: number }>;
+  manual_payment_instructions?: string;
+  api_version?: string;
+}
+
+export type ManualPaymentMethod = 'MPESA_MANUAL' | 'CASH';
+
+export interface ManualTopUpRequestDto {
+  request_id: string;
+  member_id: string;
+  member_name?: string;
+  member_phone?: string;
+  payment_method: ManualPaymentMethod;
+  amount_kes: number;
+  points_expected: number;
+  payment_reference?: string;
+  payer_phone?: string;
+  notes?: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  reviewed_by?: string;
+  reviewed_at?: string;
+  review_notes?: string;
+  txn_id?: string;
+  created_at: string;
+}
+
+export interface SubmitManualTopUpRequest {
+  amount_kes: number;
+  payment_method: ManualPaymentMethod;
+  payment_reference?: string;
+  payer_phone?: string;
+  notes?: string;
+}
+
+export interface ListMyManualTopUpRequestsResponse {
+  kes_to_points_rate: number;
+  manual_payment_instructions?: string;
+  items: ManualTopUpRequestDto[];
+}
+
+export interface DirectManualTopUpRequest {
+  member_id: string;
+  payment_method: ManualPaymentMethod;
+  amount_kes: number;
+  payment_reference?: string;
+  idempotency_key?: string;
+  notes?: string;
+}
+
+export interface DirectManualTopUpResponse {
+  ok: boolean;
+  already_processed?: boolean;
+  member_id: string;
+  member_name: string;
+  payment_method: ManualPaymentMethod;
+  payment_reference?: string;
+  amount_kes: number;
+  points_credited: number;
+  new_balance: number;
+  txn_id?: string;
+  verified_by?: string;
+}
+
+export interface ListManualTopUpRequestsResponse {
+  pending_count: number;
+  items: ManualTopUpRequestDto[];
+}
+
+export interface ApproveManualTopUpResponse {
+  request_id: string;
+  status: 'APPROVED';
+  points_credited: number;
+  new_balance: number;
+  txn_id?: string;
+  member?: MemberProfileSummary;
 }
 
 /** GET /v1/members — Searchable Members Area directory */

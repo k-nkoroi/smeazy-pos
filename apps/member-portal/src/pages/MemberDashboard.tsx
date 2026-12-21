@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Banknote,
+  Clock,
   CreditCard,
   KeyRound,
   RefreshCw,
@@ -11,6 +13,8 @@ import {
 } from 'lucide-react';
 import {
   MembersApiClient,
+  type ManualPaymentMethod,
+  type ManualTopUpRequestDto,
   type MemberLedgerEntry,
   type MemberProfileSummary,
 } from '@members-program/index';
@@ -46,10 +50,18 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [topupMode, setTopupMode] = useState<'manual' | 'stk'>('manual');
   const [topupAmount, setTopupAmount] = useState('1000');
   const [topupPhone, setTopupPhone] = useState('2547');
   const [topupPending, setTopupPending] = useState<string | null>(null);
   const [submittingTopup, setSubmittingTopup] = useState(false);
+
+  const [manualMethod, setManualMethod] = useState<ManualPaymentMethod>('MPESA_MANUAL');
+  const [manualRef, setManualRef] = useState('');
+  const [manualNotes, setManualNotes] = useState('');
+  const [manualRequests, setManualRequests] = useState<ManualTopUpRequestDto[]>([]);
+  const [manualInstructions, setManualInstructions] = useState<string>('');
+  const [pointsRate, setPointsRate] = useState<number>(1);
 
   const [confirmFreeze, setConfirmFreeze] = useState(false);
   const [freezeWalletToo, setFreezeWalletToo] = useState(false);
@@ -63,11 +75,24 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
     setError(null);
     setLoading(true);
     try {
-      const [p, l] = await Promise.all([client.getMemberProfile(), client.getMemberLedger(50)]);
+      const [p, l, manualRes] = await Promise.all([
+        client.getMemberProfile(),
+        client.getMemberLedger(50),
+        client.listMyManualTopUpRequests().catch(() => null),
+      ]);
       setProfile(p);
       setLedger(l.items);
       if (p.phone) setTopupPhone(p.phone);
       setAlwaysPin(p.always_require_pin);
+      if (p.kes_to_points_rate) setPointsRate(p.kes_to_points_rate);
+      if (p.manual_payment_instructions) setManualInstructions(p.manual_payment_instructions);
+      if (manualRes) {
+        setManualRequests(manualRes.items ?? []);
+        if (manualRes.kes_to_points_rate) setPointsRate(manualRes.kes_to_points_rate);
+        if (manualRes.manual_payment_instructions) {
+          setManualInstructions(manualRes.manual_payment_instructions);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load wallet details');
     } finally {
@@ -109,11 +134,39 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
     setSubmittingTopup(true);
     try {
       const amt = parseInt(topupAmount, 10);
-      const res = await client.initiateTopUp({ amount_kes: amt, phone: topupPhone.trim() });
-      setTopupPending(res.checkout_request_id);
-      setToast(res.message);
+      if (topupMode === 'manual') {
+        const cleanRef = manualRef.trim().toUpperCase();
+        if (manualMethod === 'MPESA_MANUAL' && !/^[A-Z0-9]{6,20}$/.test(cleanRef)) {
+          throw new Error('Enter a valid M-Pesa confirmation code (6–20 letters/numbers, e.g. TL48ABCD9X).');
+        }
+        const created = await client.submitManualTopUpRequest({
+          amount_kes: amt,
+          payment_method: manualMethod,
+          payment_reference: cleanRef || undefined,
+          payer_phone: topupPhone.trim() || undefined,
+          notes: manualNotes.trim() || undefined,
+        });
+        setManualRef('');
+        setManualNotes('');
+        setManualRequests((prev) => [created, ...prev]);
+        setToast(
+          manualMethod === 'MPESA_MANUAL'
+            ? `Submitted M-Pesa code ${cleanRef} for verification. Points (+${created.points_expected.toLocaleString()} pts) will appear once verified by reception.`
+            : `Submitted Cash top-up notice (KES ${amt.toLocaleString()}). Present cash at reception for instant points credit.`,
+        );
+      } else {
+        const res = await client.initiateTopUp({ amount_kes: amt, phone: topupPhone.trim() });
+        setTopupPending(res.checkout_request_id);
+        setToast(res.message);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send M-Pesa prompt');
+      setError(
+        err instanceof Error
+          ? err.message
+          : topupMode === 'manual'
+            ? 'Failed to submit manual payment proof'
+            : 'Failed to send M-Pesa prompt',
+      );
     } finally {
       setSubmittingTopup(false);
     }
@@ -211,10 +264,50 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
       {/* Top-Up + Linked Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="bg-white border border-neutral-200 rounded-xl p-5">
-          <div className="flex items-center gap-2 mb-4">
-            <Smartphone className="w-4 h-4 text-neutral-700" />
-            <h2 className="text-sm font-semibold text-neutral-900">M-Pesa Wallet Top-Up</h2>
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              {topupMode === 'manual' ? (
+                <Banknote className="w-4 h-4 text-neutral-700" />
+              ) : (
+                <Smartphone className="w-4 h-4 text-neutral-700" />
+              )}
+              <h2 className="text-sm font-semibold text-neutral-900">Wallet Top-Up</h2>
+            </div>
+            <span className="text-[11px] font-medium text-neutral-500">
+              +{Math.max(0, Math.round(Number(topupAmount || 0) * pointsRate)).toLocaleString()} pts
+            </span>
           </div>
+
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-neutral-100 border border-neutral-200 mb-4">
+            <button
+              type="button"
+              onClick={() => setTopupMode('manual')}
+              className={`py-1.5 px-2.5 rounded-md text-xs font-semibold transition-colors ${
+                topupMode === 'manual'
+                  ? 'bg-white text-neutral-900 shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-900'
+              }`}
+            >
+              Manual M-Pesa / Cash
+            </button>
+            <button
+              type="button"
+              onClick={() => setTopupMode('stk')}
+              className={`py-1.5 px-2.5 rounded-md text-xs font-semibold transition-colors ${
+                topupMode === 'stk'
+                  ? 'bg-white text-neutral-900 shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-900'
+              }`}
+            >
+              M-Pesa STK Push
+            </button>
+          </div>
+
+          {topupMode === 'manual' && manualInstructions && (
+            <div className="mb-3.5 p-3 rounded-lg bg-neutral-50 border border-neutral-200 text-xs text-neutral-700 leading-relaxed">
+              {manualInstructions}
+            </div>
+          )}
 
           <div className="grid grid-cols-4 gap-2 mb-4">
             {PRESET_AMOUNTS.map((amt) => (
@@ -234,12 +327,42 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
           </div>
 
           <form onSubmit={handleTopUp} className="space-y-3">
+            {topupMode === 'manual' && (
+              <div>
+                <label className="block text-xs font-medium text-neutral-600 mb-1">Payment Method</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setManualMethod('MPESA_MANUAL')}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition-colors ${
+                      manualMethod === 'MPESA_MANUAL'
+                        ? 'bg-neutral-900 border-neutral-900 text-white'
+                        : 'bg-neutral-50 border-neutral-200 text-neutral-700 hover:border-neutral-400'
+                    }`}
+                  >
+                    M-Pesa (Confirmation Code)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualMethod('CASH')}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition-colors ${
+                      manualMethod === 'CASH'
+                        ? 'bg-neutral-900 border-neutral-900 text-white'
+                        : 'bg-neutral-50 border-neutral-200 text-neutral-700 hover:border-neutral-400'
+                    }`}
+                  >
+                    Cash at Reception
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-neutral-600 mb-1">Amount (KES)</label>
               <input
                 type="number"
                 min={10}
-                max={150000}
+                max={topupMode === 'manual' ? 500000 : 150000}
                 step={1}
                 required
                 value={topupAmount}
@@ -247,19 +370,53 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
                 className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-medium focus:outline-none focus:border-neutral-900"
               />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-neutral-600 mb-1">
-                M-Pesa Phone (2547XXXXXXXX)
-              </label>
-              <input
-                type="tel"
-                required
-                value={topupPhone}
-                onChange={(e) => setTopupPhone(e.target.value)}
-                placeholder="254712345678"
-                className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono focus:outline-none focus:border-neutral-900"
-              />
-            </div>
+
+            {topupMode === 'manual' ? (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 mb-1">
+                    {manualMethod === 'MPESA_MANUAL'
+                      ? 'M-Pesa Confirmation Code (e.g. TL48ABCD9X)'
+                      : 'Receipt Reference (Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    required={manualMethod === 'MPESA_MANUAL'}
+                    value={manualRef}
+                    onChange={(e) => setManualRef(e.target.value.toUpperCase())}
+                    placeholder={manualMethod === 'MPESA_MANUAL' ? 'TL48ABCD9X' : 'Optional cash slip ref'}
+                    className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono uppercase focus:outline-none focus:border-neutral-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 mb-1">
+                    Notes (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualNotes}
+                    onChange={(e) => setManualNotes(e.target.value)}
+                    placeholder="e.g. Paid via Paybill / Paid at reception"
+                    className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-xs focus:outline-none focus:border-neutral-900"
+                  />
+                </div>
+              </>
+            ) : (
+              <div>
+                <label className="block text-xs font-medium text-neutral-600 mb-1">
+                  M-Pesa Phone (2547XXXXXXXX)
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={topupPhone}
+                  onChange={(e) => setTopupPhone(e.target.value)}
+                  placeholder="254712345678"
+                  className="w-full px-3 py-2 rounded-lg bg-white border border-neutral-300 text-neutral-900 text-sm font-mono focus:outline-none focus:border-neutral-900"
+                />
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={submittingTopup || profile?.status === 'FROZEN'}
@@ -267,15 +424,57 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
               className="w-full py-2.5 rounded-lg hover:opacity-90 disabled:opacity-45 text-white font-semibold text-sm transition-opacity"
             >
               {submittingTopup
-                ? 'Sending M-Pesa Prompt...'
-                : `Top Up KES ${Number(topupAmount || 0).toLocaleString()}`}
+                ? topupMode === 'manual'
+                  ? 'Submitting for Verification...'
+                  : 'Sending M-Pesa Prompt...'
+                : topupMode === 'manual'
+                  ? `Submit KES ${Number(topupAmount || 0).toLocaleString()} for Verification`
+                  : `Top Up KES ${Number(topupAmount || 0).toLocaleString()}`}
             </button>
           </form>
 
-          {topupPending && (
+          {topupPending && topupMode === 'stk' && (
             <p className="mt-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
               Awaiting M-Pesa PIN confirmation ({topupPending}). Your balance will refresh automatically.
             </p>
+          )}
+
+          {manualRequests.length > 0 && (
+            <div className="mt-4 pt-3.5 border-t border-neutral-200 space-y-2">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500 flex items-center gap-1.5">
+                <Clock className="w-3 h-3" /> Recent Manual Payment Submissions
+              </p>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {manualRequests.slice(0, 5).map((r) => (
+                  <div
+                    key={r.request_id}
+                    className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-neutral-50 border border-neutral-200 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-neutral-900 truncate">
+                        {r.payment_method === 'CASH' ? 'Cash' : 'M-Pesa'} · KES {r.amount_kes.toLocaleString()}
+                        {r.payment_reference ? ` (${r.payment_reference})` : ''}
+                      </p>
+                      <p className="text-[11px] text-neutral-500">
+                        +{r.points_expected.toLocaleString()} pts · {new Date(r.created_at).toLocaleDateString()}
+                        {r.review_notes ? ` · ${r.review_notes}` : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${
+                        r.status === 'APPROVED'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : r.status === 'REJECTED'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}
+                    >
+                      {r.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </div>
 
@@ -445,13 +644,20 @@ export default function MemberDashboard({ session }: MemberDashboardProps) {
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-neutral-900 truncate">
                         {txn.type === 'TOPUP'
-                          ? `M-Pesa Top-Up${txn.mpesa_receipt ? ` · ${txn.mpesa_receipt}` : ''}`
+                          ? `${
+                              txn.payment_method === 'CASH'
+                                ? 'Cash Top-Up'
+                                : txn.payment_method === 'MPESA_MANUAL'
+                                  ? 'Manual M-Pesa Top-Up'
+                                  : 'M-Pesa Top-Up'
+                            }${txn.mpesa_receipt || txn.receipt_ref ? ` · ${txn.mpesa_receipt || txn.receipt_ref}` : ''}`
                           : txn.type === 'REDEMPTION'
                             ? `POS Redemption${txn.pos_order_id ? ` · Order ${txn.pos_order_id.slice(0, 8)}` : ''}`
                             : 'Reversal'}
                       </p>
                       <p className="text-xs text-neutral-500">
                         {new Date(txn.timestamp).toLocaleString()} · KES {txn.kes_equivalent.toLocaleString()}
+                        {txn.verified_by ? ` · Verified by ${txn.verified_by}` : ''}
                       </p>
                     </div>
                   </div>

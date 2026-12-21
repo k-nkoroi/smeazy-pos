@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Banknote,
   CheckCircle2,
   Cloud,
+  CloudOff,
   CreditCard,
   KeyRound,
   LogOut,
@@ -49,6 +51,8 @@ import {
 } from '../lib/membersBridge';
 import { authApi } from '../lib/api';
 import type {
+  ManualPaymentMethod,
+  ManualTopUpRequestDto,
   MemberLedgerEntry,
   MemberProfileSummary,
   MemberRegistrationRequestSummary,
@@ -57,7 +61,53 @@ import type {
   NfcCardWriteResult,
 } from '@members-program/index';
 
-type TabId = 'members' | 'cards' | 'discounts' | 'setup';
+type TabId = 'members' | 'topups' | 'cards' | 'discounts' | 'setup';
+
+interface OfflineQueuedTopUp {
+  idempotency_key: string;
+  member_id: string;
+  member_name: string;
+  member_phone: string;
+  payment_method: ManualPaymentMethod;
+  amount_kes: number;
+  payment_reference?: string;
+  notes?: string;
+  queued_at: string;
+}
+
+const OFFLINE_TOPUP_QUEUE_KEY = 'smeazy_offline_manual_topups_v1';
+
+function readOfflineTopUpQueue(): OfflineQueuedTopUp[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_TOPUP_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineTopUpQueue(items: OfflineQueuedTopUp[]) {
+  try {
+    localStorage.setItem(OFFLINE_TOPUP_QUEUE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+function formatPaymentMethodLabel(method?: string): string {
+  switch ((method || '').toUpperCase()) {
+    case 'CASH':
+      return 'Cash';
+    case 'MPESA_MANUAL':
+      return 'Manual M-Pesa';
+    case 'MPESA_STK':
+      return 'M-Pesa STK';
+    default:
+      return method || '';
+  }
+}
 
 export default function MembersProgramPage() {
   const [pn532Status, setPn532Status] = useState<Pn532ReaderStatus | null>(null);
@@ -120,13 +170,30 @@ export default function MembersProgramPage() {
   const [lastWrite, setLastWrite] = useState<NfcCardWriteResult | null>(null);
   const [testRead, setTestRead] = useState<NfcCardReadEvent | null>(null);
 
-  // Discount, Points & Optional 2FA Program Config
+  // Discount, Points, Manual Instructions & Optional 2FA Program Config
   const [rules, setRules] = useState<MembersProgramSettingsDto | null>(null);
   const [discountPctInput, setDiscountPctInput] = useState('10');
   const [pointsRateInput, setPointsRateInput] = useState('1');
   const [requirePinInput, setRequirePinInput] = useState(false);
   const [skuOverridesJson, setSkuOverridesJson] = useState('{}');
+  const [manualInstructionsInput, setManualInstructionsInput] = useState(
+    'Pay via M-Pesa Paybill/Till or Cash at reception, then submit your M-Pesa confirmation code or verify with the cashier to credit your points wallet.',
+  );
   const [savingRules, setSavingRules] = useState(false);
+
+  // Manual Cash / Offline M-Pesa Top-Ups & Verification Queue
+  const [pendingTopups, setPendingTopups] = useState<ManualTopUpRequestDto[]>([]);
+  const [loadingTopups, setLoadingTopups] = useState(false);
+  const [topupReviewBusyId, setTopupReviewBusyId] = useState<string | null>(null);
+  const [manualTopupMethod, setManualTopupMethod] = useState<ManualPaymentMethod>('CASH');
+  const [manualTopupAmount, setManualTopupAmount] = useState('1000');
+  const [manualTopupRef, setManualTopupRef] = useState('');
+  const [manualTopupNotes, setManualTopupNotes] = useState('');
+  const [submittingManualTopup, setSubmittingManualTopup] = useState(false);
+  const [offlineTopupQueue, setOfflineTopupQueue] = useState<OfflineQueuedTopUp[]>(() =>
+    readOfflineTopUpQueue(),
+  );
+  const [syncingOfflineQueue, setSyncingOfflineQueue] = useState(false);
 
   const refreshPn532Reader = useCallback(async (override?: string | null) => {
     if (!isDesktopTauriRuntime()) return;
@@ -172,6 +239,20 @@ export default function MembersProgramPage() {
     }
   }, []);
 
+  const loadPendingTopups = useCallback(async () => {
+    if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
+    setLoadingTopups(true);
+    try {
+      const client = createMembersApiClient();
+      const res = await client.listManualTopUpRequests('PENDING');
+      setPendingTopups(res.items ?? []);
+    } catch {
+      // Optional until member_manual_topup_requests table is applied in Project 2
+    } finally {
+      setLoadingTopups(false);
+    }
+  }, []);
+
   const loadRules = useCallback(async () => {
     if (!hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
     try {
@@ -182,6 +263,9 @@ export default function MembersProgramPage() {
       setPointsRateInput(String(data.kes_to_points_rate));
       setRequirePinInput(Boolean(data.require_pin_always));
       setSkuOverridesJson(JSON.stringify(data.sku_overrides ?? {}, null, 2));
+      if (data.manual_payment_instructions !== undefined) {
+        setManualInstructionsInput(data.manual_payment_instructions);
+      }
     } catch {
       // Optional on legacy AWS stacks without /v1/members/config
     }
@@ -209,9 +293,180 @@ export default function MembersProgramPage() {
     if (isCloudAuthorized && cfg.enabled) {
       loadDirectory();
       loadPendingRequests();
+      loadPendingTopups();
       loadRules();
     }
-  }, [isCloudAuthorized, cfg.enabled, loadDirectory, loadPendingRequests, loadRules]);
+  }, [isCloudAuthorized, cfg.enabled, loadDirectory, loadPendingRequests, loadPendingTopups, loadRules]);
+
+  const syncOfflineTopUpQueue = useCallback(
+    async (silent = false) => {
+      const queue = readOfflineTopUpQueue();
+      if (queue.length === 0 || !hasMembersCloudAuth() || !loadMembersProgramConfig().enabled) return;
+      setSyncingOfflineQueue(true);
+      const remaining: OfflineQueuedTopUp[] = [];
+      let syncedCount = 0;
+      const client = createMembersApiClient();
+      for (const item of queue) {
+        try {
+          await client.creditManualTopUp({
+            member_id: item.member_id,
+            payment_method: item.payment_method,
+            amount_kes: item.amount_kes,
+            payment_reference: item.payment_reference,
+            idempotency_key: item.idempotency_key,
+            notes: item.notes,
+          });
+          syncedCount += 1;
+        } catch (err: any) {
+          const status = Number(err?.status ?? 0);
+          // Drop duplicate or permanent 4xx errors with notification; retain only network/5xx errors
+          if (status >= 400 && status < 500) {
+            if (!silent) toast.error(`Skipped queued top-up for ${item.member_name}: ${err?.message || 'Rejected'}`);
+          } else {
+            remaining.push(item);
+          }
+        }
+      }
+      writeOfflineTopUpQueue(remaining);
+      setOfflineTopupQueue(remaining);
+      setSyncingOfflineQueue(false);
+      if (syncedCount > 0) {
+        if (!silent) toast.success(`Synced ${syncedCount} queued offline top-up(s) to Members Cloud`);
+        await loadDirectory(searchQuery);
+        if (selectedMember) {
+          try {
+            const fresh = await client.lookupMemberByPhone(selectedMember.phone);
+            setSelectedMember(fresh);
+            const ledger = await client.getMemberLedgerAdmin(fresh.member_id, 50);
+            setMemberLedger(ledger.items);
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    },
+    [loadDirectory, searchQuery, selectedMember],
+  );
+
+  useEffect(() => {
+    const onOnline = () => {
+      syncOfflineTopUpQueue(false);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [syncOfflineTopUpQueue]);
+
+  async function handleDirectManualTopUp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedMember) {
+      toast.error('Select a registered member first');
+      return;
+    }
+    const amt = Number(manualTopupAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast.error('Enter a positive top-up amount in KES');
+      return;
+    }
+    const ref = manualTopupRef.trim().toUpperCase();
+    if (manualTopupMethod === 'MPESA_MANUAL' && !/^[A-Z0-9]{6,20}$/.test(ref)) {
+      toast.error('Enter the M-Pesa confirmation code (6–20 letters/numbers, e.g. TL48ABCD9X)');
+      return;
+    }
+
+    const idempotencyKey = `MANUAL_OFFLINE#${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
+    setSubmittingManualTopup(true);
+    try {
+      const client = createMembersApiClient();
+      const res = await client.creditManualTopUp({
+        member_id: selectedMember.member_id,
+        payment_method: manualTopupMethod,
+        amount_kes: amt,
+        payment_reference: ref || undefined,
+        idempotency_key: idempotencyKey,
+        notes: manualTopupNotes.trim() || undefined,
+      });
+      toast.success(
+        res.already_processed
+          ? `Already processed — ${selectedMember.name} balance: ${res.new_balance.toLocaleString()} pts`
+          : `Credited +${res.points_credited.toLocaleString()} pts (${formatPaymentMethodLabel(manualTopupMethod)}) to ${selectedMember.name}`,
+      );
+      setManualTopupRef('');
+      setManualTopupNotes('');
+      const [fresh, ledger] = await Promise.all([
+        client.lookupMemberByPhone(selectedMember.phone),
+        client.getMemberLedgerAdmin(selectedMember.member_id, 50),
+      ]);
+      setSelectedMember(fresh);
+      setMemberLedger(ledger.items);
+      await loadDirectory(searchQuery);
+    } catch (err: any) {
+      const status = Number(err?.status ?? 0);
+      if (status >= 400 && status < 500) {
+        toast.error(err?.message || 'Manual top-up rejected');
+      } else {
+        // Offline or cloud unreachable -> queue durably in localStorage with deterministic idempotency key
+        const nextItem: OfflineQueuedTopUp = {
+          idempotency_key: idempotencyKey,
+          member_id: selectedMember.member_id,
+          member_name: selectedMember.name,
+          member_phone: selectedMember.phone,
+          payment_method: manualTopupMethod,
+          amount_kes: amt,
+          payment_reference: ref || undefined,
+          notes: manualTopupNotes.trim() || undefined,
+          queued_at: new Date().toISOString(),
+        };
+        const updated = [nextItem, ...readOfflineTopUpQueue()];
+        writeOfflineTopUpQueue(updated);
+        setOfflineTopupQueue(updated);
+        setManualTopupRef('');
+        setManualTopupNotes('');
+        toast.success(
+          `Saved to Offline Top-Up Queue for ${selectedMember.name}. It will credit automatically once online.`,
+        );
+      }
+    } finally {
+      setSubmittingManualTopup(false);
+    }
+  }
+
+  async function handleApproveManualTopUp(req: ManualTopUpRequestDto) {
+    setTopupReviewBusyId(req.request_id);
+    try {
+      const client = createMembersApiClient();
+      const res = await client.approveManualTopUpRequest(req.request_id);
+      toast.success(
+        `Verified ${formatPaymentMethodLabel(req.payment_method)} — credited +${res.points_credited.toLocaleString()} pts to ${req.member_name || 'member'}`,
+      );
+      await Promise.all([loadPendingTopups(), loadDirectory(searchQuery)]);
+      if (res.member && selectedMember?.member_id === res.member.member_id) {
+        setSelectedMember(res.member);
+        const ledger = await client.getMemberLedgerAdmin(res.member.member_id, 50);
+        setMemberLedger(ledger.items);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not approve manual top-up');
+    } finally {
+      setTopupReviewBusyId(null);
+    }
+  }
+
+  async function handleRejectManualTopUp(req: ManualTopUpRequestDto) {
+    const reason = prompt(`Reason for declining ${req.member_name || 'member'}'s top-up (KES ${req.amount_kes}):`);
+    if (reason === null) return;
+    setTopupReviewBusyId(req.request_id);
+    try {
+      const client = createMembersApiClient();
+      await client.rejectManualTopUpRequest(req.request_id, reason.trim() || undefined);
+      toast.success('Declined manual top-up request');
+      await loadPendingTopups();
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not decline manual top-up');
+    } finally {
+      setTopupReviewBusyId(null);
+    }
+  }
 
   async function handleApproveRequest(req: MemberRegistrationRequestSummary) {
     setReviewBusyId(req.request_id);
@@ -655,6 +910,7 @@ export default function MembersProgramPage() {
         kes_to_points_rate: Number(pointsRateInput),
         require_member_pin: requirePinInput,
         sku_overrides: parsedOverrides,
+        manual_payment_instructions: manualInstructionsInput.trim(),
       });
       setRules(updated);
       const serverPinState = Boolean(updated.require_pin_always);
@@ -677,8 +933,15 @@ export default function MembersProgramPage() {
     }
   }
 
-  const tabs: Array<{ id: TabId; label: string; icon: any }> = [
-    { id: 'members', label: 'Members Directory', icon: Users },
+  const topupsBadgeCount = pendingTopups.length + offlineTopupQueue.length;
+  const previewManualPoints = Math.max(
+    0,
+    Math.round(Number(manualTopupAmount || 0) * Number(rules?.kes_to_points_rate ?? 1)),
+  );
+
+  const tabs: Array<{ id: TabId; label: string; icon: any; badge?: number }> = [
+    { id: 'members', label: 'Members Directory', icon: Users, badge: pendingRequests.length },
+    { id: 'topups', label: 'Top-Ups & Verification', icon: Banknote, badge: topupsBadgeCount },
     { id: 'cards', label: 'RFID Card Provisioner', icon: CreditCard },
     { id: 'discounts', label: 'Discounts & Security', icon: Percent },
     { id: 'setup', label: 'Cloud Setup', icon: Cloud },
@@ -695,6 +958,11 @@ export default function MembersProgramPage() {
               {pendingRequests.length > 0 && (
                 <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500 text-slate-950">
                   {pendingRequests.length} Pending Approval
+                </span>
+              )}
+              {pendingTopups.length > 0 && (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500 text-slate-950">
+                  {pendingTopups.length} Pending Top-Up{pendingTopups.length === 1 ? '' : 's'}
                 </span>
               )}
             </h1>
@@ -785,7 +1053,7 @@ export default function MembersProgramPage() {
 
         {/* Navigation Tabs */}
         <div className="flex flex-wrap gap-1.5 bg-slate-900 p-1.5 rounded-xl border border-slate-800">
-          {tabs.map(({ id, label, icon: Icon }) => (
+          {tabs.map(({ id, label, icon: Icon, badge }) => (
             <button
               key={id}
               type="button"
@@ -797,7 +1065,12 @@ export default function MembersProgramPage() {
               }`}
             >
               <Icon className="w-4 h-4" />
-              {label}
+              <span>{label}</span>
+              {badge != null && badge > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950">
+                  {badge}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -1244,13 +1517,22 @@ export default function MembersProgramPage() {
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('cards')}
-                      className="w-full py-2.5 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/50 text-sky-200 text-xs font-bold inline-flex items-center justify-center gap-2"
-                    >
-                      <CreditCard className="w-4 h-4" /> Provision NTAG 21x Card for {selectedMember.name}
-                    </button>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('topups')}
+                        className="w-full py-2.5 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/50 text-emerald-200 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <Banknote className="w-4 h-4" /> Load Points (Cash / M-Pesa)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('cards')}
+                        className="w-full py-2.5 px-3 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/50 text-sky-200 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <CreditCard className="w-4 h-4" /> Provision RFID Card
+                      </button>
+                    </div>
 
                     {/* Reset 4-Digit 2FA PIN */}
                     <form onSubmit={handleResetPin} className="pt-3 border-t border-slate-800 space-y-2">
@@ -1337,10 +1619,13 @@ export default function MembersProgramPage() {
                                 )}
                                 <div className="min-w-0">
                                   <p className="text-white font-medium truncate">
-                                    {tx.type} {tx.mpesa_receipt || tx.pos_order_id || ''}
+                                    {tx.type}
+                                    {tx.payment_method ? ` · ${formatPaymentMethodLabel(tx.payment_method)}` : ''}{' '}
+                                    {tx.mpesa_receipt || tx.receipt_ref || tx.pos_order_id || ''}
                                   </p>
                                   <p className="text-[11px] text-slate-400">
                                     {new Date(tx.timestamp).toLocaleString()}
+                                    {tx.verified_by ? ` · Verified by ${tx.verified_by}` : ''}
                                   </p>
                                 </div>
                               </div>
@@ -1358,6 +1643,269 @@ export default function MembersProgramPage() {
               )}
             </div>
           </div>
+          </div>
+        )}
+
+        {/* TAB 1B: MANUAL CASH / OFFLINE M-PESA TOP-UPS & VERIFICATION QUEUE */}
+        {activeTab === 'topups' && cfg.enabled && isCloudAuthorized && (
+          <div className="space-y-5">
+            {offlineTopupQueue.length > 0 && (
+              <div className="bg-amber-950/60 border border-amber-500/50 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-amber-100">
+                  <CloudOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {offlineTopupQueue.length} Offline Manual Top-Up{offlineTopupQueue.length === 1 ? '' : 's'} Waiting to Sync
+                    </p>
+                    <p className="text-amber-200/80 mt-0.5">
+                      Recorded while offline with unique idempotency keys so points will never double-credit on sync.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingOfflineQueue}
+                  onClick={() => syncOfflineTopUpQueue(false)}
+                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingOfflineQueue ? 'animate-spin' : ''}`} />
+                  {syncingOfflineQueue ? 'Syncing…' : 'Sync Queued Top-Ups Now'}
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Left: Direct Counter Verification (Cash / Offline M-Pesa) */}
+              <form
+                onSubmit={handleDirectManualTopUp}
+                className="lg:col-span-6 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 h-fit"
+              >
+                <div>
+                  <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Banknote className="w-4 h-4 text-emerald-400" /> Counter Manual Top-Up (Cash / Offline M-Pesa)
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Receive Cash or verify an offline M-Pesa confirmation message at reception and credit the member&apos;s points wallet immediately for normal RFID card redemption.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Member Account</label>
+                  <select
+                    required
+                    value={selectedMember?.member_id ?? ''}
+                    onChange={(e) => {
+                      const found = directory.find((m) => m.member_id === e.target.value) ?? null;
+                      if (found) selectMember(found);
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                  >
+                    <option value="">— Select registered member —</option>
+                    {directory.map((m) => (
+                      <option key={m.member_id} value={m.member_id}>
+                        {m.name} ({m.phone}) — {m.points_balance.toLocaleString()} pts
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Payment Method</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setManualTopupMethod('CASH')}
+                      className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition-colors ${
+                        manualTopupMethod === 'CASH'
+                          ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Cash at Counter
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setManualTopupMethod('MPESA_MANUAL')}
+                      className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition-colors ${
+                        manualTopupMethod === 'MPESA_MANUAL'
+                          ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Offline M-Pesa (Code)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2">
+                  {[500, 1000, 2000, 5000].map((amt) => (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setManualTopupAmount(String(amt))}
+                      className={`py-1.5 rounded-lg text-xs font-semibold border ${
+                        manualTopupAmount === String(amt)
+                          ? 'bg-indigo-600 border-indigo-500 text-white'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      KES {amt.toLocaleString()}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Amount Received (KES)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500000}
+                      step={1}
+                      required
+                      value={manualTopupAmount}
+                      onChange={(e) => setManualTopupAmount(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      {manualTopupMethod === 'MPESA_MANUAL'
+                        ? 'M-Pesa Confirmation Code (Required)'
+                        : 'Cash Receipt Ref (Optional)'}
+                    </label>
+                    <input
+                      type="text"
+                      required={manualTopupMethod === 'MPESA_MANUAL'}
+                      value={manualTopupRef}
+                      onChange={(e) => setManualTopupRef(e.target.value.toUpperCase())}
+                      placeholder={manualTopupMethod === 'MPESA_MANUAL' ? 'e.g. TL48ABCD9X' : 'Auto-generated if blank'}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm font-mono uppercase"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Verification Notes (Optional)</label>
+                  <input
+                    type="text"
+                    value={manualTopupNotes}
+                    onChange={(e) => setManualTopupNotes(e.target.value)}
+                    placeholder="e.g. Verified SMS on reception phone / Paid cash at front desk"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
+                  <span className="text-slate-400">
+                    Points to credit ({rules?.kes_to_points_rate ?? 1} pt / KES):
+                  </span>
+                  <span className="text-base font-black text-emerald-400">
+                    +{previewManualPoints.toLocaleString()} pts
+                  </span>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submittingManualTopup || !selectedMember}
+                  className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold"
+                >
+                  {submittingManualTopup
+                    ? 'Verifying & Crediting Points…'
+                    : `Verify ${formatPaymentMethodLabel(manualTopupMethod)} & Credit +${previewManualPoints.toLocaleString()} pts`}
+                </button>
+              </form>
+
+              {/* Right: Pending Member-Submitted Manual Payment Proofs */}
+              <div className="lg:col-span-6 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-white">
+                      Pending Member Payment Proofs ({pendingTopups.length})
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Offline M-Pesa codes and Cash notices submitted via the Member Portal awaiting cashier confirmation.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadPendingTopups}
+                    disabled={loadingTopups}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingTopups ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+
+                {pendingTopups.length === 0 ? (
+                  <div className="p-6 rounded-xl bg-slate-950 border border-slate-800 text-center text-xs text-slate-400">
+                    No pending manual top-up proofs right now. Members can submit offline M-Pesa confirmation codes or Cash notices from the Member Portal, or you can credit directly on the left.
+                  </div>
+                ) : (
+                  <div className="space-y-3 max-h-[500px] overflow-y-auto">
+                    {pendingTopups.map((req) => (
+                      <div
+                        key={req.request_id}
+                        className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <p className="text-sm font-bold text-white truncate">
+                                {req.member_name || 'Member'}
+                              </p>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-950 text-indigo-300 border border-indigo-700/60">
+                                {formatPaymentMethodLabel(req.payment_method)}
+                              </span>
+                            </div>
+                            <p className="text-xs font-mono text-slate-400 mt-0.5">
+                              {req.member_phone || req.payer_phone}
+                              {req.payment_reference ? ` · Ref: ${req.payment_reference}` : ''}
+                            </p>
+                            {req.notes && (
+                              <p className="text-xs text-slate-300 mt-1">{req.notes}</p>
+                            )}
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Submitted {new Date(req.created_at).toLocaleString()}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="text-sm font-black text-emerald-400">
+                              +{req.points_expected.toLocaleString()} pts
+                            </p>
+                            <p className="text-xs text-slate-400">
+                              KES {req.amount_kes.toLocaleString()}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={topupReviewBusyId === req.request_id}
+                            onClick={() => handleApproveManualTopUp(req)}
+                            className="flex-1 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold"
+                          >
+                            {topupReviewBusyId === req.request_id
+                              ? 'Crediting…'
+                              : 'Verify & Credit Points'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={topupReviewBusyId === req.request_id}
+                            onClick={() => handleRejectManualTopUp(req)}
+                            className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-rose-950 border border-rose-800/60 text-rose-300 text-xs font-semibold"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -1646,6 +2194,19 @@ export default function MembersProgramPage() {
                 onChange={(e) => setSkuOverridesJson(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                 placeholder='{"TUSKER-500": {"memberPriceKes": 250}}'
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Manual M-Pesa / Cash Payment Instructions (Shown in Member Portal)
+              </label>
+              <textarea
+                rows={3}
+                value={manualInstructionsInput}
+                onChange={(e) => setManualInstructionsInput(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+                placeholder="e.g. Pay via M-Pesa Till 123456 or Cash at Reception, then submit your M-Pesa code or verify with the cashier."
               />
             </div>
 

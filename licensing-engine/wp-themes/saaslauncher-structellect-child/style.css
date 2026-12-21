@@ -1,0 +1,14 @@
+/*
+Theme Name:   Structellect SaasLauncher Child
+Theme URI:    https://smeazy.structellect.co.ke
+Description:  Minimal zero-custom-CSS child theme for SaasLauncher powering Structellect Industries & SMEazy Digital Solutions. Inherits 100% of parent styles, replaces CozyThemes/WordPress footer attribution dynamically, un-hardcodes front-page.html for Gutenberg editing, and adds the native Structellect Light theme.json style variation.
+Author:       Structellect Industries
+Author URI:   https://smeazy.structellect.co.ke
+Template:     saaslauncher
+Version:      1.0.0
+Requires at least: 6.4
+Tested up to: 6.8
+Requires PHP: 8.1
+License:      GPLv2 or later
+Text Domain:  saaslauncher-structellect-child
+*/

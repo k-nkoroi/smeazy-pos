@@ -12,11 +12,17 @@ import {
   loadMembersProgramConfig,
 } from './config.ts';
 import type {
+  ApproveManualTopUpResponse,
   ApproveMemberRequestResponse,
+  DirectManualTopUpRequest,
+  DirectManualTopUpResponse,
   FreezeLostCardRequest,
   FreezeLostCardResponse,
+  ListManualTopUpRequestsResponse,
   ListMemberRequestsResponse,
   ListMembersResponse,
+  ListMyManualTopUpRequestsResponse,
+  ManualTopUpRequestDto,
   MemberLedgerResponse,
   MemberProfileSummary,
   MembersProgramSettingsDto,
@@ -30,6 +36,7 @@ import type {
   RegisterMemberResponse,
   RevokeCardRequest,
   SetMemberPinRequest,
+  SubmitManualTopUpRequest,
   WalletTopUpRequest,
   WalletTopUpResponse,
 } from './types.ts';
@@ -181,6 +188,22 @@ export class MembersApiClient {
     return this.requestJson<WalletTopUpResponse>('POST', '/v1/wallet/topup', req);
   }
 
+  /** POST /v1/wallet/manual-topup-request — Member submits offline M-Pesa confirmation code or Cash payment for staff verification. */
+  async submitManualTopUpRequest(req: SubmitManualTopUpRequest): Promise<ManualTopUpRequestDto> {
+    if (!Number.isFinite(req.amount_kes) || req.amount_kes <= 0) {
+      throw new Error('amount_kes must be a positive amount');
+    }
+    if (req.payment_method === 'MPESA_MANUAL' && !req.payment_reference?.trim()) {
+      throw new Error('M-Pesa confirmation code is required for manual M-Pesa top-ups');
+    }
+    return this.requestJson<ManualTopUpRequestDto>('POST', '/v1/wallet/manual-topup-request', req);
+  }
+
+  /** GET /v1/wallet/manual-topup-requests — Member views their submitted manual M-Pesa / Cash requests. */
+  async listMyManualTopUpRequests(): Promise<ListMyManualTopUpRequestsResponse> {
+    return this.requestJson<ListMyManualTopUpRequestsResponse>('GET', '/v1/wallet/manual-topup-requests');
+  }
+
   /** POST /v1/member/cards/freeze — One-tap Freeze Lost Card. */
   async freezeLostCard(req: FreezeLostCardRequest = {}): Promise<FreezeLostCardResponse> {
     return this.requestJson<FreezeLostCardResponse>('POST', '/v1/member/cards/freeze', req);
@@ -286,14 +309,61 @@ export class MembersApiClient {
     return this.requestJson<MembersProgramSettingsDto>('GET', '/v1/members/config');
   }
 
-  /** POST /v1/members/config — Save member discount %, points rate & optional 1FA/2FA PIN toggle. */
+  /** POST /v1/members/config — Save member discount %, points rate, manual instructions & optional 1FA/2FA PIN toggle. */
   async updateProgramConfig(patch: {
     kes_to_points_rate?: number;
     default_discount_pct?: number;
     require_member_pin?: boolean;
     sku_overrides?: Record<string, { memberPriceKes?: number; discountPct?: number }>;
+    manual_payment_instructions?: string;
   }): Promise<MembersProgramSettingsDto> {
     return this.requestJson<MembersProgramSettingsDto>('POST', '/v1/members/config', patch);
+  }
+
+  /** POST /v1/members/manual-topup — Cashier+ directly verifies offline M-Pesa or Cash payment and credits points atomically. */
+  async creditManualTopUp(req: DirectManualTopUpRequest): Promise<DirectManualTopUpResponse> {
+    if (!req.member_id.trim()) throw new Error('member_id is required');
+    if (!Number.isFinite(req.amount_kes) || req.amount_kes <= 0) {
+      throw new Error('amount_kes must be positive');
+    }
+    if (req.payment_method === 'MPESA_MANUAL' && !req.payment_reference?.trim()) {
+      throw new Error('M-Pesa confirmation code is required for manual M-Pesa top-ups');
+    }
+    return this.requestJson<DirectManualTopUpResponse>('POST', '/v1/members/manual-topup', req);
+  }
+
+  /** GET /v1/members/topup-requests — List member-submitted manual M-Pesa / Cash payment proofs awaiting verification. */
+  async listManualTopUpRequests(
+    status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'ALL' = 'PENDING',
+  ): Promise<ListManualTopUpRequestsResponse> {
+    return this.requestJson<ListManualTopUpRequestsResponse>(
+      'GET',
+      `/v1/members/topup-requests?status=${encodeURIComponent(status)}`,
+    );
+  }
+
+  /** POST /v1/members/topup-requests/:id/approve — Verify manual payment proof and credit points to member wallet. */
+  async approveManualTopUpRequest(
+    requestId: string,
+    reviewNotes?: string,
+  ): Promise<ApproveManualTopUpResponse> {
+    return this.requestJson<ApproveManualTopUpResponse>(
+      'POST',
+      `/v1/members/topup-requests/${encodeURIComponent(requestId)}/approve`,
+      { request_id: requestId, review_notes: reviewNotes },
+    );
+  }
+
+  /** POST /v1/members/topup-requests/:id/reject — Decline an unverifiable manual payment proof. */
+  async rejectManualTopUpRequest(
+    requestId: string,
+    reason?: string,
+  ): Promise<{ request_id: string; status: 'REJECTED' }> {
+    return this.requestJson<{ request_id: string; status: 'REJECTED' }>(
+      'POST',
+      `/v1/members/topup-requests/${encodeURIComponent(requestId)}/reject`,
+      { request_id: requestId, reason },
+    );
   }
 
   /** POST /v1/staff/sync-roles — Auto-promote matching POS Cashier+/Waitstaff accounts in Supabase Auth (replaces manual SQL Step 6). */

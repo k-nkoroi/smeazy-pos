@@ -30,8 +30,11 @@ import {
   type SupabaseAuthUser,
 } from '../supabase/functions/_shared/router.ts';
 import type {
+  AtomicApproveManualTopUpResult,
+  AtomicManualTopUpResult,
   AtomicRedeemResult,
   IdemLockRow,
+  ManualTopUpRequestRow,
   MemberCardRow,
   MemberLedgerRow,
   MemberProfileRow,
@@ -51,6 +54,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
   quotes = new Map<string, PosQuoteRow>();
   queue = new Map<string, MpesaCallbackQueueRow>();
   requests = new Map<string, MemberRegistrationRequestRow>();
+  manualTopupRequests = new Map<string, ManualTopUpRequestRow>();
   settings: ProgramSettings = {
     kesToPointsRate: 1,
     pinThresholdPoints: 500,
@@ -59,6 +63,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
       defaultDiscountPct: 10,
       skuOverrides: { 'TUSKER-500': { memberPriceKes: 250 } },
     },
+    manualPaymentInstructions: 'Pay via M-Pesa Paybill 522522 or Cash at reception, then verify with the cashier.',
   };
   nowFn: () => Date;
 
@@ -75,6 +80,7 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
       pinThresholdPoints: patch.pinThresholdPoints ?? this.settings.pinThresholdPoints,
       requireMemberPin: patch.requireMemberPin ?? this.settings.requireMemberPin,
       discountRules: patch.discountRules ?? this.settings.discountRules,
+      manualPaymentInstructions: patch.manualPaymentInstructions ?? this.settings.manualPaymentInstructions,
     };
     return this.settings;
   }
@@ -302,6 +308,183 @@ class InMemorySupabaseMembersStore implements SupabaseMembersStore {
     if (!cur) throw new Error('Registration request not found');
     Object.assign(cur, patch, { updated_at: this.nowFn().toISOString() });
     return cur;
+  }
+
+  async createManualTopUpRequest(input: {
+    member_id: string;
+    payment_method: 'MPESA_MANUAL' | 'CASH';
+    amount_kes: number;
+    points_expected: number;
+    payment_reference?: string | null;
+    payer_phone?: string | null;
+    notes?: string | null;
+  }): Promise<ManualTopUpRequestRow> {
+    const now = this.nowFn().toISOString();
+    const row: ManualTopUpRequestRow = {
+      request_id: crypto.randomUUID(),
+      member_id: input.member_id,
+      payment_method: input.payment_method,
+      amount_kes: input.amount_kes,
+      points_expected: input.points_expected,
+      payment_reference: input.payment_reference ? input.payment_reference.trim().toUpperCase() : null,
+      payer_phone: input.payer_phone ?? null,
+      notes: input.notes ?? null,
+      status: 'PENDING',
+      created_at: now,
+      updated_at: now,
+    };
+    this.manualTopupRequests.set(row.request_id, row);
+    return row;
+  }
+
+  async listManualTopUpRequests(
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED',
+    limit = 100,
+  ): Promise<ManualTopUpRequestRow[]> {
+    return Array.from(this.manualTopupRequests.values())
+      .filter((r) => !status || r.status === status)
+      .reverse()
+      .slice(0, limit);
+  }
+
+  async listManualTopUpRequestsByMember(memberId: string, limit = 50): Promise<ManualTopUpRequestRow[]> {
+    return Array.from(this.manualTopupRequests.values())
+      .filter((r) => r.member_id === memberId)
+      .reverse()
+      .slice(0, limit);
+  }
+
+  async getManualTopUpRequestById(requestId: string): Promise<ManualTopUpRequestRow | null> {
+    return this.manualTopupRequests.get(requestId) ?? null;
+  }
+
+  async hasMpesaReceiptBeenUsed(paymentReference: string): Promise<boolean> {
+    const clean = paymentReference.trim().toUpperCase();
+    if (!clean) return false;
+    const inLedger = this.ledger.some((t) => (t.mpesa_receipt ?? '').trim().toUpperCase() === clean);
+    const inReqs = Array.from(this.manualTopupRequests.values()).some(
+      (r) =>
+        r.payment_method === 'MPESA_MANUAL' &&
+        (r.payment_reference ?? '').trim().toUpperCase() === clean &&
+        (r.status === 'PENDING' || r.status === 'APPROVED'),
+    );
+    return inLedger || inReqs;
+  }
+
+  async rejectManualTopUpRequest(
+    requestId: string,
+    reviewedBy: string,
+    reviewNotes?: string | null,
+  ): Promise<ManualTopUpRequestRow> {
+    const row = this.manualTopupRequests.get(requestId);
+    if (!row) throw new Error('Manual top-up request not found');
+    const now = this.nowFn().toISOString();
+    row.status = 'REJECTED';
+    row.reviewed_by = reviewedBy;
+    row.reviewed_at = now;
+    row.review_notes = reviewNotes ?? 'Declined';
+    row.updated_at = now;
+    return row;
+  }
+
+  async atomicCreditManualTopUp(params: {
+    memberId: string;
+    paymentMethod: 'MPESA_MANUAL' | 'CASH';
+    amountKes: number;
+    pointsToCredit: number;
+    paymentReference?: string | null;
+    idempotencyKey?: string | null;
+    verifiedBy: string;
+    notes?: string | null;
+  }): Promise<AtomicManualTopUpResult> {
+    const ref = (params.paymentReference ?? '').trim().toUpperCase();
+    const idemKey =
+      (params.idempotencyKey ?? '').trim() || `MANUAL_TXN#${crypto.randomUUID()}`;
+    const existingLock = this.locks.get(idemKey);
+    if (existingLock) {
+      const m = this.members.get(params.memberId);
+      const tx = this.ledger.find((t) => t.idempotency_key === idemKey);
+      return { ok: true, already_processed: true, new_balance: m?.points_balance ?? 0, txn_id: tx?.txn_id };
+    }
+    if (params.paymentMethod === 'MPESA_MANUAL') {
+      if (!ref) return { ok: false, code: 'BAD_REQUEST', message: 'M-Pesa confirmation code required' };
+      const dupLedger = this.ledger.some((t) => (t.mpesa_receipt ?? '').trim().toUpperCase() === ref);
+      if (dupLedger) {
+        return { ok: false, code: 'DUPLICATE_RECEIPT', message: `M-Pesa confirmation code ${ref} has already been credited` };
+      }
+    }
+    const member = this.members.get(params.memberId);
+    if (!member) return { ok: false, code: 'MEMBER_NOT_FOUND', message: 'Member not found' };
+    if (member.status !== 'ACTIVE') return { ok: false, code: 'WALLET_FROZEN', message: 'Member wallet is frozen' };
+    const now = this.nowFn().toISOString();
+    this.locks.set(idemKey, {
+      idempotency_key: idemKey,
+      status: 'COMPLETED',
+      member_id: params.memberId,
+      amount_kes: params.amountKes,
+      mpesa_receipt: params.paymentMethod === 'MPESA_MANUAL' ? ref : null,
+      receipt_ref: ref || null,
+      created_at: now,
+      updated_at: now,
+    });
+    member.points_balance += params.pointsToCredit;
+    const txnId = crypto.randomUUID();
+    this.ledger.push({
+      txn_id: txnId,
+      member_id: params.memberId,
+      type: 'TOPUP',
+      points_delta: params.pointsToCredit,
+      kes_equivalent: params.amountKes,
+      mpesa_receipt: params.paymentMethod === 'MPESA_MANUAL' ? ref : null,
+      receipt_ref: ref || null,
+      payment_method: params.paymentMethod,
+      verified_by: params.verifiedBy,
+      idempotency_key: idemKey,
+      notes: params.notes ?? null,
+      created_at: now,
+    });
+    return { ok: true, already_processed: false, new_balance: member.points_balance, txn_id: txnId };
+  }
+
+  async atomicApproveManualTopUpRequest(params: {
+    requestId: string;
+    pointsToCredit: number;
+    reviewedBy: string;
+    reviewNotes?: string | null;
+  }): Promise<AtomicApproveManualTopUpResult> {
+    const req = this.manualTopupRequests.get(params.requestId);
+    if (!req) return { ok: false, code: 'NOT_FOUND', message: 'Request not found' };
+    if (req.status !== 'PENDING') return { ok: false, code: 'ALREADY_REVIEWED', message: 'Request already reviewed' };
+    const idemKey =
+      req.payment_method === 'MPESA_MANUAL' && req.payment_reference
+        ? `MANUAL_MPESA#${req.payment_reference.trim().toUpperCase()}`
+        : `MANUAL_REQ#${req.request_id}`;
+    const credit = await this.atomicCreditManualTopUp({
+      memberId: req.member_id,
+      paymentMethod: req.payment_method,
+      amountKes: req.amount_kes,
+      pointsToCredit: params.pointsToCredit,
+      paymentReference: req.payment_reference,
+      idempotencyKey: idemKey,
+      verifiedBy: params.reviewedBy,
+      notes: params.reviewNotes || req.notes,
+    });
+    if (!credit.ok) return credit;
+    const now = this.nowFn().toISOString();
+    req.status = 'APPROVED';
+    req.reviewed_by = params.reviewedBy;
+    req.reviewed_at = now;
+    req.review_notes = params.reviewNotes ?? null;
+    req.txn_id = credit.txn_id ?? null;
+    req.updated_at = now;
+    return {
+      ok: true,
+      request_id: req.request_id,
+      member_id: req.member_id,
+      points_credited: params.pointsToCredit,
+      new_balance: credit.new_balance,
+      txn_id: credit.txn_id,
+    };
   }
 
   async atomicCreditMpesaTopUp(params: {
@@ -1181,4 +1364,201 @@ test('2nd-Supabase E2E: MIFARE Classic 1K (PN532 Block 4) + 1FA Card-Only Checko
   const discCall = calls.find((c) => c.path.endsWith('/discount'));
   assert.equal(discCall?.method, 'POST');
   assert.deepEqual(discCall?.body, { discount: 6850 });
+});
+
+test('Manual / Offline Cash & M-Pesa Top-Ups + Verification Queue -> Points Credit -> Normal M1 Redemption', async () => {
+  const store = new InMemorySupabaseMembersStore();
+  const tokens = new Map<string, SupabaseAuthUser>([
+    ['member-jwt', { id: 'member-manual-auth-1', email: 'wambui@club.co.ke', phone: '254722112233', name: 'Wambui Njoroge', role: 'member' }],
+  ]);
+
+  const deps: RouterDeps = {
+    store,
+    daraja: {
+      initiateStkPush: async () => {
+        throw new Error('Daraja STK Push should NOT be called during manual/offline workflow');
+      },
+      queryStkStatus: async () => ({ ResponseCode: '0', ResponseDescription: 'OK' }),
+    },
+    verifyAuthToken: async (jwt) => tokens.get(jwt) ?? null,
+    secrets: {
+      hmacMasterKey: 'manual-offline-hmac-master-key-2026-0123456789abcdef',
+      webhookSecretToken: 'wh-manual',
+      cronSecret: 'cron-manual',
+      webhookPublicBaseUrl: 'https://members-proj.supabase.co/functions/v1/mpesa-webhook',
+      tapBaseUrl: 'https://adira.co.ke/members',
+      posStaffApiKey: 'pos-bridge-manual-secret',
+      requireMemberPin: false,
+    },
+  };
+
+  const mockFetch: typeof fetch = async (input, init) =>
+    handleMembersApiRequest(new Request(String(input), init), deps);
+
+  const memberClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://members-proj.supabase.co',
+      supabaseAnonKey: 'anon-manual-key',
+    },
+    getCognitoJwt: () => 'member-jwt',
+    fetchFn: mockFetch,
+  });
+
+  const cashierClient = new MembersApiClient({
+    config: {
+      enabled: true,
+      provider: 'supabase',
+      supabaseUrl: 'https://members-proj.supabase.co',
+      supabaseAnonKey: 'anon-manual-key',
+      posStaffApiKey: 'pos-bridge-manual-secret',
+    },
+    getPosStaffIdentity: () => ({
+      id: 'staff-cashier-manual',
+      email: 'cashier@venue.co.ke',
+      name: 'Grace Cashier',
+      roles: ['cashier'],
+    }),
+    fetchFn: mockFetch,
+  });
+
+  // 1. Cashier updates manual payment instructions & member opens portal to see them
+  const cfgUpdated = await cashierClient.updateProgramConfig({
+    default_discount_pct: 10,
+    kes_to_points_rate: 1,
+    manual_payment_instructions: 'Paybill 522522 Acc 123456 or Cash at Reception desk',
+  });
+  assert.equal(cfgUpdated.manual_payment_instructions, 'Paybill 522522 Acc 123456 or Cash at Reception desk');
+
+  const profile = await memberClient.getMemberProfile();
+  assert.equal(profile.points_balance, 0);
+  assert.equal(profile.manual_payment_instructions, 'Paybill 522522 Acc 123456 or Cash at Reception desk');
+
+  // 2. Cashier directly verifies KES 1,000 Cash at reception (+1,000 pts) — idempotent offline replay safe!
+  const cashRes = await cashierClient.creditManualTopUp({
+    member_id: profile.member_id,
+    payment_method: 'CASH',
+    amount_kes: 1000,
+    payment_reference: 'RCPT-001',
+    idempotency_key: 'offline-cash-idem-001',
+    notes: 'Paid cash at reception desk',
+  });
+  assert.equal(cashRes.points_credited, 1000);
+  assert.equal(cashRes.new_balance, 1000);
+  assert.equal(cashRes.verified_by, 'Grace Cashier');
+
+  // Replaying the same offline idempotency_key MUST NOT double-credit!
+  const cashReplay = await cashierClient.creditManualTopUp({
+    member_id: profile.member_id,
+    payment_method: 'CASH',
+    amount_kes: 1000,
+    payment_reference: 'RCPT-001',
+    idempotency_key: 'offline-cash-idem-001',
+  });
+  assert.equal(cashReplay.already_processed, true);
+  assert.equal(cashReplay.new_balance, 1000);
+
+  // 3. Member submits offline M-Pesa confirmation code from portal -> Cashier approves -> +1,500 pts
+  const submitted = await memberClient.submitManualTopUpRequest({
+    amount_kes: 1500,
+    payment_method: 'MPESA_MANUAL',
+    payment_reference: 'tl48abcd9x',
+    notes: 'Paid via M-Pesa Paybill 522522',
+  });
+  assert.equal(submitted.status, 'PENDING');
+  assert.equal(submitted.payment_reference, 'TL48ABCD9X');
+  assert.equal(submitted.points_expected, 1500);
+
+  // Submitting duplicate M-Pesa confirmation code must fail with 409
+  await assert.rejects(
+    () =>
+      memberClient.submitManualTopUpRequest({
+        amount_kes: 1500,
+        payment_method: 'MPESA_MANUAL',
+        payment_reference: 'TL48ABCD9X',
+      }),
+    /already been submitted or credited/i,
+  );
+
+  // Cashier inspects pending queue and approves
+  const pendingQueue = await cashierClient.listManualTopUpRequests('PENDING');
+  assert.equal(pendingQueue.pending_count, 1);
+  assert.equal(pendingQueue.items[0].member_name, 'Wambui Njoroge');
+
+  const approvedTopup = await cashierClient.approveManualTopUpRequest(submitted.request_id, 'Verified on M-Pesa SMS');
+  assert.equal(approvedTopup.status, 'APPROVED');
+  assert.equal(approvedTopup.points_credited, 1500);
+  assert.equal(approvedTopup.new_balance, 2500);
+
+  // Attempting to directly credit the same M-Pesa code again at counter must fail 409 DUPLICATE_RECEIPT
+  await assert.rejects(
+    () =>
+      cashierClient.creditManualTopUp({
+        member_id: profile.member_id,
+        payment_method: 'MPESA_MANUAL',
+        amount_kes: 1500,
+        payment_reference: 'TL48ABCD9X',
+      }),
+    /already been credited/i,
+  );
+
+  // Member submits a second Cash request and Cashier declines it
+  const cashReq2 = await memberClient.submitManualTopUpRequest({
+    amount_kes: 500,
+    payment_method: 'CASH',
+    notes: 'Will pay later',
+  });
+  const rejected = await cashierClient.rejectManualTopUpRequest(cashReq2.request_id, 'No cash received yet');
+  assert.equal(rejected.status, 'REJECTED');
+
+  // 4. Provision M1 card & settle a KES 1,000 bill (10% discount -> 900 pts) seamlessly from the manually loaded points!
+  const transport = new SimulatedPn532M1Transport({ uidHex: 'CAFE1234', sak: 0x08, keyMode: 'factory' });
+  const pn532 = new Pn532SerialClient(transport);
+  await pn532.wakeup();
+  await pn532.configureSam();
+  const prep = await cashierClient.provisionCard({
+    member_id: profile.member_id,
+    card_uid: 'CAFE1234',
+    chip_type: 'MIFARE_CLASSIC_1K',
+    phase: 'prepare',
+  });
+  const written = await pn532.provisionMifareBlock4(prep.block4_token_hex!, 'CAFE1234');
+  await cashierClient.provisionCard({
+    member_id: profile.member_id,
+    card_uid: written.uid,
+    chip_type: 'MIFARE_CLASSIC_1K',
+    phase: 'commit',
+    key_id: prep.key_id,
+    block4_token_hex: written.block4TokenHex,
+    verified_readback: true,
+  });
+
+  const tap = await pn532.readMifareBlock4();
+  const quote = await cashierClient.requestPosQuote({
+    pos_order_id: 'ORD-MANUAL-REDEEM-1',
+    regular_total_kes: 1000,
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(quote.sufficient_points, true);
+  assert.equal(quote.member_points_balance, 2500);
+  assert.equal(quote.points_required, 900);
+
+  const redeemed = await cashierClient.redeemPosPoints({
+    quote_id: quote.quote_id,
+    pos_order_id: 'ORD-MANUAL-REDEEM-1',
+    idempotency_key: 'idem-manual-redeem-1',
+    card_uid: tap.uid,
+    block4_token_hex: tap.block4TokenHex!,
+  });
+  assert.equal(redeemed.status, 'APPROVED');
+  assert.equal(redeemed.remaining_points, 1600);
+
+  // Verify ledger records payment_method & verified_by cleanly
+  const ledger = await memberClient.getMemberLedger(10);
+  assert.equal(ledger.points_balance, 1600);
+  const mpesaEntry = ledger.items.find((t) => t.mpesa_receipt === 'TL48ABCD9X');
+  assert.equal(mpesaEntry?.payment_method, 'MPESA_MANUAL');
+  assert.equal(mpesaEntry?.verified_by, 'Grace Cashier');
 });

@@ -1,0 +1,294 @@
+openapi: 3.1.0
+info:
+  title: SMEazy Digital Solutions — WordPress Licensing, Catalog & Off-Server Backup API
+  version: 1.1.0
+  contact:
+    name: Structellect Industries — SMEazy Digital Solutions
+    email: support@structellect.co.ke
+    url: https://smeazy.structellect.co.ke
+servers:
+  - url: https://smeazy.structellect.co.ke
+    description: HostAfrica Production WordPress Portal
+  - url: http://127.0.0.1:8787
+    description: Local Development Mock Server (`tests/mock_server.mjs`)
+
+paths:
+  /wp-json/smeazy-licensing/v1/agreements/current:
+    get:
+      summary: Fetch current clickwrap Terms of Use (v2.0) and locked SHA-256 hash
+      responses:
+        '200':
+          description: Current agreement version
+
+  /wp-json/smeazy-licensing/v1/checkout/accept:
+    post:
+      summary: Record mandatory clickwrap acceptance (fails 422 if unchecked or hash mismatch) and create PENDING order
+      security:
+        - wpCookieNonce: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agreement_version, content_sha256, accepted, payment_provider]
+              properties:
+                product_id: { type: integer }
+                product_slug: { type: string, example: smeazy-pos }
+                order_type: { type: string, enum: [NEW_LICENSE, RENEWAL] }
+                target_license_id: { type: string, nullable: true }
+                agreement_version: { type: string, example: v2.0-2026-12 }
+                content_sha256: { type: string }
+                accepted: { type: boolean }
+                payment_provider: { type: string, enum: [PESAPAL, MPESA, MANUAL_ADMIN] }
+                phone: { type: string, example: "254712345678" }
+      responses:
+        '201': { description: Order created with gateway redirect, STK poll info, or manual instructions }
+        '422': { description: Terms unchecked or SHA-256 hash mismatch }
+
+  /wp-json/smeazy-licensing/v1/orders/{id}/status:
+    get:
+      summary: Poll payment verification status; returns My Purchases redirect_url once VERIFIED
+      security:
+        - wpCookieNonce: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Order status (`PENDING`, `VERIFIED`, `FAILED`) and `redirect_url`
+
+  /wp-json/smeazy-licensing/v1/webhooks/pesapal:
+    post:
+      summary: PesaPal API 3.0 IPN webhook (performs server-side GetTransactionStatus status_code === 1 check)
+      responses:
+        '200': { description: IPN acknowledged }
+
+  /wp-json/smeazy-licensing/v1/webhooks/mpesa:
+    post:
+      summary: Safaricom Daraja STK Push callback (verified by secret query token)
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Callback accepted }
+
+  /wp-json/smeazy-licensing/v1/me/purchases:
+    get:
+      summary: List all purchased & admin-provisioned products under the logged-in customer account
+      security:
+        - wpCookieNonce: []
+      responses:
+        '200': { description: Purchases & licenses array }
+
+  /wp-json/smeazy-licensing/v1/me/licenses/{id}/reveal:
+    post:
+      summary: Decrypt and reveal plaintext License Number to its verified owner
+      security:
+        - wpCookieNonce: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Plaintext License Number }
+
+  /wp-json/smeazy-licensing/v1/me/licenses/{id}/offline-cert:
+    post:
+      summary: Export signed SMZCERT1 Ed25519 Offline Renewal Certificate for air-gapped POS venues
+      security:
+        - wpCookieNonce: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Signed SMZCERT1 string }
+
+  /wp-json/smeazy-licensing/v1/me/licenses/{id}/rebind:
+    post:
+      summary: Cooldown-protected hardware re-bind preserving activation & renewal dates
+      security:
+        - wpCookieNonce: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Hardware binding cleared }
+        '429': { description: Re-bind cooldown active }
+
+  /wp-json/smeazy-licensing/v1/licenses/activate:
+    post:
+      summary: Public POS activation endpoint binding License Number strictly to 1 anonymized company_hash
+      description: >
+        Binds UNUSED keys (`activated_at = UTC_NOW`, `renewal_at = +12 calendar months`),
+        preserves admin-locked backdated dates (`activation_date_locked = 1`) verbatim without overwriting,
+        returns idempotent refreshed cert for same `company_hash`, and rejects a second company with `409 Conflict`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [license_key, company_hash]
+              properties:
+                license_key: { type: string, example: SMZ-7K4M-9P2W-8X3Q-V5TN }
+                company_hash: { type: string, minLength: 32, maxLength: 64 }
+                app_version: { type: string, example: "4.0.0" }
+      responses:
+        '200': { description: Signed SMZCERT1 certificate and lifecycle metadata }
+        '403': { description: License suspended }
+        '404': { description: License not found }
+        '409': { description: LICENSE_ALREADY_BOUND_TO_ANOTHER_COMPANY }
+
+  /wp-json/smeazy-licensing/v1/licenses/status:
+    post:
+      summary: Online POS heartbeat / Check Renewal Status returning latest signed SMZCERT1 certificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [anon_company_id]
+              properties:
+                license_id: { type: string }
+                anon_company_id: { type: string }
+                cert_version: { type: integer }
+      responses:
+        '200': { description: Refreshed signed SMZCERT1 certificate }
+
+  /wp-json/smeazy-licensing/v1/updates/check:
+    post:
+      summary: License-gated desktop update check validating SMZCERT1 certificate and returning short-lived HMAC manifest/download tokens
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [certificate, product_slug, current_version, target, arch]
+              properties:
+                certificate: { type: string, description: Signed SMZCERT1 certificate }
+                product_slug: { type: string, example: smeazy-pos }
+                current_version: { type: string, example: "4.0.0" }
+                target: { type: string, example: windows }
+                arch: { type: string, example: x86_64 }
+      responses:
+        '200': { description: Update metadata (`update_available`, `manifest_url`, `download_url`, `signature`) }
+        '402': { description: License disconnected or suspended }
+
+  /wp-json/smeazy-licensing/v1/updates/manifest:
+    get:
+      summary: Signed Tauri v2 updater JSON manifest gated by 15-minute HMAC token
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Tauri updater manifest (`version`, `notes`, `pub_date`, `url`, `signature`) }
+        '403': { description: Expired or invalid HMAC token }
+
+  /wp-json/smeazy-licensing/v1/updates/download:
+    get:
+      summary: Stream signed installer binary gated by 15-minute HMAC token
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Installer binary stream }
+        '403': { description: Expired or invalid HMAC token }
+
+  /wp-json/smeazy-licensing/v1/admin/licenses/provision:
+    post:
+      summary: Admin beta/manual provisioning with optional past custom activation date (`activation_date_locked = 1`)
+      security:
+        - wpCookieNonce: []
+      responses:
+        '201': { description: Provisioned order + license + plaintext key }
+
+  /wp-json/smeazy-licensing/v1/admin/orders/{id}/verify:
+    post:
+      summary: Admin manual approval for PENDING bank/M-Pesa orders (mints key & notifies customer)
+      security:
+        - wpCookieNonce: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Order verified and license minted/renewed }
+
+  /wp-json/smeazy-catalog/v1/admin/upload-chunk:
+    post:
+      summary: 2 MB resumable chunked installer uploader (stores inside `.htaccess`-protected releases directory with SHA-256)
+      security:
+        - wpCookieNonce: []
+      responses:
+        '200': { description: Intermediate chunk accepted }
+        '201': { description: Final binary assembled and SHA-256 recorded }
+
+  /wp-json/smeazy-catalog/v1/admin/demo-upload:
+    post:
+      summary: Hardened static Demo ZIP uploader (blocks Zip-Slip, symlinks, `.php`/`.htaccess`/executables)
+      security:
+        - wpCookieNonce: []
+      responses:
+        '201': { description: Static demo extracted to `/{product-slug}/demo/` }
+        '422': { description: Rejected unsafe ZIP path or disallowed extension }
+
+  /wp-json/smeazy-catalog/v1/download/{file_id}:
+    get:
+      summary: License-gated protected installer binary streaming endpoint
+      parameters:
+        - name: file_id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: Binary stream with Content-Disposition attachment }
+        '403': { description: Logged-out or user does not hold a verified license for this product }
+
+  /sync/event:
+    post:
+      summary: Cloudflare Backup Worker — HMAC-SHA256 verified incremental D1 upsert (5-minute replay window)
+      responses:
+        '200': { description: Event mirrored into Cloudflare D1 }
+        '401': { description: Missing/expired timestamp or invalid HMAC }
+
+  /sync/snapshot:
+    post:
+      summary: Cloudflare Backup Worker — Encrypted nightly full snapshot upload (R2 + D1 registry)
+      responses:
+        '200': { description: Snapshot recorded }
+
+  /sync/health:
+    get:
+      summary: Cloudflare Backup Worker — Health & last sync/snapshot timestamps
+      responses:
+        '200': { description: Backup health summary }
+
+  /admin/export:
+    get:
+      summary: Cloudflare Backup Worker — Disaster-recovery full D1 JSON export (Bearer ADMIN_READ_TOKEN)
+      responses:
+        '200': { description: Full mirrored licensing tables dump }
+
+components:
+  securitySchemes:
+    wpCookieNonce:
+      type: apiKey
+      in: header
+      name: X-WP-Nonce

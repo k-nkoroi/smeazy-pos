@@ -1,10 +1,13 @@
 # SMEazy Members' Loyalty & RFID Points Wallet — 2nd Free-Tier Supabase Backend
 
-Standalone, $0/month full-parity backend running on a **second free-tier Supabase project** (completely isolated from Project 1's 35-table POS sync). No AWS account is required; `infra/members-program/` remains available only as an optional fallback.
+Standalone, $0/month full-parity backend running on a **second free-tier Supabase project** (completely isolated from Project 1's 36-table POS sync). No AWS account or Safaricom Daraja STK Push credentials are required — supports both **manual/offline Cash & M-Pesa verification** and optional automated Daraja STK Push. `infra/members-program/` remains available only as an optional fallback.
 
 ## Architecture & Feature Parity
 
-- **PostgreSQL ACID RPCs (`SELECT ... FOR UPDATE`):** `atomic_credit_mpesa_topup` and `atomic_redeem_ntag21x_points` lock wallet & RFID card rows atomically, enforce unique idempotency keys, validate **MIFARE Classic 1K (M1)** Sector 1 Block 4 HMAC tokens (`block4_token_hash`) and **NTAG 213/215/216** `last_ctr < new_ctr` anti-replay counters, and block direct client balance edits via strict RLS.
+- **PostgreSQL ACID RPCs (`SELECT ... FOR UPDATE`):** `atomic_credit_manual_topup`, `atomic_approve_manual_topup_request`, `atomic_credit_mpesa_topup`, and `atomic_redeem_ntag21x_points` lock wallet & RFID card rows atomically, enforce unique idempotency keys, prevent duplicate M-Pesa confirmation codes (`409 DUPLICATE_RECEIPT`), validate **MIFARE Classic 1K (M1)** Sector 1 Block 4 HMAC tokens (`block4_token_hash`) and **NTAG 213/215/216** `last_ctr < new_ctr` anti-replay counters, and block direct client balance edits via strict RLS.
+- **Manual / Offline Cash & M-Pesa Payments + Verification (Zero Daraja Required):**
+  - **Direct Counter Top-Up (`POST /v1/members/manual-topup`):** Cashiers+ accept Cash or verify an offline M-Pesa SMS confirmation code in SMEazy POS → **Members → Top-Ups & Verification**, immediately crediting the exact points (`amount_kes × kes_to_points_rate`) into the member's authoritative wallet for the standard RFID card redemption flow. If the POS terminal is offline, entries queue in `localStorage` with deterministic idempotency keys and auto-sync when connectivity returns without double-crediting.
+  - **Member Portal Payment Proof Queue (`POST /v1/wallet/manual-topup-request`, `GET /v1/members/topup-requests`, `POST /v1/members/topup-requests/:id/{approve,reject}`):** Members view venue-configured payment instructions (`manual_payment_instructions`, editable under **Members → Discounts & Security**) in the Member Portal, submit their M-Pesa confirmation code or Cash receipt notice, and track approval status (`PENDING` / `APPROVED` / `REJECTED`). Pending requests trigger the Sidebar `Members` badge in SMEazy POS for one-click cashier verification.
 - **Website Membership Applications → POS Staff Approval (Zero Email Verification):** Visitors apply on the WordPress Members Portal with their name, M-Pesa phone, email, password, and 4-digit POS PIN (`POST /v1/public/member-requests`, stored in `member_registration_requests` with AES-256-GCM encrypted password). Applications appear in SMEazy POS under **Members → Pending Website Membership Applications** (with a live Sidebar notification badge) for Cashiers+ to **Approve & Add** or **Decline** — approval creates a pre-confirmed Supabase Auth user (`email_confirm: true`), provisions their active `member_profiles` row & 4-digit PIN, and wipes the stored password immediately.
 - **Automatic POS Staff Bridge & Zero-CORS Rust Proxy:** Logged-in SMEazy POS staff (**Cashiers & up** for Members Area; **Waitstaff+** for POS RFID checkout) authenticate automatically via `POS_STAFF_API_KEY` + their existing POS session through the local Rust `POST /members-cloud/proxy` endpoint — **zero CORS failures, zero manual SQL promotion, and zero second login required**.
 - **3 Supabase Edge Functions (`members-api`, `mpesa-webhook`, `stk-reconciler`):**
@@ -28,7 +31,7 @@ In the [Supabase Dashboard](https://supabase.com/dashboard), create a second pro
 
 Copy [`schema.sql`](./schema.sql) into the 2nd project's **SQL Editor** and click **Run**.
 
-> **Upgrading from an older release?** `schema.sql` is fully idempotent — re-running it safely adds `MIFARE_CLASSIC_1K` support, `block4_token_hash`, `require_member_pin = 'false'`, `member_registration_requests`, and the latest `atomic_redeem_ntag21x_points` RPC without touching existing member profiles or balances.
+> **Upgrading from an older release?** `schema.sql` is fully idempotent — re-running it safely adds `member_manual_topup_requests`, `member_ledger_txns.{payment_method,verified_by}`, `manual_payment_instructions`, `atomic_credit_manual_topup`, `atomic_approve_manual_topup_request`, `MIFARE_CLASSIC_1K` support, `block4_token_hash`, `require_member_pin = 'false'`, `member_registration_requests`, and the latest `atomic_redeem_ntag21x_points` RPC without touching existing member profiles or balances.
 
 ### 3. Configure Encrypted Edge Function Secrets
 
@@ -53,6 +56,7 @@ npx.cmd supabase secrets set --workdir supabase-members `
 ```
 
 > **Important:**
+> - **Daraja STK Push secrets are optional:** If your venue uses **Manual M-Pesa / Cash Verification**, you can omit `DARAJA_*` and `MPESA_WEBHOOK_SECRET_TOKEN` (and skip Step 5) — only `NTAG21X_HMAC_MASTER_KEY`, `POS_STAFF_API_KEY`, and `TAP_BASE_URL` are required.
 > - `POS_STAFF_API_KEY` is the shared secret you paste once into SMEazy POS → **Members → Cloud Setup**. Once saved, all logged-in Cashiers+ and Waitstaff across every paired terminal are automatically authorized — no manual `UPDATE auth.users` SQL query is needed.
 > - `REQUIRE_MEMBER_PIN` defaults to `"false"` (1FA tap-to-pay). Toggling **Require Member 4-Digit PIN at Checkout** inside SMEazy POS → **Members → Discounts & Security** persists to `program_config` and strictly takes precedence over this env var.
 > - `TAP_BASE_URL` is the URL written onto NTAG 21x cards (e.g. `https://adira.co.ke/members`) so tapping a member's NTAG card opens your WordPress Members Portal page.

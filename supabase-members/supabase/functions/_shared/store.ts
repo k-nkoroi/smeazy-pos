@@ -45,9 +45,49 @@ export interface MemberLedgerRow {
   pos_order_id?: string | null;
   mpesa_receipt?: string | null;
   receipt_ref?: string | null;
+  payment_method?: string | null;
+  verified_by?: string | null;
   idempotency_key: string;
   notes?: string | null;
   created_at: string;
+}
+
+export interface ManualTopUpRequestRow {
+  request_id: string;
+  member_id: string;
+  payment_method: 'MPESA_MANUAL' | 'CASH';
+  amount_kes: number;
+  points_expected: number;
+  payment_reference?: string | null;
+  payer_phone?: string | null;
+  notes?: string | null;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  review_notes?: string | null;
+  txn_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AtomicManualTopUpResult {
+  ok: boolean;
+  already_processed?: boolean;
+  code?: string;
+  message?: string;
+  new_balance?: number;
+  txn_id?: string;
+}
+
+export interface AtomicApproveManualTopUpResult {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  request_id?: string;
+  member_id?: string;
+  points_credited?: number;
+  new_balance?: number;
+  txn_id?: string;
 }
 
 export interface IdemLockRow {
@@ -109,6 +149,8 @@ export interface ProgramSettings {
   /** Optional 2FA Member PIN toggle (defaults to `false` for 1FA card-only checkout). */
   requireMemberPin?: boolean;
   discountRules: DiscountRulesConfig;
+  /** Editable venue instructions for offline/manual M-Pesa Paybill/Till or Cash payments. */
+  manualPaymentInstructions?: string;
 }
 
 export interface AtomicRedeemResult {
@@ -215,6 +257,44 @@ export interface SupabaseMembersStore {
       >
     >,
   ): Promise<MemberRegistrationRequestRow>;
+
+  createManualTopUpRequest(input: {
+    member_id: string;
+    payment_method: 'MPESA_MANUAL' | 'CASH';
+    amount_kes: number;
+    points_expected: number;
+    payment_reference?: string | null;
+    payer_phone?: string | null;
+    notes?: string | null;
+  }): Promise<ManualTopUpRequestRow>;
+  listManualTopUpRequests(
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED',
+    limit?: number,
+  ): Promise<ManualTopUpRequestRow[]>;
+  listManualTopUpRequestsByMember(memberId: string, limit?: number): Promise<ManualTopUpRequestRow[]>;
+  getManualTopUpRequestById(requestId: string): Promise<ManualTopUpRequestRow | null>;
+  hasMpesaReceiptBeenUsed(paymentReference: string): Promise<boolean>;
+  rejectManualTopUpRequest(
+    requestId: string,
+    reviewedBy: string,
+    reviewNotes?: string | null,
+  ): Promise<ManualTopUpRequestRow>;
+  atomicCreditManualTopUp(params: {
+    memberId: string;
+    paymentMethod: 'MPESA_MANUAL' | 'CASH';
+    amountKes: number;
+    pointsToCredit: number;
+    paymentReference?: string | null;
+    idempotencyKey?: string | null;
+    verifiedBy: string;
+    notes?: string | null;
+  }): Promise<AtomicManualTopUpResult>;
+  atomicApproveManualTopUpRequest(params: {
+    requestId: string;
+    pointsToCredit: number;
+    reviewedBy: string;
+    reviewNotes?: string | null;
+  }): Promise<AtomicApproveManualTopUpResult>;
 }
 
 /**
@@ -280,6 +360,9 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
           ? undefined
           : rawRequirePin.trim().toLowerCase() === 'true',
       discountRules,
+      manualPaymentInstructions:
+        map.get('manual_payment_instructions') ??
+        'Pay via M-Pesa Paybill/Till or Cash at reception, then submit your M-Pesa confirmation code or verify with the cashier to credit your points wallet.',
     };
   }
 
@@ -297,6 +380,13 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
     }
     if (patch.discountRules !== undefined) {
       rows.push({ key: 'discount_rules', value: JSON.stringify(patch.discountRules), updated_at: now });
+    }
+    if (patch.manualPaymentInstructions !== undefined) {
+      rows.push({
+        key: 'manual_payment_instructions',
+        value: patch.manualPaymentInstructions.trim(),
+        updated_at: now,
+      });
     }
     if (rows.length > 0) {
       await this.rest('POST', 'program_config?on_conflict=key', rows, 'resolution=merge-duplicates');
@@ -630,5 +720,136 @@ export class PostgrestMembersStore implements SupabaseMembersStore {
       'return=representation',
     );
     return rows[0];
+  }
+
+  async createManualTopUpRequest(input: {
+    member_id: string;
+    payment_method: 'MPESA_MANUAL' | 'CASH';
+    amount_kes: number;
+    points_expected: number;
+    payment_reference?: string | null;
+    payer_phone?: string | null;
+    notes?: string | null;
+  }): Promise<ManualTopUpRequestRow> {
+    const rows = await this.rest<ManualTopUpRequestRow[]>(
+      'POST',
+      'member_manual_topup_requests',
+      {
+        member_id: input.member_id,
+        payment_method: input.payment_method,
+        amount_kes: input.amount_kes,
+        points_expected: input.points_expected,
+        payment_reference: input.payment_reference ? input.payment_reference.trim().toUpperCase() : null,
+        payer_phone: input.payer_phone?.trim() || null,
+        notes: input.notes?.trim() || null,
+        status: 'PENDING',
+      },
+      'return=representation',
+    );
+    return rows[0];
+  }
+
+  async listManualTopUpRequests(
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED',
+    limit = 100,
+  ): Promise<ManualTopUpRequestRow[]> {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const filter = status ? `status=eq.${encodeURIComponent(status)}&` : '';
+    return this.rest<ManualTopUpRequestRow[]>(
+      'GET',
+      `member_manual_topup_requests?${filter}order=created_at.desc&limit=${safeLimit}`,
+    );
+  }
+
+  async listManualTopUpRequestsByMember(
+    memberId: string,
+    limit = 50,
+  ): Promise<ManualTopUpRequestRow[]> {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    return this.rest<ManualTopUpRequestRow[]>(
+      'GET',
+      `member_manual_topup_requests?member_id=eq.${encodeURIComponent(memberId)}&order=created_at.desc&limit=${safeLimit}`,
+    );
+  }
+
+  async getManualTopUpRequestById(requestId: string): Promise<ManualTopUpRequestRow | null> {
+    const rows = await this.rest<ManualTopUpRequestRow[]>(
+      'GET',
+      `member_manual_topup_requests?request_id=eq.${encodeURIComponent(requestId)}&limit=1`,
+    );
+    return rows[0] ?? null;
+  }
+
+  async hasMpesaReceiptBeenUsed(paymentReference: string): Promise<boolean> {
+    const clean = paymentReference.trim().toUpperCase();
+    if (!clean) return false;
+    const [ledgerRows, reqRows] = await Promise.all([
+      this.rest<Array<{ txn_id: string }>>(
+        'GET',
+        `member_ledger_txns?mpesa_receipt=ilike.${encodeURIComponent(clean)}&select=txn_id&limit=1`,
+      ),
+      this.rest<Array<{ request_id: string }>>(
+        'GET',
+        `member_manual_topup_requests?payment_method=eq.MPESA_MANUAL&payment_reference=ilike.${encodeURIComponent(clean)}&status=in.(PENDING,APPROVED)&select=request_id&limit=1`,
+      ),
+    ]);
+    return ledgerRows.length > 0 || reqRows.length > 0;
+  }
+
+  async rejectManualTopUpRequest(
+    requestId: string,
+    reviewedBy: string,
+    reviewNotes?: string | null,
+  ): Promise<ManualTopUpRequestRow> {
+    const now = new Date().toISOString();
+    const rows = await this.rest<ManualTopUpRequestRow[]>(
+      'PATCH',
+      `member_manual_topup_requests?request_id=eq.${encodeURIComponent(requestId)}`,
+      {
+        status: 'REJECTED',
+        reviewed_by: reviewedBy,
+        reviewed_at: now,
+        review_notes: reviewNotes?.trim() || 'Declined by reception staff',
+        updated_at: now,
+      },
+      'return=representation',
+    );
+    return rows[0];
+  }
+
+  async atomicCreditManualTopUp(params: {
+    memberId: string;
+    paymentMethod: 'MPESA_MANUAL' | 'CASH';
+    amountKes: number;
+    pointsToCredit: number;
+    paymentReference?: string | null;
+    idempotencyKey?: string | null;
+    verifiedBy: string;
+    notes?: string | null;
+  }): Promise<AtomicManualTopUpResult> {
+    return this.rest('POST', 'rpc/atomic_credit_manual_topup', {
+      p_member_id: params.memberId,
+      p_payment_method: params.paymentMethod,
+      p_amount_kes: params.amountKes,
+      p_points_to_credit: params.pointsToCredit,
+      p_payment_reference: params.paymentReference ?? null,
+      p_idempotency_key: params.idempotencyKey ?? null,
+      p_verified_by: params.verifiedBy,
+      p_notes: params.notes ?? null,
+    });
+  }
+
+  async atomicApproveManualTopUpRequest(params: {
+    requestId: string;
+    pointsToCredit: number;
+    reviewedBy: string;
+    reviewNotes?: string | null;
+  }): Promise<AtomicApproveManualTopUpResult> {
+    return this.rest('POST', 'rpc/atomic_approve_manual_topup_request', {
+      p_request_id: params.requestId,
+      p_points_to_credit: params.pointsToCredit,
+      p_reviewed_by: params.reviewedBy,
+      p_review_notes: params.reviewNotes ?? null,
+    });
   }
 }

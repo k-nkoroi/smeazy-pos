@@ -5,6 +5,7 @@ import {
   Monitor, CreditCard, ScrollText, Settings, BedDouble, CalendarDays, Wallet, FileText, Sparkles, RotateCcw, X, Nfc,
 } from 'lucide-react'
 import { useAuthStore, useDeviceStore } from '../../hooks/useAuth'
+import { isLicenseLocked, useLicenseStore } from '../../hooks/useLicenseStore'
 import { can, isExecutiveOnly } from '../../lib/permissions'
 import { bookingsApi, refundsApi } from '../../lib/api'
 import { createMembersApiClient, hasMembersCloudAuth, isMembersProgramEnabled } from '../../lib/membersBridge'
@@ -19,6 +20,8 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
   const { user, logout, isRemoteExec } = useAuthStore()
+  const licenseInfo = useLicenseStore(s => s.info)
+  const licenseLocked = !isRemoteExec && isLicenseLocked(licenseInfo)
   const business = useDeviceStore(s => s.business)
   const roles = user?.roles
   const execOnly = isExecutiveOnly(roles) || isRemoteExec
@@ -51,9 +54,16 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
     if (!canManageMembers) return
     const fetchPendingMembers = () => {
       if (!isMembersProgramEnabled() || !hasMembersCloudAuth()) return
-      createMembersApiClient()
-        .listRegistrationRequests('PENDING')
-        .then(r => setPendingMembers(r.pending_count ?? 0))
+      const client = createMembersApiClient()
+      Promise.allSettled([
+        client.listRegistrationRequests('PENDING'),
+        client.listManualTopUpRequests('PENDING'),
+      ])
+        .then(([regRes, topupRes]) => {
+          const regCount = regRes.status === 'fulfilled' ? (regRes.value.pending_count ?? 0) : 0
+          const topupCount = topupRes.status === 'fulfilled' ? (topupRes.value.pending_count ?? 0) : 0
+          setPendingMembers(regCount + topupCount)
+        })
         .catch(() => {})
     }
     fetchPendingMembers()
@@ -94,7 +104,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Exec · v3.3.4' : execOnly ? 'Executive Suite · v3.3.4' : 'SMEazy POS · v3.3.4'}
+              {isRemoteExec ? 'Remote Exec · v4.0.0' : execOnly ? 'Executive Suite · v4.0.0' : 'SMEazy POS · v4.0.0'}
             </p>
           </div>
         </div>
@@ -113,6 +123,21 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
       <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
         {nav.map(({ href, label, icon: Icon, badge, accent }) => {
           const active = location.pathname === href || location.pathname.startsWith(href + '/')
+          const disabledByLicense = licenseLocked && href !== '/settings'
+          if (disabledByLicense) {
+            return (
+              <div
+                key={href}
+                aria-disabled="true"
+                className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm font-medium text-slate-600 opacity-40 pointer-events-none select-none cursor-not-allowed"
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{label}</span>
+                </span>
+              </div>
+            )
+          }
           return (
             <Link
               key={href}
@@ -143,8 +168,9 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
       {hasPos && can(roles, 'dashboard') && (
         <div className="px-3 pb-2">
           <button
+            disabled={licenseLocked}
             onClick={() => { onClose?.(); navigate('/floor') }}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition-colors"
+            className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-35 disabled:pointer-events-none text-white text-sm font-medium transition-colors"
           >
             <Monitor className="w-4 h-4" /> Go to POS
           </button>

@@ -3,7 +3,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Search, Trash2, ChefHat, CreditCard, CheckCircle, Truck, Users, UserPlus, Printer, Minus, Plus as PlusIcon, ClipboardList, Percent, Smartphone, Nfc } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
-import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi, accommodationApi, bookingsApi } from '../lib/api'
+import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi, accommodationApi, venuesApi } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
@@ -77,7 +77,7 @@ export default function PosOrderPage() {
   const [darajaEnabled, setDarajaEnabled] = useState(false)
   const [showMemberPointsModal, setShowMemberPointsModal] = useState(false)
   const [roomStates, setRoomStates] = useState<Record<string, any>>({})
-  const [conferenceBookedToday, setConferenceBookedToday] = useState<{ customer_name: string; order_id?: string | null } | null>(null)
+  const [venueStates, setVenueStates] = useState<Record<string, any>>({})
   const [darajaShortcode, setDarajaShortcode] = useState('')
   const [stkPhoneInput, setStkPhoneInput] = useState('')
   const [sendingStk, setSendingStk] = useState(false)
@@ -85,21 +85,22 @@ export default function PosOrderPage() {
   const canAuthorizeDirector = (user?.roles ?? []).some(r => ['entrepreneur', 'admin_staff', 'cashier'].includes(r))
 
   const loadSpaceAvailability = useCallback(async () => {
-    const today = new Date()
-    const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
-    const [roomsRes, bookingsRes] = await Promise.all([
+    const [roomsRes, venuesRes] = await Promise.all([
       accommodationApi.listRooms().catch(() => null),
-      bookingsApi.list({ start_date: todayIso, end_date: todayIso, booking_type: 'conference_hall' }).catch(() => null),
+      venuesApi.list().catch(() => null),
     ])
     if (roomsRes?.data?.data) {
       const map: Record<string, any> = {}
       for (const rm of roomsRes.data.data) map[rm.item_id] = rm
       setRoomStates(map)
     }
-    const hallBookings = (bookingsRes?.data?.data?.items ?? []).filter(
-      (b: any) => ['pending', 'confirmed', 'checked_in'].includes(b.status),
-    )
-    setConferenceBookedToday(hallBookings[0] ?? null)
+    if (venuesRes?.data?.data) {
+      const vmap: Record<string, any> = {}
+      for (const vn of venuesRes.data.data) {
+        if (vn.item_id) vmap[vn.item_id] = vn
+      }
+      setVenueStates(vmap)
+    }
   }, [])
 
   const reload = useCallback(async () => {
@@ -415,13 +416,24 @@ export default function PosOrderPage() {
               <div className="flex-1 overflow-y-auto p-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 content-start">
                 {filteredProducts.map((product: any) => {
                   const isRoom = product.category_department === 'Accommodation'
-                  const isHall = product.category_department === 'Events' || product.sku?.toUpperCase() === 'CONF-HALL'
+                  const isVenue = product.category_department === 'Events' || Boolean(venueStates[product.id])
                   const roomState = isRoom ? roomStates[product.id] : null
+                  const venueState = isVenue ? venueStates[product.id] : null
                   const sameOrderRoom = roomState?.status === 'occupied' && roomState?.current_order_id === orderId
                   const roomBlockedByStatus = isRoom && roomState && ((roomState.status === 'occupied' && !sameOrderRoom) || roomState.status === 'readying')
                   const roomBlockedByBooking = isRoom && roomState?.today_booking && roomState.today_booking.order_id !== orderId
-                  const hallBlocked = isHall && conferenceBookedToday && conferenceBookedToday.order_id !== orderId
-                  const isBlocked = Boolean(roomBlockedByStatus || roomBlockedByBooking || hallBlocked)
+                  const venueSameOrder = Boolean(venueState?.today_booking && venueState.today_booking.order_id === orderId)
+                  const venueBlockedByStatus = isVenue && venueState && !venueSameOrder && ['BOOKED', 'READYING', 'MAINTENANCE'].includes(venueState.status)
+                  const venueBlockedByBooking = isVenue && venueState?.today_booking && venueState.today_booking.order_id !== orderId
+                  const isBlocked = Boolean(roomBlockedByStatus || roomBlockedByBooking || venueBlockedByStatus || venueBlockedByBooking)
+                  const pricingUnitLabel = (u?: string) => {
+                    switch (u) {
+                      case 'HOURLY': return 'Per hour'
+                      case 'HALF_DAY': return 'Half day'
+                      case 'PER_EVENT': return 'Per event'
+                      default: return 'Full day'
+                    }
+                  }
                   return (
                   <button key={product.id} onClick={() => addProduct(product)}
                     disabled={isBlocked}
@@ -433,7 +445,7 @@ export default function PosOrderPage() {
                     )}>
                     {product.image_url ? (
                       <img src={product.image_url} alt="" className="w-full h-14 object-contain rounded-lg mb-2 bg-slate-900" onError={e => (e.currentTarget.style.display = 'none')} />
-                    ) : <div className="w-full h-14 bg-slate-700 rounded-lg mb-2 flex items-center justify-center text-slate-500 text-2xl">{isRoom ? '🛏️' : isHall ? '🏛️' : '🍽'}</div>}
+                    ) : <div className="w-full h-14 bg-slate-700 rounded-lg mb-2 flex items-center justify-center text-slate-400 text-[11px] font-bold uppercase tracking-wider">{isRoom ? 'ROOM' : isVenue ? 'VENUE' : 'ITEM'}</div>}
                     <p className="text-white text-xs font-medium line-clamp-2 leading-tight">{product.name}</p>
                     <p className="text-brand-400 font-bold text-sm mt-1">KES {product.sale_price?.toLocaleString()}</p>
                     {isRoom ? (
@@ -448,11 +460,21 @@ export default function PosOrderPage() {
                       ) : (
                         <p className="text-sky-400 text-[11px] font-medium">Ready · Per night</p>
                       )
-                    ) : isHall ? (
-                      hallBlocked ? (
-                        <p className="text-rose-400 text-[11px] font-bold">Booked · {conferenceBookedToday?.customer_name}</p>
+                    ) : isVenue ? (
+                      venueBlockedByBooking ? (
+                        <p className="text-rose-400 text-[11px] font-bold">Booked · {venueState.today_booking.customer_name}</p>
+                      ) : venueState?.status === 'MAINTENANCE' ? (
+                        <p className="text-slate-400 text-[11px] font-bold">Maintenance</p>
+                      ) : venueState?.status === 'READYING' ? (
+                        <p className="text-amber-400 text-[11px] font-bold">Readying · Setup</p>
+                      ) : venueState?.status === 'BOOKED' && !venueSameOrder ? (
+                        <p className="text-rose-400 text-[11px] font-bold">Booked</p>
+                      ) : venueSameOrder ? (
+                        <p className="text-emerald-400 text-[11px] font-semibold">On this bill</p>
                       ) : (
-                        <p className="text-violet-300 text-[11px] font-medium">Conference · Flat rate</p>
+                        <p className="text-violet-300 text-[11px] font-medium">
+                          {venueState ? `${venueState.capacity_pax} pax · ${pricingUnitLabel(venueState.pricing_unit)}` : 'Event Venue'}
+                        </p>
                       )
                     ) : product.is_unmanaged ? (
                       <p className="text-amber-400 text-[11px] font-semibold">Unmanaged</p>

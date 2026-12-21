@@ -41,7 +41,14 @@ import { authApi, posApi } from './api';
 import { useAuthStore } from '../hooks/useAuth';
 
 // Wire Tauri 2 invoke dynamically so desktop PN532 commands work cleanly without breaking browser builds.
-if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+// In Live Demo mode (`VITE_DEMO_MODE=true`), wire our zero-network in-browser PN532 simulator instead.
+if (import.meta.env.VITE_DEMO_MODE === 'true') {
+  import('../demo/demoRouter')
+    .then((mod) => {
+      registerTauriInvoke((cmd, args) => mod.demoTauriInvoke(cmd, args));
+    })
+    .catch(() => {});
+} else if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
   import('@tauri-apps/api/core')
     .then((mod) => {
       if (typeof mod.invoke === 'function') {

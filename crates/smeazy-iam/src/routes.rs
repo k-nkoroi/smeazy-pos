@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 pub fn iam_routes(svc: Arc<IamService>, auth: AuthState) -> Router {
     let public = Router::new()
-        .route("/auth/register",  post(register))
         .route("/auth/login",     post(login))
         .route("/auth/pin-login", post(pin_login))
+        .route("/auth/logout",    post(logout))
         .with_state(svc.clone());
     let protected = Router::new()
         .route("/auth/me",              get(me))

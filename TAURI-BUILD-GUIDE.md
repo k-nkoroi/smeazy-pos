@@ -1,6 +1,6 @@
-# SMEazy POS — Tauri 2 Desktop (Windows) & Android Build Guide (v3.3.4)
+# SMEazy POS — Tauri 2 Desktop (Windows) & Android Build Guide (v4.0.0)
 
-SMEazy POS ships as native **Windows** (`.exe` / NSIS installer with signed auto-updater) and **Android** (`.apk` with native NFC and pull-only Remote Executive Portal) apps via **Tauri 2**.
+SMEazy POS ships as native **Windows** (`.exe` / NSIS installer with license-gated signed auto-updater and WAL-checkpointed graceful sidecar shutdown) and **Android** (`.apk` with native NFC and pull-only Remote Executive Portal) apps via **Tauri 2**, plus a standalone zero-network web **Live Demo** build (`frontend/dist-demo/`).
 
 ---
 
@@ -19,7 +19,7 @@ SMEazy POS ships as native **Windows** (`.exe` / NSIS installer with signed auto
 
 ## 2. Database & Local API Architecture
 
-- **Windows Desktop:** `src-tauri/src/lib.rs` spawns the bundled `smeazy-api` sidecar (`127.0.0.1:8000`) with `DATABASE_PATH` pointing to `%APPDATA%\ke.co.cotr.smeazypos\smeazy.db`. All SQLite migrations (`migrations/001` through `1002`) run automatically on startup and survive app updates.
+- **Windows Desktop:** `src-tauri/src/lib.rs` spawns the bundled `smeazy-api` sidecar (`127.0.0.1:8000`) with `DATABASE_PATH` pointing to `%APPDATA%\ke.co.cotr.smeazypos\smeazy.db` and an ephemeral per-launch `INTERNAL_SHUTDOWN_TOKEN`. All SQLite migrations (`migrations/001` through `1004`) run automatically on startup and survive app updates. On app exit or before installing an update, Tauri calls loopback `POST /internal/shutdown` to run `PRAGMA wal_checkpoint(TRUNCATE);` and exit cleanly before NSIS overwrites binaries.
 - **Android Terminals:** Android devices do **not** spawn the local sidecar. They connect either via **LAN Network Pairing** to a Windows POS PC, or via **Remote Executive Portal** (pull-only read from Supabase Project 1 saved into local `remote_exec_data.json` with native Rust Argon2 password verification).
 - **Web Dev Mode:** You can still run backend + frontend without Tauri:
   ```powershell
@@ -67,7 +67,7 @@ cargo tauri build
 
 Outputs:
 - **Standalone executable:** `src-tauri\target\release\smeazy-pos-app.exe`
-- **NSIS installer:** `src-tauri\target\release\bundle\nsis\SMEazy POS_3.3.4_x64-setup.exe`
+- **NSIS installer:** `src-tauri\target\release\bundle\nsis\SMEazy POS_4.0.0_x64-setup.exe` (plus `.sig` minisign signature when `TAURI_SIGNING_PRIVATE_KEY` is set)
 
 ### Desktop USB-Serial PN532 Driver Notes
 
@@ -95,11 +95,17 @@ Android launcher & API 26+ adaptive icons live under `src-tauri/gen/android/app/
 
 ---
 
-## 5. Regenerating Icons & Automated GitHub Releases
+## 5. Regenerating Icons, Live Demo Build & License-Gated Releases
 
 To regenerate icons from a square 512×512 PNG:
 ```powershell
 cargo tauri icon src-tauri\icons\icon.png
 ```
 
-Pushing a version tag (`v*`) triggers `.github/workflows/build.yml`, which compiles the sidecar, builds the frontend, signs the Windows installer using `TAURI_SIGNING_PRIVATE_KEY` (matching `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`), and publishes a GitHub Release with `latest.json` for in-app **Settings → Software Update**.
+To build the zero-network browser Live Demo for Cloudflare Pages (or WordPress Demo ZIP):
+```powershell
+cd frontend
+npm run build:demo   # outputs frontend/dist-demo/
+```
+
+Upload signed Windows NSIS installers (`SMEazy POS_4.0.0_x64-setup.exe`) and matching Tauri minisign `.sig` files inside WordPress **SMEazy Products → SMEazy POS → Multi-Platform Version Release Manager** to distribute updates through `https://smeazy.structellect.co.ke/wp-json/smeazy-licensing/v1/updates/*` (in-app **Settings → Software Update**). `.github/workflows/build.yml` also supports signed CI builds using `TAURI_SIGNING_PRIVATE_KEY` (matching `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`).

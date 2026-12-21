@@ -1,13 +1,13 @@
-=== SMEazy POS — Room & Conference Hall Bookings ===
+=== SMEazy POS — Room & Dynamic Event Venue Bookings ===
 Contributors: smeazypos
-Tags: bookings, hotel, accommodation, conference hall, supabase, smeazy pos
+Tags: bookings, hotel, accommodation, event venues, conference hall, supabase, smeazy pos
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.3.1
+Stable tag: 4.0.0
 License: GPLv2 or later
 
-Responsive multi-step booking calendar for Accommodation Rooms and Conference Hall (KES 3,000 flat rate) connected directly to SMEazy POS via Supabase Project 1.
+Responsive multi-step booking calendar for Accommodation Rooms and Dynamic Managed Event Venues (`event_venues` with per-venue pricing units, capacities, and amenities) connected directly to SMEazy POS via Supabase Project 1.
 
 == Installation ==
 

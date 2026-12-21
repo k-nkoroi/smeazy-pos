@@ -13,6 +13,8 @@ mod health;
 mod discovery;
 mod sync;
 mod members_proxy;
+mod licensing;
+mod internal;
 
 use smeazy_common::middleware::AuthState;
 use smeazy_iam::{routes::iam_routes, service::IamService};
@@ -96,6 +98,12 @@ pub async fn start_server_at(db_path: String, port: String) -> anyhow::Result<()
     let sync_state    = sync::SyncState::new(db.clone());
     sync::spawn_auto_sync_loop(sync_state.clone());
 
+    let license_state = licensing::LicenseApiState::new(db.clone(), iam_svc.clone(), auth_state.clone());
+    licensing::spawn_license_heartbeat_loop(license_state.clone());
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let internal_state = internal::InternalState::new(db.clone(), shutdown_tx);
+
     // Background scheduler: periodically flip Occupied rooms whose checkout time
     // (next 11am after check-in) has passed into Readying.
     {
@@ -114,13 +122,19 @@ pub async fn start_server_at(db_path: String, port: String) -> anyhow::Result<()
     }
 
     // Permissive CORS — offline desktop app (Tauri webview origin + localhost dev)
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers([axum::http::header::HeaderName::from_static("x-smeazy-license-status")]);
 
     let app = Router::new()
         .route("/",       get(health::root))
         .route("/health", get(health::health_check))
         .merge(Router::new().route("/discovery", get(discovery::info))
             .with_state(discovery::DiscoveryState { db: db.clone(), port: port.clone() }))
+        .merge(internal::internal_routes(internal_state))
+        .merge(licensing::licensing_routes(license_state.clone()))
         .merge(iam_routes(iam_svc, auth_state.clone()))
         .merge(pos_routes(pos_svc, auth_state.clone()))
         .merge(inventory_routes(inventory_svc, auth_state.clone()))
@@ -130,6 +144,7 @@ pub async fn start_server_at(db_path: String, port: String) -> anyhow::Result<()
         .merge(accommodation_routes(accommodation_svc, auth_state.clone()))
         .merge(members_proxy::members_proxy_routes(auth_state.clone()))
         .merge(sync::sync_routes(sync_state, auth_state))
+        .layer(axum::middleware::from_fn_with_state(license_state, licensing::enforce_company_license))
         .layer(cors)
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
@@ -139,6 +154,18 @@ pub async fn start_server_at(db_path: String, port: String) -> anyhow::Result<()
     let addr = format!("{}:{}", bind, port);
     tracing::info!("🌍 SMEazy POS API listening on http://{}", addr);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = shutdown_rx.await;
+    })
+    .await?;
+
+    // Final WAL checkpoint & clean pool shutdown on graceful exit
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);").execute(&db).await;
+    db.close().await;
+    tracing::info!("✅ SMEazy POS API shut down cleanly.");
     Ok(())
 }

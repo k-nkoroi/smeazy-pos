@@ -1,4 +1,4 @@
-use axum::{middleware, routing::{get, post, put}, Router};
+use axum::{middleware, routing::{get, patch, post, put}, Router};
 use smeazy_common::middleware::{require_auth, AuthState};
 use super::{handlers::*, service::AccommodationService};
 use std::sync::Arc;
@@ -10,6 +10,9 @@ pub fn accommodation_routes(svc: Arc<AccommodationService>, auth: AuthState) -> 
         .route("/accommodation/rooms/:item_id/ready",    put(set_ready))
         .route("/accommodation/rooms/:item_id/readying", put(set_readying))
         .route("/accommodation/rooms/:item_id/occupied", put(set_occupied))
+        .route("/venues",                                get(list_venues).post(create_venue))
+        .route("/venues/:id",                            put(update_venue).delete(delete_venue))
+        .route("/venues/:id/status",                     patch(set_venue_status).put(set_venue_status))
         .route("/bookings",                              get(list_bookings).post(create_booking))
         .route("/bookings/unread-count",                 get(unread_bookings_count))
         .route("/bookings/availability",                 get(get_availability))

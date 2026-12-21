@@ -89,6 +89,10 @@ export const useTableAlertsStore = create<TableAlertsState>((set, get) => ({
   client: null,
 
   initListener: async () => {
+    if (import.meta.env.VITE_DEMO_MODE === 'true') {
+      set({ isConnected: true });
+      return;
+    }
     const existing = get().client;
     if (existing) return;
 

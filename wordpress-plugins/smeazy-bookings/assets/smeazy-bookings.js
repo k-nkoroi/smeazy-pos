@@ -7,6 +7,17 @@
     'July', 'August', 'September', 'October', 'November', 'December',
   ];
 
+  var UNIT_LABELS = {
+    HOURLY:    { unit: 'hour',  plural: 'Hours',  desc: 'per hour' },
+    HALF_DAY:  { unit: 'slot',  plural: 'Slots',  desc: 'half day' },
+    FULL_DAY:  { unit: 'day',   plural: 'Days',   desc: 'full day' },
+    PER_EVENT: { unit: 'event', plural: 'Events', desc: 'per event' },
+  };
+
+  function unitInfo(code) {
+    return UNIT_LABELS[code] || UNIT_LABELS.FULL_DAY;
+  }
+
   /* Minimal 1.75px vector line icons (no emojis) */
   var ICONS = {
     bed: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v16"/><path d="M2 8h18a2 2 0 0 1 2 2v10"/><path d="M2 17h20"/><path d="M6 8v9"/></svg>',
@@ -27,7 +38,6 @@
 
   function buildHeaders(apiKey, extra) {
     var h = { 'Content-Type': 'application/json', apikey: apiKey };
-    /* Legacy JWT anon keys require Authorization Bearer; new sb_publishable_ keys use apikey only */
     if (apiKey && apiKey.split('.').length === 3) {
       h.Authorization = 'Bearer ' + apiKey;
     }
@@ -74,6 +84,19 @@
     });
   }
 
+  function parseAmenities(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        var parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch (_e) {
+        return raw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      }
+    }
+    return [];
+  }
+
   function mountWidget(root) {
     if (root.getAttribute('data-smzb-mounted') === '1') return;
     root.setAttribute('data-smzb-mounted', '1');
@@ -117,18 +140,12 @@
       businessId: String(cfg.businessId || '').trim(),
       businessName: String(cfg.venueName || '').trim(),
       rooms: [],
-      conferenceHall: {
-        item_id: null,
-        name: 'Conference Hall',
-        flat_rate_kes: 3000,
-        description:
-          cfg.hallDescription ||
-          'Full-day Conference Hall hire at a flat rate of KES 3,000 per day.',
-      },
+      venues: [],
 
-      step: 'type', // 'type' -> ('room' if room) -> 'calendar' -> 'details' -> 'done'
-      bookingType: null,
+      step: 'type', // 'type' -> ('room' | 'venue') -> 'calendar' -> 'details' -> 'done'
+      bookingType: null, // 'room' | 'venue'
       selectedRoom: null,
+      selectedVenue: null,
       calYear: now.getFullYear(),
       calMonth: now.getMonth(),
       loadingDates: false,
@@ -165,14 +182,45 @@
             state.businessName = rpc.data.business_name;
           }
           state.rooms = Array.isArray(rpc.data.rooms) ? rpc.data.rooms : [];
-          if (rpc.data.conference_hall) {
-            state.conferenceHall = Object.assign({}, state.conferenceHall, rpc.data.conference_hall);
-            if (cfg.hallDescription) state.conferenceHall.description = cfg.hallDescription;
+          if (Array.isArray(rpc.data.venues) && rpc.data.venues.length > 0) {
+            state.venues = rpc.data.venues.map(function (v) {
+              return {
+                id: v.id,
+                item_id: v.item_id || null,
+                name: v.name,
+                code: v.code || '',
+                description: v.description || '',
+                capacity_pax: Number(v.capacity_pax || 50),
+                pricing_unit: v.pricing_unit || 'FULL_DAY',
+                rate_kes: Number(v.rate_kes || 0),
+                deposit_pct: Number(v.deposit_pct || 0),
+                amenities: parseAmenities(v.amenities),
+                status: v.status || 'READY',
+              };
+            });
+          } else if (rpc.data.conference_hall) {
+            /* Backwards compatibility with pre-v4.0.0 RPC responses */
+            state.venues = [
+              {
+                id: null,
+                item_id: rpc.data.conference_hall.item_id || null,
+                name: rpc.data.conference_hall.name || 'Conference Hall',
+                code: 'CONF-HALL',
+                description: rpc.data.conference_hall.description || cfg.hallDescription || '',
+                capacity_pax: 60,
+                pricing_unit: 'FULL_DAY',
+                rate_kes: Number(rpc.data.conference_hall.flat_rate_kes || 0),
+                deposit_pct: 0,
+                amenities: [],
+                status: 'READY',
+              },
+            ];
+          } else {
+            state.venues = [];
           }
           return;
         }
 
-        /* Automatic fallback if RPC hasn't been installed yet (404 / PGRST202) */
         if (rpc.status === 404) {
           await loadCatalogDirectFallback();
           return;
@@ -196,9 +244,7 @@
         : 'businesses?select=id,name&order=created_at.asc&limit=1';
       var bizRes = await restFetch(bizPath);
       if (!bizRes.ok) {
-        var detail =
-          (bizRes.data && (bizRes.data.message || bizRes.data.hint)) ||
-          'HTTP ' + bizRes.status;
+        var detail = (bizRes.data && (bizRes.data.message || bizRes.data.hint)) || 'HTTP ' + bizRes.status;
         throw new Error(
           cfg.isAdmin
             ? 'Supabase Project 1 returned ' +
@@ -211,7 +257,7 @@
         throw new Error(
           cfg.isAdmin
             ? 'Connected to Supabase, but no business data is synced yet. Open SMEazy POS -> Settings -> Cloud Sync and click Push / Sync Now.'
-            : 'No rooms are published yet. Please contact reception directly.'
+            : 'No spaces are published yet. Please contact reception directly.'
         );
       }
 
@@ -219,22 +265,17 @@
       state.businessId = biz.id;
       if (!state.businessName && biz.name) state.businessName = biz.name;
 
+      /* Fetch rooms from inventory_items + product_categories */
       var catsRes = await restFetch(
-        'product_categories?business_id=eq.' +
-          encodeURIComponent(biz.id) +
-          '&select=id,name,department,is_active'
+        'product_categories?business_id=eq.' + encodeURIComponent(biz.id) + '&select=id,name,department,is_active'
       );
       var cats = Array.isArray(catsRes.data) ? catsRes.data : [];
       var accomCatIds = {};
-      var eventsCatIds = {};
       cats.forEach(function (c) {
         var dept = String(c.department || '').toLowerCase();
         var cname = String(c.name || '').toLowerCase();
         if (dept === 'accommodation' || cname === 'accommodation' || cname === 'accomodation') {
           accomCatIds[c.id] = true;
-        }
-        if (dept === 'events' || cname === 'conference & events') {
-          eventsCatIds[c.id] = true;
         }
       });
 
@@ -244,31 +285,42 @@
           '&is_active=eq.1&select=id,category_id,sku,name,description,sale_price&order=name.asc'
       );
       var items = Array.isArray(itemsRes.data) ? itemsRes.data : [];
-
-      var rooms = [];
-      items.forEach(function (it) {
-        var skuUpper = String(it.sku || '').toUpperCase();
-        var nameLower = String(it.name || '').toLowerCase();
-        if (
-          skuUpper === 'CONF-HALL' ||
-          eventsCatIds[it.category_id] ||
-          nameLower === 'conference hall'
-        ) {
-          state.conferenceHall.item_id = it.id;
-          return;
-        }
-        if (accomCatIds[it.category_id]) {
-          rooms.push({
+      state.rooms = items
+        .filter(function (it) { return Boolean(accomCatIds[it.category_id]); })
+        .map(function (it) {
+          return {
             item_id: it.id,
             name: it.name,
             sku: it.sku,
             nightly_rate: Number(it.sale_price || 0),
             description: it.description || '',
             status: 'ready',
-          });
-        }
-      });
-      state.rooms = rooms;
+          };
+        });
+
+      /* Fetch dynamic venues from event_venues */
+      var venRes = await restFetch(
+        'event_venues?business_id=eq.' +
+          encodeURIComponent(biz.id) +
+          '&is_active=eq.1&status=neq.MAINTENANCE&select=id,item_id,name,code,description,capacity_pax,pricing_unit,rate_kes,deposit_pct,amenities,status&order=sort_order.asc,name.asc'
+      );
+      if (venRes.ok && Array.isArray(venRes.data)) {
+        state.venues = venRes.data.map(function (v) {
+          return {
+            id: v.id,
+            item_id: v.item_id || null,
+            name: v.name,
+            code: v.code || '',
+            description: v.description || '',
+            capacity_pax: Number(v.capacity_pax || 50),
+            pricing_unit: v.pricing_unit || 'FULL_DAY',
+            rate_kes: Number(v.rate_kes || 0),
+            deposit_pct: Number(v.deposit_pct || 0),
+            amenities: parseAmenities(v.amenities),
+            status: v.status || 'READY',
+          };
+        });
+      }
     }
 
     /* ── 2. Load Availability Calendar (RPC primary, REST table fallback) ── */
@@ -288,16 +340,23 @@
         var itemId =
           state.bookingType === 'room' && state.selectedRoom
             ? state.selectedRoom.item_id
+            : state.selectedVenue
+              ? state.selectedVenue.item_id
+              : null;
+        var venueId =
+          state.bookingType === 'venue' && state.selectedVenue
+            ? state.selectedVenue.id
             : null;
 
         var rpc = await restFetch('rpc/get_public_booked_dates', {
           method: 'POST',
           body: {
             p_business_id: state.businessId,
-            p_booking_type: state.bookingType,
+            p_booking_type: state.bookingType === 'room' ? 'room' : 'conference_hall',
             p_item_id: itemId,
             p_start_date: startIso,
             p_end_date: endIso,
+            p_venue_id: venueId,
           },
         });
 
@@ -311,12 +370,12 @@
         }
 
         if (rpc.status === 404) {
-          /* Direct REST fallback against bookings + accommodation_rooms */
+          var dbType = state.bookingType === 'room' ? 'room' : 'conference_hall';
           var q =
             'bookings?business_id=eq.' +
             encodeURIComponent(state.businessId) +
             '&booking_type=eq.' +
-            encodeURIComponent(state.bookingType) +
+            encodeURIComponent(dbType) +
             '&status=in.(pending,confirmed,checked_in)' +
             '&booking_date=lte.' +
             encodeURIComponent(endIso) +
@@ -325,6 +384,8 @@
             '&select=booking_date,end_date';
           if (state.bookingType === 'room' && itemId) {
             q += '&item_id=eq.' + encodeURIComponent(itemId);
+          } else if (state.bookingType === 'venue' && venueId) {
+            q += '&venue_id=eq.' + encodeURIComponent(venueId);
           }
           var bRes = await restFetch(q);
           if (bRes.ok && Array.isArray(bRes.data)) {
@@ -383,13 +444,20 @@
         var itemId =
           state.bookingType === 'room' && state.selectedRoom
             ? state.selectedRoom.item_id
-            : state.conferenceHall.item_id || null;
+            : state.selectedVenue
+              ? state.selectedVenue.item_id
+              : null;
+        var venueId =
+          state.bookingType === 'venue' && state.selectedVenue
+            ? state.selectedVenue.id
+            : null;
+        var dbType = state.bookingType === 'room' ? 'room' : 'conference_hall';
 
         var rpc = await restFetch('rpc/create_public_web_booking', {
           method: 'POST',
           body: {
             p_business_id: state.businessId,
-            p_booking_type: state.bookingType,
+            p_booking_type: dbType,
             p_item_id: itemId,
             p_booking_date: state.selectedDate,
             p_nights: state.nights,
@@ -398,6 +466,7 @@
             p_customer_email: state.customerEmail.trim() || null,
             p_guests_count: Math.max(1, Number(state.guestsCount) || 1),
             p_notes: state.notes.trim() || null,
+            p_venue_id: venueId,
           },
         });
 
@@ -411,13 +480,12 @@
         }
 
         if (rpc.status === 404) {
-          /* Direct REST fallback: re-verify zero overlap, then insert into public.bookings */
           var endIso = addDays(state.selectedDate, state.nights - 1);
           var checkPath =
             'bookings?business_id=eq.' +
             encodeURIComponent(state.businessId) +
             '&booking_type=eq.' +
-            encodeURIComponent(state.bookingType) +
+            encodeURIComponent(dbType) +
             '&status=in.(pending,confirmed,checked_in)' +
             '&booking_date=lte.' +
             encodeURIComponent(endIso) +
@@ -426,6 +494,8 @@
             '&select=id';
           if (state.bookingType === 'room' && itemId) {
             checkPath += '&item_id=eq.' + encodeURIComponent(itemId);
+          } else if (state.bookingType === 'venue' && venueId) {
+            checkPath += '&venue_id=eq.' + encodeURIComponent(venueId);
           }
           var overlap = await restFetch(checkPath);
           if (!overlap.ok) {
@@ -448,9 +518,12 @@
             body: {
               id: newId,
               business_id: state.businessId,
-              booking_type: state.bookingType,
+              booking_type: dbType,
               item_id: itemId,
+              venue_id: venueId,
               space_name: currentSpaceName(),
+              venue_name_snapshot: state.bookingType === 'venue' ? currentSpaceName() : null,
+              pricing_unit: state.bookingType === 'venue' && state.selectedVenue ? state.selectedVenue.pricing_unit : null,
               booking_date: state.selectedDate,
               end_date: endIso,
               nights: state.nights,
@@ -509,23 +582,25 @@
     }
 
     function currentUnitRate() {
-      if (state.bookingType === 'conference_hall') {
-        return Number(state.conferenceHall.flat_rate_kes || 3000);
+      if (state.bookingType === 'venue') {
+        return state.selectedVenue ? Number(state.selectedVenue.rate_kes || 0) : 0;
       }
       return state.selectedRoom ? Number(state.selectedRoom.nightly_rate || 0) : 0;
     }
 
     function currentSpaceName() {
-      if (state.bookingType === 'conference_hall') {
-        return state.conferenceHall.name || 'Conference Hall';
+      if (state.bookingType === 'venue') {
+        return state.selectedVenue ? state.selectedVenue.name : 'Event Venue';
       }
       return state.selectedRoom ? state.selectedRoom.name : 'Room';
     }
 
     function stepList() {
-      var list = [{ id: 'type', label: 'Space' }];
+      var list = [{ id: 'type', label: 'Category' }];
       if (state.bookingType === 'room') {
         list.push({ id: 'room', label: 'Room' });
+      } else if (state.bookingType === 'venue') {
+        list.push({ id: 'venue', label: 'Venue' });
       }
       list.push({ id: 'calendar', label: 'Date' });
       list.push({ id: 'details', label: 'Details' });
@@ -624,14 +699,15 @@
       }
 
       var conflict = rangeHasConflict(state.selectedDate, state.nights);
-      var unitLabel = state.bookingType === 'conference_hall' ? 'Days' : 'Nights';
+      var vUnit = state.selectedVenue ? unitInfo(state.selectedVenue.pricing_unit) : unitInfo('FULL_DAY');
+      var unitLabel = state.bookingType === 'venue' ? vUnit.plural : 'Nights';
       var totalKes = currentUnitRate() * state.nights;
 
       return (
         '<h3 class="smzb-step-heading">Select a date for ' + esc(currentSpaceName()) + '</h3>' +
         '<p class="smzb-step-sub">' +
-        (state.bookingType === 'conference_hall'
-          ? 'Flat rate ' + esc(fmtMoney(currentUnitRate())) + ' per day. Unavailable dates cannot be selected.'
+        (state.bookingType === 'venue'
+          ? esc(fmtMoney(currentUnitRate())) + ' (' + esc(vUnit.desc) + ') · Capacity ' + esc(String(state.selectedVenue ? state.selectedVenue.capacity_pax : '')) + ' guests. Unavailable dates cannot be selected.'
           : esc(fmtMoney(currentUnitRate())) + ' per night. Choose your check-in date from the calendar below.') +
         '</p>' +
         '<div class="smzb-cal-shell">' +
@@ -670,7 +746,7 @@
             '  </div>' +
             '  <div style="display:flex;align-items:center;gap:8px;">' +
             '    <label for="smzb-nights-input" style="font-size:13px;font-weight:500;">' +
-            unitLabel +
+            esc(unitLabel) +
             '</label>' +
             '    <input id="smzb-nights-input" type="number" min="1" max="30" class="smzb-input" style="width:72px;padding:7px 10px;" value="' +
             state.nights +
@@ -710,17 +786,15 @@
 
       if (state.step === 'type') {
         var minRoomRate = state.rooms.length
-          ? Math.min.apply(
-              null,
-              state.rooms.map(function (r) {
-                return Number(r.nightly_rate || 0);
-              })
-            )
+          ? Math.min.apply(null, state.rooms.map(function (r) { return Number(r.nightly_rate || 0); }))
+          : 0;
+        var minVenueRate = state.venues.length
+          ? Math.min.apply(null, state.venues.map(function (v) { return Number(v.rate_kes || 0); }))
           : 0;
         return (
           alertHtml +
-          '<h3 class="smzb-step-heading">Select booking type</h3>' +
-          '<p class="smzb-step-sub">Choose a room or the conference hall to view live available dates.</p>' +
+          '<h3 class="smzb-step-heading">Select booking category</h3>' +
+          '<p class="smzb-step-sub">Choose an accommodation room or an event / conference venue to view live available dates.</p>' +
           '<div class="smzb-choice-grid">' +
           '  <button type="button" class="smzb-choice" data-pick-type="room">' +
           '    <span class="smzb-icon-box">' + ICONS.bed + '</span>' +
@@ -736,13 +810,19 @@
           (minRoomRate > 0 ? 'per night' : '') +
           '</span></div>' +
           '  </button>' +
-          '  <button type="button" class="smzb-choice" data-pick-type="conference_hall">' +
+          '  <button type="button" class="smzb-choice" data-pick-type="venue">' +
           '    <span class="smzb-icon-box">' + ICONS.building + '</span>' +
-          '    <p class="smzb-choice-title">Conference Hall</p>' +
-          '    <p class="smzb-choice-desc">' + esc(state.conferenceHall.description) + '</p>' +
+          '    <p class="smzb-choice-title">Event / Conference Venue</p>' +
+          '    <p class="smzb-choice-desc">' +
+          (state.venues.length > 0
+            ? state.venues.length + ' event venue' + (state.venues.length === 1 ? '' : 's') + ' available for conferences, meetings, and celebrations.'
+            : esc(cfg.hallDescription || 'Browse event & conference spaces and check available dates.')) +
+          '</p>' +
           '    <div class="smzb-price-line"><span>' +
-          esc(fmtMoney(state.conferenceHall.flat_rate_kes || 3000)) +
-          '</span><span class="smzb-price-unit">flat rate / day</span></div>' +
+          (minVenueRate > 0 ? 'From ' + esc(fmtMoney(minVenueRate)) : 'View venues') +
+          '</span><span class="smzb-price-unit">' +
+          (minVenueRate > 0 ? 'per booking' : '') +
+          '</span></div>' +
           '  </button>' +
           '</div>'
         );
@@ -780,6 +860,53 @@
                     '  <div class="smzb-price-line"><span>' +
                     esc(fmtMoney(r.nightly_rate)) +
                     '</span><span class="smzb-price-unit">per night</span></div>' +
+                    '</button>'
+                  );
+                })
+                .join('') +
+              '</div>') +
+          '<div class="smzb-actions">' +
+          '  <button type="button" class="smzb-btn smzb-btn-ghost" data-action="back">Back</button>' +
+          '  <span></span>' +
+          '</div>'
+        );
+      }
+
+      if (state.step === 'venue') {
+        return (
+          alertHtml +
+          '<h3 class="smzb-step-heading">Choose an event venue</h3>' +
+          '<p class="smzb-step-sub">Select a conference hall, boardroom, or outdoor venue to check live date availability.</p>' +
+          (state.venues.length === 0
+            ? renderAlert(
+                'info',
+                cfg.isAdmin
+                  ? 'No active event venues were returned from Supabase Project 1. Create venues in SMEazy POS -> Bookings -> Venues Manager, click Sync Now in Settings -> Cloud Sync, then refresh this page.'
+                  : 'No event venues are currently open for online booking. Please contact our events desk.'
+              )
+            : '<div class="smzb-rooms-grid">' +
+              state.venues
+                .map(function (v, idx) {
+                  var key = v.id || ('legacy-' + idx);
+                  var sel =
+                    state.selectedVenue && (state.selectedVenue.id || 'legacy-0') === key
+                      ? ' is-selected'
+                      : '';
+                  var u = unitInfo(v.pricing_unit);
+                  var metaLine = 'Up to ' + v.capacity_pax + ' guests' +
+                    (v.amenities && v.amenities.length > 0 ? ' · ' + v.amenities.slice(0, 3).join(', ') : '');
+                  return (
+                    '<button type="button" class="smzb-choice' +
+                    sel +
+                    '" data-pick-venue="' +
+                    esc(key) +
+                    '">' +
+                    '  <p class="smzb-choice-title">' + esc(v.name) + '</p>' +
+                    '  <p class="smzb-choice-desc">' + esc(v.description || metaLine) + '</p>' +
+                    '  <p style="font-size:12px;color:#64748b;margin:4px 0 8px;">' + esc(metaLine) + '</p>' +
+                    '  <div class="smzb-price-line"><span>' +
+                    esc(fmtMoney(v.rate_kes)) +
+                    '</span><span class="smzb-price-unit">' + esc(u.desc) + '</span></div>' +
                     '</button>'
                   );
                 })
@@ -837,9 +964,9 @@
           '    </div>' +
           '    <div class="smzb-field">' +
           '      <label for="smzb-guests">' +
-          (state.bookingType === 'conference_hall' ? 'Expected Attendees' : 'Number of Guests') +
+          (state.bookingType === 'venue' ? 'Expected Attendees' : 'Number of Guests') +
           '</label>' +
-          '      <input id="smzb-guests" type="number" min="1" max="500" class="smzb-input" value="' +
+          '      <input id="smzb-guests" type="number" min="1" max="2000" class="smzb-input" value="' +
           state.guestsCount +
           '" />' +
           '    </div>' +
@@ -894,13 +1021,20 @@
           var t = btn.getAttribute('data-pick-type');
           state.bookingType = t;
           state.selectedRoom = null;
+          state.selectedVenue = null;
           state.selectedDate = '';
           state.nights = 1;
-          state.guestsCount = t === 'conference_hall' ? 20 : 1;
+          state.guestsCount = t === 'venue' ? 20 : 1;
           state.error = '';
-          if (t === 'conference_hall') {
-            state.step = 'calendar';
-            loadMonthAvailability();
+          if (t === 'venue') {
+            if (state.venues.length === 1) {
+              state.selectedVenue = state.venues[0];
+              state.step = 'calendar';
+              loadMonthAvailability();
+            } else {
+              state.step = 'venue';
+              render();
+            }
           } else {
             state.step = 'room';
             render();
@@ -911,12 +1045,24 @@
       root.querySelectorAll('[data-pick-room]').forEach(function (btn) {
         btn.addEventListener('click', function () {
           var id = btn.getAttribute('data-pick-room');
-          state.selectedRoom =
-            state.rooms.find(function (r) {
-              return r.item_id === id;
-            }) || null;
+          state.selectedRoom = state.rooms.find(function (r) { return r.item_id === id; }) || null;
           state.selectedDate = '';
           state.nights = 1;
+          state.step = 'calendar';
+          loadMonthAvailability();
+        });
+      });
+
+      root.querySelectorAll('[data-pick-venue]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var key = btn.getAttribute('data-pick-venue');
+          state.selectedVenue =
+            state.venues.find(function (v, idx) { return (v.id || ('legacy-' + idx)) === key; }) || null;
+          state.selectedDate = '';
+          state.nights = 1;
+          if (state.selectedVenue && state.selectedVenue.capacity_pax) {
+            state.guestsCount = Math.min(20, state.selectedVenue.capacity_pax);
+          }
           state.step = 'calendar';
           loadMonthAvailability();
         });
@@ -973,7 +1119,9 @@
           if (state.step === 'details') {
             state.step = 'calendar';
           } else if (state.step === 'calendar') {
-            state.step = state.bookingType === 'room' ? 'room' : 'type';
+            if (state.bookingType === 'room') state.step = 'room';
+            else if (state.bookingType === 'venue' && state.venues.length > 1) state.step = 'venue';
+            else state.step = 'type';
           } else {
             state.step = 'type';
           }
@@ -1018,6 +1166,7 @@
           state.step = 'type';
           state.bookingType = null;
           state.selectedRoom = null;
+          state.selectedVenue = null;
           state.selectedDate = '';
           state.nights = 1;
           state.customerName = '';
@@ -1036,7 +1185,7 @@
         '<div class="smzb-card">' +
         '  <div class="smzb-header">' +
         (state.businessName ? '    <p class="smzb-eyebrow">' + esc(state.businessName) + '</p>' : '') +
-        '    <h2 class="smzb-title">' + esc(cfg.title || 'Reserve a Room or Conference Hall') + '</h2>' +
+        '    <h2 class="smzb-title">' + esc(cfg.title || 'Reserve a Room or Event Venue') + '</h2>' +
         renderStepper() +
         '  </div>' +
         '  <div class="smzb-body">' +

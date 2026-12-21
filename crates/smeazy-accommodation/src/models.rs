@@ -9,13 +9,26 @@ pub const STATUS_OCCUPIED: &str = "occupied";
 pub const STATUS_READYING: &str = "readying";
 
 pub const BOOKING_TYPE_ROOM: &str = "room";
+/// Stored in SQLite `bookings.booking_type` for event/conference venue reservations
+/// (API accepts both `"venue"` and `"conference_hall"` seamlessly).
 pub const BOOKING_TYPE_CONFERENCE_HALL: &str = "conference_hall";
+pub const BOOKING_TYPE_VENUE_ALIAS: &str = "venue";
 
-pub const CONFERENCE_HALL_FLAT_RATE: f64 = 3000.0;
-pub const CONFERENCE_HALL_SKU: &str = "CONF-HALL";
-pub const CONFERENCE_HALL_NAME: &str = "Conference Hall";
 pub const EVENTS_DEPARTMENT: &str = "Events";
-pub const EVENTS_CATEGORY_NAME: &str = "Conference & Events";
+pub const EVENTS_CATEGORY_NAME: &str = "Events & Venues";
+
+pub const VENUE_STATUS_READY: &str = "READY";
+pub const VENUE_STATUS_BOOKED: &str = "BOOKED";
+pub const VENUE_STATUS_READYING: &str = "READYING";
+pub const VENUE_STATUS_MAINTENANCE: &str = "MAINTENANCE";
+
+pub const VALID_PRICING_UNITS: &[&str] = &["HOURLY", "HALF_DAY", "FULL_DAY", "PER_EVENT"];
+pub const VALID_VENUE_STATUSES: &[&str] = &[
+    VENUE_STATUS_READY,
+    VENUE_STATUS_BOOKED,
+    VENUE_STATUS_READYING,
+    VENUE_STATUS_MAINTENANCE,
+];
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RoomRow {
@@ -92,7 +105,98 @@ pub struct SetRoomStatusReq {
     pub notes: Option<String>,
 }
 
-// ── Bookings (Accommodation Rooms & Conference Hall) ─────────────────────────
+// ── Dynamic Event / Conference Venues (v4.0.0) ───────────────────────────────
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EventVenueRow {
+    pub id: String,
+    pub business_id: String,
+    pub item_id: Option<String>,
+    pub name: String,
+    pub code: String,
+    pub description: Option<String>,
+    pub capacity_pax: i64,
+    pub pricing_unit: String,
+    pub rate_kes: f64,
+    pub deposit_pct: f64,
+    pub amenities: String,
+    pub status: String,
+    pub image_url: Option<String>,
+    pub is_active: i64,
+    pub sort_order: i64,
+    pub notes: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct EventVenuePublic {
+    pub id: String,
+    pub business_id: String,
+    pub item_id: Option<String>,
+    pub name: String,
+    pub code: String,
+    pub description: Option<String>,
+    pub capacity_pax: i64,
+    pub pricing_unit: String,
+    pub rate_kes: f64,
+    pub deposit_pct: f64,
+    pub amenities: Vec<String>,
+    pub status: String,
+    pub image_url: Option<String>,
+    pub is_active: bool,
+    pub sort_order: i64,
+    pub notes: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub today_booking: Option<ActiveBookingBrief>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct VenuesFilter {
+    pub status: Option<String>,
+    pub include_inactive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateVenueReq {
+    pub name: String,
+    pub code: Option<String>,
+    pub description: Option<String>,
+    pub capacity_pax: Option<i64>,
+    pub pricing_unit: Option<String>,
+    pub rate_kes: f64,
+    pub deposit_pct: Option<f64>,
+    pub amenities: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub image_url: Option<String>,
+    pub sort_order: Option<i64>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateVenueReq {
+    pub name: Option<String>,
+    pub code: Option<String>,
+    pub description: Option<String>,
+    pub capacity_pax: Option<i64>,
+    pub pricing_unit: Option<String>,
+    pub rate_kes: Option<f64>,
+    pub deposit_pct: Option<f64>,
+    pub amenities: Option<Vec<String>>,
+    pub image_url: Option<String>,
+    pub is_active: Option<bool>,
+    pub sort_order: Option<i64>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetVenueStatusReq {
+    pub status: String,
+    pub notes: Option<String>,
+}
+
+// ── Bookings (Accommodation Rooms & Dynamic Event Venues) ────────────────────
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
 pub struct BookingPublic {
@@ -100,7 +204,10 @@ pub struct BookingPublic {
     pub business_id: String,
     pub booking_type: String,
     pub item_id: Option<String>,
+    pub venue_id: Option<String>,
     pub space_name: String,
+    pub venue_name_snapshot: Option<String>,
+    pub pricing_unit: Option<String>,
     pub booking_date: String,
     pub end_date: String,
     pub nights: i64,
@@ -125,6 +232,7 @@ pub struct BookingsFilter {
     pub start_date: Option<String>,
     pub end_date: Option<String>,
     pub booking_type: Option<String>,
+    pub venue_id: Option<String>,
     pub status: Option<String>,
     pub include_cancelled: Option<bool>,
 }
@@ -133,14 +241,14 @@ pub struct BookingsFilter {
 pub struct BookingsListResponse {
     pub items: Vec<BookingPublic>,
     pub unread_count: i64,
-    pub conference_hall_item_id: String,
-    pub conference_hall_rate: f64,
+    pub venues: Vec<EventVenuePublic>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AvailabilityQuery {
     pub booking_type: String,
     pub item_id: Option<String>,
+    pub venue_id: Option<String>,
     pub month: Option<String>,
 }
 
@@ -148,7 +256,9 @@ pub struct AvailabilityQuery {
 pub struct AvailabilityResponse {
     pub booking_type: String,
     pub item_id: Option<String>,
+    pub venue_id: Option<String>,
     pub space_name: String,
+    pub pricing_unit: Option<String>,
     pub rate_kes: f64,
     pub booked_dates: Vec<String>,
 }
@@ -157,8 +267,10 @@ pub struct AvailabilityResponse {
 pub struct CreateBookingReq {
     pub booking_type: String,
     pub item_id: Option<String>,
+    pub venue_id: Option<String>,
     pub booking_date: String,
     pub nights: Option<i64>,
+    pub rate_override_kes: Option<f64>,
     pub customer_name: String,
     pub customer_phone: Option<String>,
     pub customer_email: Option<String>,
@@ -170,8 +282,10 @@ pub struct CreateBookingReq {
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateBookingReq {
     pub item_id: Option<String>,
+    pub venue_id: Option<String>,
     pub booking_date: Option<String>,
     pub nights: Option<i64>,
+    pub rate_override_kes: Option<f64>,
     pub customer_name: Option<String>,
     pub customer_phone: Option<String>,
     pub customer_email: Option<String>,

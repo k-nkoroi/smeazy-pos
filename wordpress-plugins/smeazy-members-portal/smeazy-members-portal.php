@@ -2,8 +2,8 @@
 /**
  * Plugin Name: SMEazy POS — Members Loyalty Portal
  * Plugin URI:  https://github.com/k-nkoroi/smeazy-pos
- * Description: Embeds the SMEazy Members' Loyalty & NTAG 21x RFID Points Wallet (M-Pesa STK Push top-ups, live points balance, transaction history, 4-digit PIN management, and Freeze Lost Card) inside an isolated Shadow DOM container on any WordPress page. Use shortcode [smeazy_members_portal].
- * Version:     3.3.1
+ * Description: Embeds the SMEazy Members' Loyalty & RFID Points Wallet (MIFARE Classic 1K & NTAG 21x cards, manual/offline Cash & M-Pesa payment proof submission, optional M-Pesa STK Push top-ups, live points balance, transaction history, optional 4-digit PIN management, and Freeze Lost Card) inside an isolated Shadow DOM container on any WordPress page. Use shortcode [smeazy_members_portal].
+ * Version:     4.0.0
  * Author:      SMEazy POS
  * License:     GPLv2 or later
  * Text Domain: smeazy-members-portal
@@ -13,7 +13,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'SMEAZY_MEMBERS_PORTAL_VERSION', '3.3.1' );
+define( 'SMEAZY_MEMBERS_PORTAL_VERSION', '4.0.0' );
 define( 'SMEAZY_MEMBERS_PORTAL_OPTION_KEY', 'smeazy_members_portal_settings' );
 
 /**
@@ -299,7 +299,30 @@ function smeazy_members_portal_action_links( $links ) {
 add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), 'smeazy_members_portal_action_links' );
 
 /**
- * Ensure the ES module bundle loads with type="module" cleanly on WordPress 6.x & 7.2.
+ * Compute a content-based cache-busting version string for a plugin asset so
+ * browser, WordPress, and HostAfrica/LiteSpeed caches immediately pick up updated bundles.
+ *
+ * @param string $relative_path Path relative to the plugin root.
+ * @return string
+ */
+function smeazy_members_portal_asset_version( $relative_path ) {
+    $full_path = plugin_dir_path( __FILE__ ) . ltrim( $relative_path, '/' );
+    if ( file_exists( $full_path ) ) {
+        $hash = md5_file( $full_path );
+        if ( false !== $hash ) {
+            return SMEAZY_MEMBERS_PORTAL_VERSION . '-' . substr( $hash, 0, 10 );
+        }
+        $mtime = filemtime( $full_path );
+        if ( false !== $mtime ) {
+            return SMEAZY_MEMBERS_PORTAL_VERSION . '-' . (string) $mtime;
+        }
+    }
+    return SMEAZY_MEMBERS_PORTAL_VERSION;
+}
+
+/**
+ * Ensure the ES module bundle loads with type="module" cleanly on WordPress 6.x & 7.2
+ * and is excluded from JS minifiers/combiners that can serve stale cached copies.
  *
  * @param string $tag    Script HTML tag.
  * @param string $handle Enqueued script handle.
@@ -308,7 +331,7 @@ add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), 'smeazy_member
  */
 function smeazy_members_portal_script_type( $tag, $handle, $src ) {
     if ( 'smeazy-members-portal-js' === $handle ) {
-        return '<script type="module" src="' . esc_url( $src ) . '" id="smeazy-members-portal-js-module"></script>' . "\n";
+        return '<script type="module" data-no-optimize="1" data-cfasync="false" src="' . esc_url( $src ) . '" id="smeazy-members-portal-js-module"></script>' . "\n";
     }
     return $tag;
 }
@@ -323,7 +346,7 @@ function smeazy_members_portal_register_assets() {
         'smeazy-members-portal-js',
         $asset_url . 'member-portal.js',
         array(),
-        SMEAZY_MEMBERS_PORTAL_VERSION,
+        smeazy_members_portal_asset_version( 'assets/member-portal.js' ),
         true
     );
 }
@@ -356,7 +379,7 @@ function smeazy_members_portal_shortcode() {
     wp_enqueue_script( 'smeazy-members-portal-js' );
 
     $asset_url = plugin_dir_url( __FILE__ ) . 'assets/';
-    $css_url   = $asset_url . 'member-portal.css?ver=' . rawurlencode( SMEAZY_MEMBERS_PORTAL_VERSION );
+    $css_url   = $asset_url . 'member-portal.css?ver=' . rawurlencode( smeazy_members_portal_asset_version( 'assets/member-portal.css' ) );
 
     $runtime_config = array(
         'provider'         => $opts['provider'],

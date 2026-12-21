@@ -53,7 +53,68 @@ pub async fn set_occupied(State(s): State<AccommodationState>, Extension(ctx): E
     Ok(ApiResponse::ok(s.set_occupied(&ctx, &item_id, req.notes.as_deref()).await?))
 }
 
-// ── Bookings (Rooms + Conference Hall) ───────────────────────────────────────
+// ── Dynamic Event / Conference Venues (v4.0.0) ───────────────────────────────
+
+pub async fn list_venues(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Query(filter): Query<VenuesFilter>,
+) -> Result<(StatusCode, Json<ApiResponse<Vec<EventVenuePublic>>>), ApiError> {
+    if !smeazy_common::roles::is_pos_staff_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to view event venues"));
+    }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    Ok(ApiResponse::ok(s.list_venues(&bid, filter).await?))
+}
+
+pub async fn create_venue(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Json(req): Json<CreateVenueReq>,
+) -> Result<(StatusCode, Json<ApiResponse<EventVenuePublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to create event venues"));
+    }
+    Ok(ApiResponse::created(s.create_venue(&ctx, req).await?))
+}
+
+pub async fn update_venue(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateVenueReq>,
+) -> Result<(StatusCode, Json<ApiResponse<EventVenuePublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Insufficient permission to edit event venues"));
+    }
+    Ok(ApiResponse::ok(s.update_venue(&ctx, &id, req).await?))
+}
+
+pub async fn set_venue_status(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Json(req): Json<SetVenueStatusReq>,
+) -> Result<(StatusCode, Json<ApiResponse<EventVenuePublic>>), ApiError> {
+    if !smeazy_common::roles::is_storekeeper_or_above(&ctx) {
+        return Err(ApiError::forbidden("Only Storekeeper role and above can update venue status"));
+    }
+    Ok(ApiResponse::ok(s.set_venue_status(&ctx, &id, req).await?))
+}
+
+pub async fn delete_venue(
+    State(s): State<AccommodationState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) {
+        return Err(ApiError::forbidden("Only operational managers and admins can deactivate or remove event venues"));
+    }
+    s.delete_venue(&ctx, &id).await?;
+    Ok(ApiResponse::ok(serde_json::json!({ "deleted": true })))
+}
+
+// ── Bookings (Rooms + Dynamic Event Venues) ──────────────────────────────────
 
 pub async fn list_bookings(
     State(s): State<AccommodationState>,

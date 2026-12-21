@@ -10,7 +10,17 @@ Cargo.lock
 # Frontend
 frontend/node_modules/
 frontend/dist/
+frontend/dist-demo/
 frontend/.vite/
+
+# Local signing keys (never commit)
+~/
+*.key
+*.key.pub
+
+# Supabase CLI temp caches
+**/.temp/
+**/.branches/
 
 # Members Program (AWS SAM, Member Portal PWA, Card Provisioner)
 **/node_modules/

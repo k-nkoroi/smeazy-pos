@@ -94,7 +94,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "SMEazy POS ${{ github.ref_name }}"
-          releaseBody: "See the changelog in README.md for what's new in this release."
+          releaseBody: "See CHANGELOG.md for what's new in this release."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
@@ -107,5 +107,6 @@ jobs:
           name: smeazy-pos-windows
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sig
             src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: warn

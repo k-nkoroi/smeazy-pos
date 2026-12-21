@@ -1,10 +1,10 @@
 <?php
 /**
- * Plugin Name: SMEazy POS — Room & Conference Hall Bookings
- * Plugin URI:  https://github.com/k-nkoroi/smeazy-pos
- * Description: Responsive multi-step booking calendar for Accommodation Rooms and Conference Hall (KES 3,000 flat rate). Connects to SMEazy POS via Supabase Project 1 and triggers real-time POS notification flags. Use shortcode [smeazy_bookings].
- * Version:     3.3.1
- * Author:      SMEazy POS
+ * Plugin Name: SMEazy POS — Rooms & Event Venues Bookings
+ * Plugin URI:  https://smeazy.structellect.co.ke
+ * Description: Responsive multi-step booking calendar for Accommodation Rooms and dynamic Event / Conference Venues managed in SMEazy POS. Connects to Supabase Project 1 and triggers real-time POS notification flags. Use shortcode [smeazy_bookings].
+ * Version:     4.0.0
+ * Author:      SMEazy Digital Solutions (Structellect Industries)
  * License:     GPLv2 or later
  * Text Domain: smeazy-bookings
  */
@@ -13,7 +13,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'SMEAZY_BOOKINGS_VERSION', '3.3.1' );
+define( 'SMEAZY_BOOKINGS_VERSION', '4.0.0' );
 define( 'SMEAZY_BOOKINGS_OPTION_KEY', 'smeazy_bookings_settings' );
 
 /**
@@ -49,7 +49,7 @@ function smeazy_bookings_get_settings() {
         'venue_name'        => get_bloginfo( 'name' ),
         'accent_color'      => '#18181B',
         'currency'          => 'KES',
-        'hall_description'  => 'Full-day Conference Hall booking with seating and presentation setup at a flat rate of KES 3,000 per day.',
+        'hall_description'  => 'Select from our conference halls, boardrooms, gardens, and event venues with live date availability.',
         'success_note'      => 'Your reservation request has been sent to our reception desk. Our team will contact you shortly to confirm.',
     );
     $saved = get_option( SMEAZY_BOOKINGS_OPTION_KEY, array() );
@@ -269,8 +269,9 @@ function smeazy_bookings_render_settings_page() {
                     if (cat && cat.ok) {
                         if (!bizEl.value.trim() && cat.business_id) bizEl.value = cat.business_id;
                         var rc = Array.isArray(cat.rooms) ? cat.rooms.length : 0;
+                        var vc = Array.isArray(cat.venues) ? cat.venues.length : 0;
                         out.style.color = '#047857';
-                        out.textContent = 'Connected via RPC. Business: ' + cat.business_name + ' (' + cat.business_id + '). Active rooms found: ' + rc + '. Click Save Booking Settings.';
+                        out.textContent = 'Connected via RPC. Business: ' + cat.business_name + ' (' + cat.business_id + '). Active rooms: ' + rc + ', Event venues: ' + vc + '. Click Save Booking Settings.';
                         return;
                     }
                     throw new Error((cat && cat.error) || 'No active business synced yet.');
@@ -343,7 +344,7 @@ function smeazy_bookings_shortcode( $atts ) {
     $opts = smeazy_bookings_get_settings();
     $atts = shortcode_atts(
         array(
-            'title' => 'Reserve a Room or Conference Hall',
+            'title' => 'Reserve a Room or Event Venue',
         ),
         $atts,
         'smeazy_bookings'

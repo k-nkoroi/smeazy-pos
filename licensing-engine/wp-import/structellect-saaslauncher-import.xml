@@ -1,0 +1,760 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<rss version="2.0"
+	xmlns:excerpt="http://wordpress.org/export/1.2/excerpt/"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	xmlns:wfw="http://wellformedweb.org/CommentAPI/"
+	xmlns:dc="http://purl.org/dc/elements/1.1/"
+	xmlns:wp="http://wordpress.org/export/1.2/"
+>
+<channel>
+	<title>SMEazy Digital Solutions — Structellect Industries</title>
+	<link>https://smeazy.structellect.co.ke</link>
+	<description>Structured Systems. Intelligent Growth.</description>
+	<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+	<language>en-US</language>
+	<wp:wxr_version>1.2</wp:wxr_version>
+	<wp:base_site_url>https://smeazy.structellect.co.ke</wp:base_site_url>
+	<wp:base_blog_url>https://smeazy.structellect.co.ke</wp:base_blog_url>
+
+	<wp:author>
+		<wp:author_id>1</wp:author_id>
+		<wp:author_login><![CDATA[structellect]]></wp:author_login>
+		<wp:author_email><![CDATA[support@structellect.co.ke]]></wp:author_email>
+		<wp:author_display_name><![CDATA[Structellect Industries]]></wp:author_display_name>
+		<wp:author_first_name><![CDATA[Structellect]]></wp:author_first_name>
+		<wp:author_last_name><![CDATA[Industries]]></wp:author_last_name>
+	</wp:author>
+
+	<wp:term>
+		<wp:term_id>101</wp:term_id>
+		<wp:term_taxonomy><![CDATA[smeazy_industry]]></wp:term_taxonomy>
+		<wp:term_slug><![CDATA[hospitality]]></wp:term_slug>
+		<wp:term_parent><![CDATA[]]></wp:term_parent>
+		<wp:term_name><![CDATA[Hospitality]]></wp:term_name>
+	</wp:term>
+	<wp:term>
+		<wp:term_id>102</wp:term_id>
+		<wp:term_taxonomy><![CDATA[smeazy_industry]]></wp:term_taxonomy>
+		<wp:term_slug><![CDATA[retail]]></wp:term_slug>
+		<wp:term_parent><![CDATA[]]></wp:term_parent>
+		<wp:term_name><![CDATA[Retail]]></wp:term_name>
+	</wp:term>
+	<wp:term>
+		<wp:term_id>103</wp:term_id>
+		<wp:term_taxonomy><![CDATA[smeazy_industry]]></wp:term_taxonomy>
+		<wp:term_slug><![CDATA[enterprise]]></wp:term_slug>
+		<wp:term_parent><![CDATA[]]></wp:term_parent>
+		<wp:term_name><![CDATA[Enterprise]]></wp:term_name>
+	</wp:term>
+
+	<!-- 1. HOME PAGE (One-Page SaaS Agency Layout — Structellect Industries & SMEazy Digital Solutions) -->
+	<item>
+		<title><![CDATA[Home]]></title>
+		<link>https://smeazy.structellect.co.ke/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1001</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:group {"align":"full","style":{"spacing":{"padding":{"top":"0","bottom":"0","left":"0","right":"0"},"margin":{"top":"0","bottom":"0"}}},"backgroundColor":"background","layout":{"type":"constrained","contentSize":"100%"}} -->
+<div class="wp-block-group alignfull has-background-background-color has-background" style="margin-top:0;margin-bottom:0;padding-top:0;padding-right:0;padding-bottom:0;padding-left:0"><!-- wp:group {"align":"full","className":"saaslauncher-fade-up","style":{"spacing":{"padding":{"top":"6rem","bottom":"5rem","left":"var:preset|spacing|40","right":"var:preset|spacing|40"},"margin":{"top":"0","bottom":"0"}}},"backgroundColor":"background-alt","layout":{"type":"constrained","contentSize":"1120px"}} -->
+<div class="wp-block-group alignfull saaslauncher-fade-up has-background-alt-background-color has-background" style="margin-top:0;margin-bottom:0;padding-top:6rem;padding-right:var(--wp--preset--spacing--40);padding-bottom:5rem;padding-left:var(--wp--preset--spacing--40)"><!-- wp:group {"layout":{"type":"flex","flexWrap":"nowrap","justifyContent":"center"}} -->
+<div class="wp-block-group"><!-- wp:group {"style":{"spacing":{"padding":{"top":"6px","bottom":"6px","left":"14px","right":"14px"}},"border":{"width":"1px","radius":"80px"}},"backgroundColor":"primary-shade-2","borderColor":"border-color","layout":{"type":"constrained"}} -->
+<div class="wp-block-group has-border-color has-border-color-border-color has-primary-shade-2-background-color has-background" style="border-width:1px;border-radius:80px;padding-top:6px;padding-right:14px;padding-bottom:6px;padding-left:14px"><!-- wp:paragraph {"align":"center","style":{"typography":{"textTransform":"uppercase","letterSpacing":"0.08em","fontWeight":"600","fontSize":"12px"}},"textColor":"primary"} -->
+<p class="has-text-align-center has-primary-color has-text-color" style="font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">Structellect Industries &middot; SMEazy Digital Solutions</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:group --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"style":{"spacing":{"margin":{"top":"24px","bottom":"0"}}},"layout":{"type":"constrained","contentSize":"920px"}} -->
+<div class="wp-block-group" style="margin-top:24px;margin-bottom:0"><!-- wp:heading {"textAlign":"center","level":1,"className":"saaslauncher-big-title","style":{"typography":{"fontSize":"64px","lineHeight":"1.12","letterSpacing":"-1.5px"}},"textColor":"heading-color"} -->
+<h1 class="wp-block-heading has-text-align-center saaslauncher-big-title has-heading-color-color has-text-color" style="font-size:64px;letter-spacing:-1.5px;line-height:1.12">Structured Systems. Intelligent Growth.</h1>
+<!-- /wp:heading --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"style":{"spacing":{"margin":{"top":"20px","bottom":"0"}}},"layout":{"type":"constrained","contentSize":"700px"}} -->
+<div class="wp-block-group" style="margin-top:20px;margin-bottom:0"><!-- wp:paragraph {"align":"center","style":{"typography":{"lineHeight":"1.65"}},"textColor":"foreground","fontSize":"medium"} -->
+<p class="has-text-align-center has-foreground-color has-text-color has-medium-font-size" style="line-height:1.65">Resilient, offline-first operational software built for Kenyan and African hospitality, retail, venues, accommodation, and enterprise teams. One company license covers unlimited authorized devices.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:group -->
+
+<!-- wp:buttons {"className":"is-style-button-transofom-on-hover","style":{"spacing":{"margin":{"top":"36px"},"blockGap":{"left":"16px"}}},"layout":{"type":"flex","justifyContent":"center"}} -->
+<div class="wp-block-buttons is-style-button-transofom-on-hover" style="margin-top:36px"><!-- wp:button {"backgroundColor":"primary","textColor":"light-color","className":"is-style-button-with-uparrow-icon","style":{"border":{"radius":"80px"},"spacing":{"padding":{"top":"16px","bottom":"16px","left":"28px","right":"28px"}}},"fontSize":"small"} -->
+<div class="wp-block-button is-style-button-with-uparrow-icon"><a class="wp-block-button__link has-light-color-color has-primary-background-color has-text-color has-background has-small-font-size has-custom-font-size wp-element-button" href="/smeazy-pos/demo/" style="border-radius:80px;padding-top:16px;padding-right:28px;padding-bottom:16px;padding-left:28px">Try SMEazy POS Live Demo</a></div>
+<!-- /wp:button -->
+
+<!-- wp:button {"backgroundColor":"background","textColor":"heading-color","className":"is-style-button-hover-secondary-bgcolor","style":{"border":{"radius":"80px","width":"1px"},"spacing":{"padding":{"top":"16px","bottom":"16px","left":"28px","right":"28px"}}},"borderColor":"border-color","fontSize":"small"} -->
+<div class="wp-block-button is-style-button-hover-secondary-bgcolor"><a class="wp-block-button__link has-heading-color-color has-background-background-color has-text-color has-background has-border-color has-border-color-border-color has-small-font-size has-custom-font-size wp-element-button" href="#solutions" style="border-width:1px;border-radius:80px;padding-top:16px;padding-right:28px;padding-bottom:16px;padding-left:28px">Explore Digital Solutions</a></div>
+<!-- /wp:button --></div>
+<!-- /wp:buttons -->
+
+<!-- wp:group {"style":{"spacing":{"margin":{"top":"48px"},"padding":{"top":"28px","bottom":"28px","left":"28px","right":"28px"}},"border":{"width":"1px","radius":"24px"}},"backgroundColor":"dark-shade","borderColor":"secondary-shade-2","layout":{"type":"constrained","contentSize":"1000px"}} -->
+<div class="wp-block-group has-border-color has-secondary-shade-2-border-color has-dark-shade-background-color has-background" style="border-width:1px;border-radius:24px;margin-top:48px;padding-top:28px;padding-right:28px;padding-bottom:28px;padding-left:28px"><!-- wp:columns {"style":{"spacing":{"blockGap":{"left":"24px"}}}} -->
+<div class="wp-block-columns"><!-- wp:column -->
+<div class="wp-block-column"><!-- wp:heading {"level":3,"style":{"typography":{"fontSize":"28px"}},"textColor":"light-color"} -->
+<h3 class="wp-block-heading has-light-color-color has-text-color" style="font-size:28px">100% Offline-First</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground-alt","fontSize":"small"} -->
+<p class="has-foreground-alt-color has-text-color has-small-font-size">Embedded SQLite architecture keeps bars, kitchens, counters, and front desks trading seamlessly through internet drops.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column -->
+
+<!-- wp:column -->
+<div class="wp-block-column"><!-- wp:heading {"level":3,"style":{"typography":{"fontSize":"28px"}},"textColor":"light-color"} -->
+<h3 class="wp-block-heading has-light-color-color has-text-color" style="font-size:28px">Unlimited Devices</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground-alt","fontSize":"small"} -->
+<p class="has-foreground-alt-color has-text-color has-small-font-size">One serialized License Number per company unlocks unlimited LAN waiter tablets, kitchen screens, and remote executive access.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column -->
+
+<!-- wp:column -->
+<div class="wp-block-column"><!-- wp:heading {"level":3,"style":{"typography":{"fontSize":"28px"}},"textColor":"light-color"} -->
+<h3 class="wp-block-heading has-light-color-color has-text-color" style="font-size:28px">Zero Data Lock-In</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground-alt","fontSize":"small"} -->
+<p class="has-foreground-alt-color has-text-color has-small-font-size">Your sales, recipes, and guest records stay on your hardware and your own optional cloud sync — never uploaded to our license server.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column --></div>
+<!-- /wp:columns --></div>
+<!-- /wp:group --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"align":"full","style":{"spacing":{"padding":{"top":"28px","bottom":"28px","left":"var:preset|spacing|40","right":"var:preset|spacing|40"}},"border":{"top":{"color":"var:preset|color|border-color","width":"1px"},"bottom":{"color":"var:preset|color|border-color","width":"1px"}}},"backgroundColor":"background","layout":{"type":"constrained","contentSize":"1200px"}} -->
+<div class="wp-block-group alignfull has-background-background-color has-background" style="border-top-color:var(--wp--preset--color--border-color);border-top-width:1px;border-bottom-color:var(--wp--preset--color--border-color);border-bottom-width:1px;padding-top:28px;padding-right:var(--wp--preset--spacing--40);padding-bottom:28px;padding-left:var(--wp--preset--spacing--40)"><!-- wp:group {"style":{"spacing":{"blockGap":"24px"}},"layout":{"type":"flex","flexWrap":"wrap","justifyContent":"center"}} -->
+<div class="wp-block-group"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"600","fontSize":"13px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"meta-color"} -->
+<p class="has-meta-color-color has-text-color" style="font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase">Hospitality &amp; Bars</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"style":{"typography":{"fontWeight":"600","fontSize":"13px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"meta-color"} -->
+<p class="has-meta-color-color has-text-color" style="font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase">Retail &amp; FEFO Inventory</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"style":{"typography":{"fontWeight":"600","fontSize":"13px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"meta-color"} -->
+<p class="has-meta-color-color has-text-color" style="font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase">Events &amp; Venues</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"style":{"typography":{"fontWeight":"600","fontSize":"13px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"meta-color"} -->
+<p class="has-meta-color-color has-text-color" style="font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase">Accommodation</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"style":{"typography":{"fontWeight":"600","fontSize":"13px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"meta-color"} -->
+<p class="has-meta-color-color has-text-color" style="font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase">RFID Loyalty &amp; M-Pesa</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"style":{"typography":{"fontWeight":"600","fontSize":"13px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"meta-color"} -->
+<p class="has-meta-color-color has-text-color" style="font-size:13px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase">Custom Business Software</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:group --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"anchor":"solutions","align":"full","className":"saaslauncher-fade-up","style":{"spacing":{"padding":{"top":"6rem","bottom":"5rem","left":"var:preset|spacing|40","right":"var:preset|spacing|40"}}},"backgroundColor":"background","layout":{"type":"constrained","contentSize":"1200px"}} -->
+<div class="wp-block-group alignfull saaslauncher-fade-up has-background-background-color has-background" id="solutions" style="padding-top:6rem;padding-right:var(--wp--preset--spacing--40);padding-bottom:5rem;padding-left:var(--wp--preset--spacing--40)"><!-- wp:group {"style":{"spacing":{"margin":{"bottom":"40px"}}},"layout":{"type":"constrained","contentSize":"720px"}} -->
+<div class="wp-block-group" style="margin-bottom:40px"><!-- wp:paragraph {"align":"center","style":{"typography":{"textTransform":"uppercase","letterSpacing":"0.08em","fontWeight":"600","fontSize":"12px"}},"textColor":"primary"} -->
+<p class="has-text-align-center has-primary-color has-text-color" style="font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">SMEazy Digital Solutions Catalog</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"textAlign":"center","style":{"typography":{"fontSize":"44px","lineHeight":"1.2"}},"textColor":"heading-color"} -->
+<h2 class="wp-block-heading has-text-align-center has-heading-color-color has-text-color" style="font-size:44px;line-height:1.2">Production Platforms Ready to Demo &amp; Deploy</h2>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"align":"center","textColor":"foreground"} -->
+<p class="has-text-align-center has-foreground-color has-text-color">Launch the live interactive browser sandbox with sample venue data before activating a single-company license.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:group -->
+
+<!-- wp:shortcode -->
+[smeazy_products_grid limit="6"]
+<!-- /wp:shortcode --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"anchor":"how-it-works","align":"full","className":"saaslauncher-fade-up","style":{"spacing":{"padding":{"top":"5rem","bottom":"5rem","left":"var:preset|spacing|40","right":"var:preset|spacing|40"}},"border":{"top":{"color":"var:preset|color|border-color","width":"1px"},"bottom":{"color":"var:preset|color|border-color","width":"1px"}}},"backgroundColor":"background-alt","layout":{"type":"constrained","contentSize":"1200px"}} -->
+<div class="wp-block-group alignfull saaslauncher-fade-up has-background-alt-background-color has-background" id="how-it-works" style="border-top-color:var(--wp--preset--color--border-color);border-top-width:1px;border-bottom-color:var(--wp--preset--color--border-color);border-bottom-width:1px;padding-top:5rem;padding-right:var(--wp--preset--spacing--40);padding-bottom:5rem;padding-left:var(--wp--preset--spacing--40)"><!-- wp:group {"style":{"spacing":{"margin":{"bottom":"44px"}}},"layout":{"type":"constrained","contentSize":"700px"}} -->
+<div class="wp-block-group" style="margin-bottom:44px"><!-- wp:paragraph {"align":"center","style":{"typography":{"textTransform":"uppercase","letterSpacing":"0.08em","fontWeight":"600","fontSize":"12px"}},"textColor":"primary"} -->
+<p class="has-text-align-center has-primary-color has-text-color" style="font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">Simple 3-Step Adoption</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"textAlign":"center","style":{"typography":{"fontSize":"42px","lineHeight":"1.2"}},"textColor":"heading-color"} -->
+<h2 class="wp-block-heading has-text-align-center has-heading-color-color has-text-color" style="font-size:42px;line-height:1.2">Try Live Demo. License &amp; Download. Run Offline Forever.</h2>
+<!-- /wp:heading --></div>
+<!-- /wp:group -->
+
+<!-- wp:columns {"style":{"spacing":{"blockGap":{"left":"28px"}}}} -->
+<div class="wp-block-columns"><!-- wp:column {"style":{"spacing":{"padding":{"top":"28px","bottom":"28px","left":"28px","right":"28px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-column has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:28px;padding-right:28px;padding-bottom:28px;padding-left:28px"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"700","fontSize":"13px"}},"textColor":"primary"} -->
+<p class="has-primary-color has-text-color" style="font-size:13px;font-weight:700">STEP 01</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"level":3,"textColor":"heading-color"} -->
+<h3 class="wp-block-heading has-heading-color-color has-text-color">Try Live Demo</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground","fontSize":"small"} -->
+<p class="has-foreground-color has-text-color has-small-font-size">Test the exact SMEazy POS v4.0.0 interface directly in your browser using isolated sample venue JSON data — switch staff roles, dispatch KDS tickets, manage event venues, and inspect executive profitability.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column -->
+
+<!-- wp:column {"style":{"spacing":{"padding":{"top":"28px","bottom":"28px","left":"28px","right":"28px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-column has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:28px;padding-right:28px;padding-bottom:28px;padding-left:28px"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"700","fontSize":"13px"}},"textColor":"primary"} -->
+<p class="has-primary-color has-text-color" style="font-size:13px;font-weight:700">STEP 02</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"level":3,"textColor":"heading-color"} -->
+<h3 class="wp-block-heading has-heading-color-color has-text-color">License &amp; Download</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground","fontSize":"small"} -->
+<p class="has-foreground-color has-text-color has-small-font-size">Create your account, accept the v2.0 software license terms, complete M-Pesa, PesaPal, or Bank Transfer checkout, and immediately receive your serialized License Number and multi-platform installers in My Purchases.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column -->
+
+<!-- wp:column {"style":{"spacing":{"padding":{"top":"28px","bottom":"28px","left":"28px","right":"28px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-column has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:28px;padding-right:28px;padding-bottom:28px;padding-left:28px"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"700","fontSize":"13px"}},"textColor":"primary"} -->
+<p class="has-primary-color has-text-color" style="font-size:13px;font-weight:700">STEP 03</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"level":3,"textColor":"heading-color"} -->
+<h3 class="wp-block-heading has-heading-color-color has-text-color">Run Offline Forever</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground","fontSize":"small"} -->
+<p class="has-foreground-color has-text-color has-small-font-size">Enter your License Number once during New Company Registration. Pair unlimited staff devices over local Wi-Fi, trade 100% offline with signed Ed25519 certificates, and receive automatic licensed updates.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column --></div>
+<!-- /wp:columns --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"anchor":"pricing","align":"full","className":"saaslauncher-fade-up","style":{"spacing":{"padding":{"top":"6rem","bottom":"5rem","left":"var:preset|spacing|40","right":"var:preset|spacing|40"}}},"backgroundColor":"background","layout":{"type":"constrained","contentSize":"1040px"}} -->
+<div class="wp-block-group alignfull saaslauncher-fade-up has-background-background-color has-background" id="pricing" style="padding-top:6rem;padding-right:var(--wp--preset--spacing--40);padding-bottom:5rem;padding-left:var(--wp--preset--spacing--40)"><!-- wp:group {"style":{"spacing":{"margin":{"bottom":"40px"}}},"layout":{"type":"constrained","contentSize":"680px"}} -->
+<div class="wp-block-group" style="margin-bottom:40px"><!-- wp:paragraph {"align":"center","style":{"typography":{"textTransform":"uppercase","letterSpacing":"0.08em","fontWeight":"600","fontSize":"12px"}},"textColor":"primary"} -->
+<p class="has-text-align-center has-primary-color has-text-color" style="font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">Transparent Annual Licensing</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"textAlign":"center","style":{"typography":{"fontSize":"42px","lineHeight":"1.2"}},"textColor":"heading-color"} -->
+<h2 class="wp-block-heading has-text-align-center has-heading-color-color has-text-color" style="font-size:42px;line-height:1.2">One Company License. Zero Per-Device Fees.</h2>
+<!-- /wp:heading --></div>
+<!-- /wp:group -->
+
+<!-- wp:columns {"style":{"spacing":{"blockGap":{"left":"28px"}}}} -->
+<div class="wp-block-columns"><!-- wp:column {"style":{"spacing":{"padding":{"top":"32px","bottom":"32px","left":"32px","right":"32px"}},"border":{"width":"2px","radius":"24px"}},"backgroundColor":"background-alt","borderColor":"primary"} -->
+<div class="wp-block-column has-border-color has-primary-border-color has-background-alt-background-color has-background" style="border-width:2px;border-radius:24px;padding-top:32px;padding-right:32px;padding-bottom:32px;padding-left:32px"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"700","fontSize":"12px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"primary"} -->
+<p class="has-primary-color has-text-color" style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase">Flagship Platform</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"level":3,"textColor":"heading-color"} -->
+<h3 class="wp-block-heading has-heading-color-color has-text-color">SMEazy POS v4.0.0</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"style":{"typography":{"fontSize":"34px","fontWeight":"700"}},"textColor":"heading-color"} -->
+<p class="has-heading-color-color has-text-color" style="font-size:34px;font-weight:700">KES 25,000 <span style="font-size:14px;font-weight:500;">/ initial 12 months</span></p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"textColor":"foreground","fontSize":"small"} -->
+<p class="has-foreground-color has-text-color has-small-font-size">Annual renewal KES 15,000 &middot; 1 Registered Company &middot; Unlimited Authorized Devices (Windows &amp; Android) &middot; Signed automatic updates included.</p>
+<!-- /wp:paragraph -->
+<!-- wp:list {"textColor":"heading-color","fontSize":"small"} -->
+<ul class="wp-block-list has-heading-color-color has-text-color has-small-font-size"><!-- wp:list-item -->
+<li>Offline-first Floor Plan, POS Orders, Split Tabs, Refunds &amp; Kitchen Display (KDS)</li>
+<!-- /wp:list-item -->
+<!-- wp:list-item -->
+<li>FEFO Batch Inventory, Recipe BOM CoG, Two-Stage Processing &amp; Scoped Stock Takes</li>
+<!-- /wp:list-item -->
+<!-- wp:list-item -->
+<li>Accommodation Rooms, Dynamic Event Venues &amp; Website Bookings Sync</li>
+<!-- /wp:list-item -->
+<!-- wp:list-item -->
+<li>Members Loyalty RFID/NFC Wallet &amp; Executive Insights Risk Radar</li>
+<!-- /wp:list-item --></ul>
+<!-- /wp:list -->
+<!-- wp:buttons {"className":"is-style-button-transofom-on-hover","style":{"spacing":{"margin":{"top":"24px"}}}} -->
+<div class="wp-block-buttons is-style-button-transofom-on-hover" style="margin-top:24px"><!-- wp:button {"backgroundColor":"primary","textColor":"light-color","style":{"border":{"radius":"80px"},"spacing":{"padding":{"top":"14px","bottom":"14px","left":"24px","right":"24px"}}},"fontSize":"small"} -->
+<div class="wp-block-button"><a class="wp-block-button__link has-light-color-color has-primary-background-color has-text-color has-background has-small-font-size has-custom-font-size wp-element-button" href="/checkout/?product=smeazy-pos" style="border-radius:80px;padding-top:14px;padding-right:24px;padding-bottom:14px;padding-left:24px">Purchase License &amp; Download</a></div>
+<!-- /wp:button --></div>
+<!-- /wp:buttons --></div>
+<!-- /wp:column -->
+
+<!-- wp:column {"style":{"spacing":{"padding":{"top":"32px","bottom":"32px","left":"32px","right":"32px"}},"border":{"width":"1px","radius":"24px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-column has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:24px;padding-top:32px;padding-right:32px;padding-bottom:32px;padding-left:32px"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"700","fontSize":"12px","textTransform":"uppercase","letterSpacing":"0.06em"}},"textColor":"secondary"} -->
+<p class="has-secondary-color has-text-color" style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase">Enterprise &amp; Bespoke</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"level":3,"textColor":"heading-color"} -->
+<h3 class="wp-block-heading has-heading-color-color has-text-color">Custom Digital Solutions</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"style":{"typography":{"fontSize":"34px","fontWeight":"700"}},"textColor":"heading-color"} -->
+<p class="has-heading-color-color has-text-color" style="font-size:34px;font-weight:700">Tailored Quote</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"textColor":"foreground","fontSize":"small"} -->
+<p class="has-foreground-color has-text-color has-small-font-size">Multi-branch deployments, ERP/accounting bridges, RFID hardware rollouts, and custom web/mobile software engineered by Structellect Industries.</p>
+<!-- /wp:paragraph -->
+<!-- wp:list {"textColor":"heading-color","fontSize":"small"} -->
+<ul class="wp-block-list has-heading-color-color has-text-color has-small-font-size"><!-- wp:list-item -->
+<li>On-site venue onboarding, menu engineering &amp; thermal/RFID hardware setup</li>
+<!-- /wp:list-item -->
+<!-- wp:list-item -->
+<li>Custom WordPress booking portals &amp; M-Pesa Daraja / PesaPal integrations</li>
+<!-- /wp:list-item -->
+<!-- wp:list-item -->
+<li>Dedicated SLA support &amp; beta migration assistance</li>
+<!-- /wp:list-item --></ul>
+<!-- /wp:list -->
+<!-- wp:buttons {"style":{"spacing":{"margin":{"top":"24px"}}}} -->
+<div class="wp-block-buttons" style="margin-top:24px"><!-- wp:button {"backgroundColor":"dark-shade","textColor":"light-color","style":{"border":{"radius":"80px"},"spacing":{"padding":{"top":"14px","bottom":"14px","left":"24px","right":"24px"}}},"fontSize":"small"} -->
+<div class="wp-block-button"><a class="wp-block-button__link has-light-color-color has-dark-shade-background-color has-text-color has-background has-small-font-size has-custom-font-size wp-element-button" href="mailto:support@structellect.co.ke" style="border-radius:80px;padding-top:14px;padding-right:24px;padding-bottom:14px;padding-left:24px">Request Consultation</a></div>
+<!-- /wp:button --></div>
+<!-- /wp:buttons --></div>
+<!-- /wp:column --></div>
+<!-- /wp:columns --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"anchor":"faq","align":"full","className":"saaslauncher-faq","style":{"spacing":{"padding":{"top":"5rem","bottom":"6rem","left":"var:preset|spacing|40","right":"var:preset|spacing|40"}}},"backgroundColor":"background-alt","layout":{"type":"constrained","contentSize":"840px"}} -->
+<div class="wp-block-group alignfull saaslauncher-faq has-background-alt-background-color has-background" id="faq" style="padding-top:5rem;padding-right:var(--wp--preset--spacing--40);padding-bottom:6rem;padding-left:var(--wp--preset--spacing--40)"><!-- wp:group {"style":{"spacing":{"margin":{"bottom":"40px"}}},"layout":{"type":"constrained","contentSize":"640px"}} -->
+<div class="wp-block-group" style="margin-bottom:40px"><!-- wp:paragraph {"align":"center","style":{"typography":{"textTransform":"uppercase","letterSpacing":"0.08em","fontWeight":"600","fontSize":"12px"}},"textColor":"primary"} -->
+<p class="has-text-align-center has-primary-color has-text-color" style="font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">FAQ</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"textAlign":"center","style":{"typography":{"fontSize":"40px","lineHeight":"1.2"}},"textColor":"heading-color"} -->
+<h2 class="wp-block-heading has-text-align-center has-heading-color-color has-text-color" style="font-size:40px;line-height:1.2">Common Licensing &amp; Deployment Questions</h2>
+<!-- /wp:heading --></div>
+<!-- /wp:group -->
+
+<!-- wp:accordion {"autoclose":true,"style":{"spacing":{"blockGap":"16px"}}} -->
+<div role="group" class="wp-block-accordion"><!-- wp:accordion-item {"openByDefault":true,"style":{"spacing":{"padding":{"top":"16px","bottom":"16px","left":"24px","right":"24px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-accordion-item is-open has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:16px;padding-right:24px;padding-bottom:16px;padding-left:24px"><!-- wp:accordion-heading {"textColor":"heading-color","fontSize":"medium"} -->
+<h3 class="wp-block-accordion-heading has-icon has-icon-right has-heading-color-color has-text-color has-medium-font-size"><button type="button" class="wp-block-accordion-heading__toggle"><span class="wp-block-accordion-heading__toggle-title">Does SMEazy POS really work 100% offline?</span><span class="wp-block-accordion-heading__toggle-icon" aria-hidden="true">+</span></button></h3>
+<!-- /wp:accordion-heading -->
+<!-- wp:accordion-panel -->
+<div role="region" class="wp-block-accordion-panel"><!-- wp:paragraph {"textColor":"foreground"} -->
+<p class="has-foreground-color has-text-color">Yes. Internet is only needed once during New Company Registration to activate your License Number. Afterward, SMEazy POS stores your cryptographically signed Ed25519 certificate inside your local SQLite company database and runs completely offline.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:accordion-panel --></div>
+<!-- /wp:accordion-item -->
+
+<!-- wp:accordion-item {"style":{"spacing":{"padding":{"top":"16px","bottom":"16px","left":"24px","right":"24px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-accordion-item has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:16px;padding-right:24px;padding-bottom:16px;padding-left:24px"><!-- wp:accordion-heading {"textColor":"heading-color","fontSize":"medium"} -->
+<h3 class="wp-block-accordion-heading has-icon has-icon-right has-heading-color-color has-text-color has-medium-font-size"><button type="button" class="wp-block-accordion-heading__toggle"><span class="wp-block-accordion-heading__toggle-title">How many terminals or waiter tablets can connect to one license?</span><span class="wp-block-accordion-heading__toggle-icon" aria-hidden="true">+</span></button></h3>
+<!-- /wp:accordion-heading -->
+<!-- wp:accordion-panel -->
+<div role="region" class="wp-block-accordion-panel"><!-- wp:paragraph {"textColor":"foreground"} -->
+<p class="has-foreground-color has-text-color">Unlimited authorized devices for that single registered company. Connect cashier PCs, waiter Android phones/tablets over local Wi-Fi, kitchen displays, and remote executive devices with zero per-seat fees.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:accordion-panel --></div>
+<!-- /wp:accordion-item -->
+
+<!-- wp:accordion-item {"style":{"spacing":{"padding":{"top":"16px","bottom":"16px","left":"24px","right":"24px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-accordion-item has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:16px;padding-right:24px;padding-bottom:16px;padding-left:24px"><!-- wp:accordion-heading {"textColor":"heading-color","fontSize":"medium"} -->
+<h3 class="wp-block-accordion-heading has-icon has-icon-right has-heading-color-color has-text-color has-medium-font-size"><button type="button" class="wp-block-accordion-heading__toggle"><span class="wp-block-accordion-heading__toggle-title">How do renewals and air-gapped offline renewals work?</span><span class="wp-block-accordion-heading__toggle-icon" aria-hidden="true">+</span></button></h3>
+<!-- /wp:accordion-heading -->
+<!-- wp:accordion-panel -->
+<div role="region" class="wp-block-accordion-panel"><!-- wp:paragraph {"textColor":"foreground"} -->
+<p class="has-foreground-color has-text-color">Licenses renew every 12 calendar months with a 48-hour live countdown grace period. Renew online inside My Purchases and click Check Renewal Status in POS Settings — or copy your signed SMZCERT1 Offline Renewal Code to renew an air-gapped terminal without internet.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:accordion-panel --></div>
+<!-- /wp:accordion-item -->
+
+<!-- wp:accordion-item {"style":{"spacing":{"padding":{"top":"16px","bottom":"16px","left":"24px","right":"24px"}},"border":{"width":"1px","radius":"20px"}},"backgroundColor":"background","borderColor":"border-color"} -->
+<div class="wp-block-accordion-item has-border-color has-border-color-border-color has-background-background-color has-background" style="border-width:1px;border-radius:20px;padding-top:16px;padding-right:24px;padding-bottom:16px;padding-left:24px"><!-- wp:accordion-heading {"textColor":"heading-color","fontSize":"medium"} -->
+<h3 class="wp-block-accordion-heading has-icon has-icon-right has-heading-color-color has-text-color has-medium-font-size"><button type="button" class="wp-block-accordion-heading__toggle"><span class="wp-block-accordion-heading__toggle-title">What happens if we replace our main POS computer?</span><span class="wp-block-accordion-heading__toggle-icon" aria-hidden="true">+</span></button></h3>
+<!-- /wp:accordion-heading -->
+<!-- wp:accordion-panel -->
+<div role="region" class="wp-block-accordion-panel"><!-- wp:paragraph {"textColor":"foreground"} -->
+<p class="has-foreground-color has-text-color">Sign in to My Purchases and click Re-bind Hardware to release the old hardware hash while preserving your exact activation and renewal dates, then activate on your replacement PC.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:accordion-panel --></div>
+<!-- /wp:accordion-item --></div>
+<!-- /wp:accordion --></div>
+<!-- /wp:group -->
+
+<!-- wp:group {"anchor":"contact","align":"full","style":{"spacing":{"padding":{"top":"5rem","bottom":"5rem","left":"var:preset|spacing|40","right":"var:preset|spacing|40"}}},"backgroundColor":"dark-shade","layout":{"type":"constrained","contentSize":"1040px"}} -->
+<div class="wp-block-group alignfull has-dark-shade-background-color has-background" id="contact" style="padding-top:5rem;padding-right:var(--wp--preset--spacing--40);padding-bottom:5rem;padding-left:var(--wp--preset--spacing--40)"><!-- wp:columns {"verticalAlignment":"center","style":{"spacing":{"blockGap":{"left":"40px"}}}} -->
+<div class="wp-block-columns are-vertically-aligned-center"><!-- wp:column {"verticalAlignment":"center","width":"62%"} -->
+<div class="wp-block-column is-vertically-aligned-center" style="flex-basis:62%"><!-- wp:paragraph {"style":{"typography":{"textTransform":"uppercase","letterSpacing":"0.08em","fontWeight":"600","fontSize":"12px"}},"textColor":"primary-shade-one"} -->
+<p class="has-primary-shade-one-color has-text-color" style="font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase">Direct Engineering Support</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading {"textColor":"light-color","style":{"typography":{"fontSize":"38px","lineHeight":"1.2"}}} -->
+<h2 class="wp-block-heading has-light-color-color has-text-color" style="font-size:38px;line-height:1.2">Ready to Structure Your Operations?</h2>
+<!-- /wp:heading -->
+<!-- wp:paragraph {"textColor":"foreground-alt"} -->
+<p class="has-foreground-alt-color has-text-color">Reach Structellect Industries for beta migrations, hardware setup, multi-branch quotes, or technical assistance.</p>
+<!-- /wp:paragraph --></div>
+<!-- /wp:column -->
+
+<!-- wp:column {"verticalAlignment":"center","width":"38%","style":{"spacing":{"padding":{"top":"24px","bottom":"24px","left":"24px","right":"24px"}},"border":{"radius":"16px","width":"1px"}},"backgroundColor":"secondary-shade-1","borderColor":"secondary-shade-2"} -->
+<div class="wp-block-column is-vertically-aligned-center has-border-color has-secondary-shade-2-border-color has-secondary-shade-1-background-color has-background" style="border-width:1px;border-radius:16px;padding-top:24px;padding-right:24px;padding-bottom:24px;padding-left:24px;flex-basis:38%"><!-- wp:paragraph {"style":{"typography":{"fontWeight":"600"}},"textColor":"light-color"} -->
+<p class="has-light-color-color has-text-color" style="font-weight:600">Support Email<br><a href="mailto:support@structellect.co.ke">support@structellect.co.ke</a></p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph {"style":{"typography":{"fontWeight":"600"}},"textColor":"light-color"} -->
+<p class="has-light-color-color has-text-color" style="font-weight:600">Telephone / WhatsApp<br>0758919311 / 0143063767</p>
+<!-- /wp:paragraph -->
+<!-- wp:buttons {"style":{"spacing":{"margin":{"top":"16px"}}}} -->
+<div class="wp-block-buttons" style="margin-top:16px"><!-- wp:button {"backgroundColor":"primary","textColor":"light-color","style":{"border":{"radius":"80px"},"spacing":{"padding":{"top":"12px","bottom":"12px","left":"22px","right":"22px"}}},"fontSize":"small"} -->
+<div class="wp-block-button"><a class="wp-block-button__link has-light-color-color has-primary-background-color has-text-color has-background has-small-font-size has-custom-font-size wp-element-button" href="/my-purchases/" style="border-radius:80px;padding-top:12px;padding-right:22px;padding-bottom:12px;padding-left:22px">Open Customer Portal</a></div>
+<!-- /wp:button --></div>
+<!-- /wp:buttons --></div>
+<!-- /wp:column --></div>
+<!-- /wp:columns --></div>
+<!-- /wp:group --></div>
+<!-- /wp:group -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1001</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[home]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>0</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 2. SOLUTIONS DIRECTORY PAGE -->
+	<item>
+		<title><![CDATA[Solutions]]></title>
+		<link>https://smeazy.structellect.co.ke/solutions/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1002</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:paragraph {"align":"center","textColor":"foreground"} -->
+<p class="has-text-align-center has-foreground-color has-text-color">Explore offline-first software platforms engineered by Structellect Industries under SMEazy Digital Solutions.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:shortcode -->
+[smeazy_products_grid limit="12"]
+<!-- /wp:shortcode -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1002</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[solutions]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>1</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 3. SMEAZY POS DIGITAL PRODUCT (CPT: smeazy_product) -->
+	<item>
+		<title><![CDATA[SMEazy POS]]></title>
+		<link>https://smeazy.structellect.co.ke/products/smeazy-pos/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?post_type=smeazy_product&amp;p=1003</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:paragraph -->
+<p>SMEazy POS v4.0.0 is an offline-first hospitality and retail operations suite built on embedded SQLite, Rust, and Tauri 2. Run bars, kitchens, accommodation rooms, dynamic event venues, FEFO batch inventory, recipe costing, RFID member loyalty wallets, and executive insights with zero cloud dependency.</p>
+<!-- /wp:paragraph -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[Offline-first hospitality point-of-sale for bars, kitchens, accommodation, dynamic event venues, and multi-terminal properties.]]></excerpt:encoded>
+		<wp:post_id>1003</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[smeazy-pos]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>0</wp:menu_order>
+		<wp:post_type><![CDATA[smeazy_product]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+		<category domain="smeazy_industry" nicename="hospitality"><![CDATA[Hospitality]]></category>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_tagline]]></wp:meta_key>
+			<wp:meta_value><![CDATA[Offline-first hospitality POS for bars, kitchens, accommodation, dynamic event venues, and RFID member loyalty (v4.0.0).]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_price_kes]]></wp:meta_key>
+			<wp:meta_value><![CDATA[25000]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_price_usd]]></wp:meta_key>
+			<wp:meta_value><![CDATA[195]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_renewal_price_kes]]></wp:meta_key>
+			<wp:meta_value><![CDATA[15000]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_renewal_cycle_months]]></wp:meta_key>
+			<wp:meta_value><![CDATA[12]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_license_scope]]></wp:meta_key>
+			<wp:meta_value><![CDATA[1 Company · Unlimited Devices]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_key_prefix]]></wp:meta_key>
+			<wp:meta_value><![CDATA[SMZ]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_plan_code]]></wp:meta_key>
+			<wp:meta_value><![CDATA[SMEAZY_POS_STANDARD]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_public_downloads]]></wp:meta_key>
+			<wp:meta_value><![CDATA[0]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_features]]></wp:meta_key>
+			<wp:meta_value><![CDATA[100% offline-first embedded SQLite architecture with LAN multi-device pairing
+Floor plan, split & tab settlements, thermal receipts, refunds & Kitchen Display (KDS)
+FEFO batch tracking, recipe BOM CoG automation, two-stage prep & scoped stock takes
+Accommodation Room Board + Dynamic Event & Conference Venues with custom rates & units
+Members' Program MIFARE Classic 1K / NTAG 21x RFID points wallet
+Executive Insights 2x2 profitability matrix, Risk Radar & license-gated automatic updates]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_requirements]]></wp:meta_key>
+			<wp:meta_value><![CDATA[Windows 10/11 (64-bit) desktop host and optional Android 10+ terminals on local Wi-Fi.
+Internet is required once during New Company Registration to activate your License Number and once every 12 months for renewal (or via Offline Renewal Certificate).]]></wp:meta_value>
+		</wp:postmeta>
+		<wp:postmeta>
+			<wp:meta_key><![CDATA[_smeazy_faqs]]></wp:meta_key>
+			<wp:meta_value><![CDATA[Does SMEazy POS keep working without internet? | Yes. Once activated during company registration, SMEazy POS runs 100% offline across your local network.
+How many devices can connect under one license? | One License Number binds to one registered company and covers unlimited authorized Windows and Android devices.
+How do software updates work in v4.0.0? | Active license holders receive cryptographically signed one-click desktop updates directly from smeazy.structellect.co.ke with safe database checkpointing and automatic relaunch.]]></wp:meta_value>
+		</wp:postmeta>
+	</item>
+
+	<!-- 4. DOWNLOADS PAGE -->
+	<item>
+		<title><![CDATA[Downloads]]></title>
+		<link>https://smeazy.structellect.co.ke/downloads/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1004</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:shortcode -->
+[smeazy_downloads]
+<!-- /wp:shortcode -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1004</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[downloads]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>2</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 5. CHECKOUT PAGE -->
+	<item>
+		<title><![CDATA[Checkout]]></title>
+		<link>https://smeazy.structellect.co.ke/checkout/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1005</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:shortcode -->
+[smeazy_checkout]
+<!-- /wp:shortcode -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1005</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[checkout]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>3</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 6. MY PURCHASES PAGE -->
+	<item>
+		<title><![CDATA[My Purchases]]></title>
+		<link>https://smeazy.structellect.co.ke/my-purchases/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1006</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:shortcode -->
+[smeazy_my_purchases]
+<!-- /wp:shortcode -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1006</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[my-purchases]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>4</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 7. ACCOUNT / SIGN IN PAGE -->
+	<item>
+		<title><![CDATA[Account]]></title>
+		<link>https://smeazy.structellect.co.ke/account/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1007</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:shortcode -->
+[smeazy_account_auth]
+<!-- /wp:shortcode -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1007</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[account]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>5</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 8. TERMS OF USE & SOFTWARE LICENSE AGREEMENT (v2.0) -->
+	<item>
+		<title><![CDATA[Terms of Use & Software License Agreement]]></title>
+		<link>https://smeazy.structellect.co.ke/terms-of-use/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1008</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:paragraph {"textColor":"meta-color","fontSize":"small"} -->
+<p class="has-meta-color-color has-text-color has-small-font-size">Version 2.0 (v2.0-2026-12) &middot; Structellect Industries — SMEazy Digital Solutions</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">1. License Grant (Single Company, Unlimited Devices)</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Subject to verified payment, Structellect Industries grants the subscribing company a non-exclusive, non-transferable, renewable license to operate the licensed SMEazy software for ONE (1) registered company across unlimited authorized local LAN and remote user devices.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">2. Activation Date &amp; 12-Month Renewal Term</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>License validity commences on the Activation Date (or admin-locked activation date for beta migration accounts) and renews twelve (12) calendar months thereafter (leap years clamped from February 29 to February 28). Early renewals extend from the current Renewal Date by +12 calendar months; late renewals grant a full 12 calendar months from verification.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">3. 48-Hour Grace Countdown &amp; Operational Pause</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Upon reaching the Renewal Date without renewal, SMEazy software enters a 48-hour grace period displaying a live countdown banner. After 48 hours, operational functions pause automatically until renewed online at https://smeazy.structellect.co.ke or via an Offline Renewal Certificate (SMZCERT1).</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">4. Independent Client Infrastructure &amp; Offline Privacy</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>SMEazy POS operates offline-first on client-owned devices and local databases. Structellect Industries never uploads sales, inventory, recipe, or customer PII to the licensing server — only an anonymized one-way cryptographic company identifier and license metadata.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">5. Hardware, Peripherals &amp; Improper Use Boundaries</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Clients are responsible for maintaining compliant operating systems, thermal printers, RFID/NFC hardware, power protection, and local database backups. Tampering with system clocks, attempting to bind one License Number across multiple companies, or reverse-engineering signed license certificates constitutes a material breach and may result in license suspension.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">6. Support &amp; Contact</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Official licensing and technical support is provided via <a href="mailto:support@structellect.co.ke">support@structellect.co.ke</a> and 0758919311 / 0143063767.</p>
+<!-- /wp:paragraph -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1008</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[terms-of-use]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>6</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 9. PRIVACY POLICY (Kenya Data Protection Act, 2019 Aligned) -->
+	<item>
+		<title><![CDATA[Privacy Policy]]></title>
+		<link>https://smeazy.structellect.co.ke/privacy-policy/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?page_id=1009</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:paragraph {"textColor":"meta-color","fontSize":"small"} -->
+<p class="has-meta-color-color has-text-color has-small-font-size">Effective December 2026 &middot; Aligned with the Kenya Data Protection Act, 2019 &middot; Structellect Industries</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">1. Data Minimization &amp; Offline-First Principle</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Structellect Industries processes strictly the minimum account and billing data required to issue, verify, and renew your SMEazy software licenses: buyer name, email address, phone number (optional), payment references, clickwrap acceptance timestamp/IP, and an irreversible cryptographic hash (company_hash) generated locally on your device.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">2. Operational Data Remains Strictly Yours</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>SMEazy POS never transmits your venue's sales receipts, customer lists, recipes, stock counts, or staff PINs to smeazy.structellect.co.ke. All operational records remain inside your local SQLite database and any optional self-managed Supabase instance you configure.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">3. Security &amp; Encrypted Disaster Recovery</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>Stored license credentials and signing keys are encrypted at rest with AES-256-GCM. Off-server disaster-recovery backups mirror strictly hashed/encrypted license metadata over HMAC-SHA256 authenticated HTTPS channels.</p>
+<!-- /wp:paragraph -->
+
+<!-- wp:heading {"level":3} -->
+<h3 class="wp-block-heading">4. Your Rights Under the Kenya Data Protection Act, 2019</h3>
+<!-- /wp:heading -->
+<!-- wp:paragraph -->
+<p>You may request access to, correction of, or deletion of your portal account records (subject to statutory tax and audit retention duties) by emailing <a href="mailto:support@structellect.co.ke">support@structellect.co.ke</a>.</p>
+<!-- /wp:paragraph -->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1009</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[privacy-policy]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>7</wp:menu_order>
+		<wp:post_type><![CDATA[page]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+
+	<!-- 10. NATIVE FSE PRIMARY NAVIGATION MENU (wp_navigation — 100% Editable in Appearance -> Editor -> Navigation) -->
+	<item>
+		<title><![CDATA[Primary Navigation]]></title>
+		<link>https://smeazy.structellect.co.ke/primary-navigation/</link>
+		<pubDate>Mon, 21 Dec 2026 12:00:00 +0000</pubDate>
+		<dc:creator><![CDATA[structellect]]></dc:creator>
+		<guid isPermaLink="false">https://smeazy.structellect.co.ke/?post_type=wp_navigation&amp;p=1010</guid>
+		<description></description>
+		<content:encoded><![CDATA[<!-- wp:navigation-link {"label":"Solutions","url":"/#solutions","kind":"custom","isTopLevelLink":true} /-->
+<!-- wp:navigation-link {"label":"How It Works","url":"/#how-it-works","kind":"custom","isTopLevelLink":true} /-->
+<!-- wp:navigation-link {"label":"Pricing","url":"/#pricing","kind":"custom","isTopLevelLink":true} /-->
+<!-- wp:navigation-link {"label":"Downloads","url":"/downloads/","kind":"custom","isTopLevelLink":true} /-->
+<!-- wp:navigation-link {"label":"My Purchases","url":"/my-purchases/","kind":"custom","isTopLevelLink":true} /-->
+<!-- wp:navigation-link {"label":"Account","url":"/account/","kind":"custom","isTopLevelLink":true} /-->]]></content:encoded>
+		<excerpt:encoded><![CDATA[]]></excerpt:encoded>
+		<wp:post_id>1010</wp:post_id>
+		<wp:post_date><![CDATA[2026-12-21 12:00:00]]></wp:post_date>
+		<wp:post_date_gmt><![CDATA[2026-12-21 12:00:00]]></wp:post_date_gmt>
+		<wp:comment_status><![CDATA[closed]]></wp:comment_status>
+		<wp:ping_status><![CDATA[closed]]></wp:ping_status>
+		<wp:post_name><![CDATA[primary-navigation]]></wp:post_name>
+		<wp:status><![CDATA[publish]]></wp:status>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>0</wp:menu_order>
+		<wp:post_type><![CDATA[wp_navigation]]></wp:post_type>
+		<wp:post_password><![CDATA[]]></wp:post_password>
+		<wp:is_sticky>0</wp:is_sticky>
+	</item>
+</channel>
+</rss>

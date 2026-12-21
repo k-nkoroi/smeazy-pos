@@ -69,14 +69,36 @@ impl IamService {
         roles
     }
 
-    pub async fn register(&self, req: RegisterRequest) -> Result<AuthResponse, ApiError> {
+    /// Validate registration fields and email/username uniqueness BEFORE invoking external license activation.
+    pub async fn validate_register_preconditions(&self, req: &RegisterRequest) -> Result<(), ApiError> {
         if req.username.trim().len() < 3 { return Err(ApiError::bad_request("Username must be at least 3 characters")); }
         if req.password.len() < 8 { return Err(ApiError::bad_request("Password must be at least 8 characters")); }
         if req.business_name.trim().is_empty() { return Err(ApiError::bad_request("Business name is required")); }
+        if req.email.trim().is_empty() || !req.email.contains('@') {
+            return Err(ApiError::bad_request("A valid email address is required"));
+        }
 
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email=?)")
             .bind(&req.email).fetch_one(&self.db).await.map_err(ApiError::from)?;
         if exists { return Err(ApiError::conflict("Email already registered")); }
+
+        let uname_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username=?)")
+            .bind(req.username.trim()).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        if uname_exists { return Err(ApiError::conflict("Username already taken")); }
+
+        Ok(())
+    }
+
+    pub async fn register(&self, req: RegisterRequest) -> Result<AuthResponse, ApiError> {
+        self.register_with_license(req, None).await
+    }
+
+    pub async fn register_with_license(
+        &self,
+        req: RegisterRequest,
+        license: Option<ActivatedLicenseInput>,
+    ) -> Result<AuthResponse, ApiError> {
+        self.validate_register_preconditions(&req).await?;
 
         let password_hash = Self::hash_password(&req.password)?;
         let user_id   = Uuid::new_v4().to_string();
@@ -84,25 +106,64 @@ impl IamService {
         let biz_id    = Uuid::new_v4().to_string();
         let slug = format!("{}-{}", req.username.to_lowercase().replace(' ', "-"), &user_id[..8]);
 
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
         sqlx::query("INSERT INTO users (id,username,email,password_hash,sys_admin,business_staff) VALUES (?,?,?,?,0,1)")
-            .bind(&user_id).bind(&req.username).bind(&req.email).bind(&password_hash)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(&user_id).bind(req.username.trim()).bind(req.email.trim()).bind(&password_hash)
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
         sqlx::query("INSERT INTO tenants (id,slug,name,plan_tier,is_active) VALUES (?,?,?,'free',1)")
             .bind(&tenant_id).bind(&slug).bind(format!("{} Workspace", req.business_name))
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
         sqlx::query("INSERT INTO user_roles (id,user_id,tenant_id,role_type,scope) VALUES (?,?,?,'entrepreneur','{}')")
             .bind(Uuid::new_v4().to_string()).bind(&user_id).bind(&tenant_id)
-            .execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("INSERT INTO businesses (id,tenant_id,primary_user_id,name,registration_no,industry_package,is_archived,logo_url) VALUES (?,?,?,?,?,'hospitality',0,?)")
-            .bind(&biz_id).bind(&tenant_id).bind(&user_id).bind(&req.business_name)
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+        sqlx::query(
+            "INSERT INTO businesses (id,tenant_id,primary_user_id,name,registration_no,industry_package,is_archived,logo_url,license_number_masked,license_status,license_activation_date,license_renewal_date)
+             VALUES (?,?,?,?,?,'hospitality',0,?,?,?,?,?)"
+        )
+            .bind(&biz_id).bind(&tenant_id).bind(&user_id).bind(req.business_name.trim())
             .bind(&req.registration_no).bind(&req.logo_url)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(license.as_ref().map(|l| l.license_number_masked.as_str()))
+            .bind(license.as_ref().map(|l| l.status.as_str()))
+            .bind(license.as_ref().map(|l| l.activation_date.as_str()))
+            .bind(license.as_ref().map(|l| l.renewal_date.as_str()))
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+
+        if let Some(ref lic) = license {
+            sqlx::query(
+                "INSERT INTO company_licenses (
+                    company_id, license_id, license_number_masked, license_number_stored,
+                    anon_company_id, company_hash, plan_code, activation_date, renewal_date,
+                    grace_deadline_at, grace_hours, status, cert_version, signed_certificate,
+                    last_seen_utc, last_verified_at, updated_at
+                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))"
+            )
+            .bind(&biz_id)
+            .bind(&lic.license_id)
+            .bind(&lic.license_number_masked)
+            .bind(&lic.license_number_stored)
+            .bind(&lic.anon_company_id)
+            .bind(&lic.company_hash)
+            .bind(&lic.plan_code)
+            .bind(&lic.activation_date)
+            .bind(&lic.renewal_date)
+            .bind(&lic.grace_deadline_at)
+            .bind(lic.grace_hours)
+            .bind(&lic.status)
+            .bind(lic.cert_version)
+            .bind(&lic.signed_certificate)
+            .bind(&lic.last_seen_utc)
+            .bind(&lic.last_verified_at)
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+        }
 
         // Seed default business settings (Kenya standard VAT, prices inclusive).
         for (k, v) in [("vat_rate", "16"), ("vat_inclusive", "true"), ("daraja_enabled", "false")] {
             let _ = sqlx::query("INSERT OR IGNORE INTO business_settings (business_id,key,value) VALUES (?,?,?)")
-                .bind(&biz_id).bind(k).bind(v).execute(&self.db).await;
+                .bind(&biz_id).bind(k).bind(v).execute(&mut *tx).await;
         }
+
+        tx.commit().await.map_err(ApiError::from)?;
         self.seed_default_receipt_templates(&biz_id).await;
 
         let token = self.issue_jwt(&user_id, &tenant_id, Some(&biz_id), "entrepreneur")?;

@@ -112,7 +112,17 @@ api.interceptors.response.use(r => r, async err => {
     await new Promise(r => setTimeout(r, 700))
     return api.request(cfg)
   }
-  if (err.response?.status === 401) { useAuthStore.getState().logout(); window.location.href = '/login' }
+  if (err.response?.status === 401) {
+    useAuthStore.getState().logout()
+    if (import.meta.env.VITE_DEMO_MODE === 'true') {
+      window.location.hash = '#/login'
+    } else {
+      window.location.href = '/login'
+    }
+  }
+  if (err.response?.status === 402 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('smeazy:license-disconnected', { detail: err.response.data }))
+  }
   return Promise.reject(err)
 })
 
@@ -147,6 +157,7 @@ export async function probeServer(address: string, timeoutMs = 5000): Promise<{ 
 export const authApi = {
   register:        (d: any) => api.post('/auth/register', d),
   login:           (d: any) => api.post('/auth/login', d),
+  logout:          ()       => api.post('/auth/logout'),
   pinLogin:        (d: any) => api.post('/auth/pin-login', d),
   verifyPin:       (d: any) => api.post('/auth/verify-pin', d),
   listRegisters:   ()       => api.get('/registers'),
@@ -259,17 +270,54 @@ export const accommodationApi = {
   setOccupied: (itemId: string, notes?: string) => api.put(`/accommodation/rooms/${itemId}/occupied`, { notes }),
 }
 
+export const venuesApi = {
+  list:      (params?: { status?: string; include_inactive?: boolean }) => api.get('/venues', { params }),
+  create:    (d: {
+    name: string
+    code?: string
+    description?: string
+    capacity_pax?: number
+    pricing_unit?: 'HOURLY' | 'HALF_DAY' | 'FULL_DAY' | 'PER_EVENT' | string
+    rate_kes: number
+    deposit_pct?: number
+    amenities?: string[]
+    status?: 'READY' | 'BOOKED' | 'READYING' | 'MAINTENANCE' | string
+    image_url?: string
+    sort_order?: number
+    notes?: string
+  }) => api.post('/venues', d),
+  update:    (id: string, d: {
+    name?: string
+    code?: string
+    description?: string
+    capacity_pax?: number
+    pricing_unit?: string
+    rate_kes?: number
+    deposit_pct?: number
+    amenities?: string[]
+    image_url?: string
+    is_active?: boolean
+    sort_order?: number
+    notes?: string
+  }) => api.put(`/venues/${id}`, d),
+  setStatus: (id: string, status: 'READY' | 'BOOKED' | 'READYING' | 'MAINTENANCE' | string, notes?: string) =>
+    api.patch(`/venues/${id}/status`, { status, notes }),
+  remove:    (id: string) => api.delete(`/venues/${id}`),
+}
+
 export const bookingsApi = {
-  list:           (params?: { month?: string; start_date?: string; end_date?: string; booking_type?: string; status?: string; include_cancelled?: boolean }) =>
+  list:           (params?: { month?: string; start_date?: string; end_date?: string; booking_type?: string; venue_id?: string; status?: string; include_cancelled?: boolean }) =>
     api.get('/bookings', { params }),
   unreadCount:    () => api.get('/bookings/unread-count'),
-  availability:   (params: { booking_type: 'room' | 'conference_hall'; item_id?: string; month?: string }) =>
+  availability:   (params: { booking_type: 'room' | 'venue' | 'conference_hall'; item_id?: string; venue_id?: string; month?: string }) =>
     api.get('/bookings/availability', { params }),
   create:         (d: {
-    booking_type: 'room' | 'conference_hall'
+    booking_type: 'room' | 'venue' | 'conference_hall'
     item_id?: string
+    venue_id?: string
     booking_date: string
     nights?: number
+    rate_override_kes?: number
     customer_name: string
     customer_phone?: string
     customer_email?: string
@@ -357,4 +405,11 @@ export const syncApi = {
   full:      () => api.post('/sync/full', {}, { timeout: 180000 }),
   bootstrap: (d: { supabase_url: string; supabase_key: string; auto_sync?: boolean }) =>
     api.post('/sync/bootstrap', d, { timeout: 180000 }),
+}
+
+export const licenseApi = {
+  status:           () => api.get('/license/status'),
+  refresh:          () => api.post('/license/refresh', {}),
+  applyToken:       (token: string) => api.post('/license/apply-token', { token }),
+  activateExisting: (license_key: string) => api.post('/license/activate-existing', { license_key }),
 }

@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub mod middleware;
 pub mod audit;
+pub mod licensing;
 pub mod test_support;
 
 /// Round a money value to 2 decimal places at calculation boundaries.

@@ -1,0 +1,20 @@
+# Secrets & Production Config
+.env
+.env.*
+wp-config.php
+*.pem
+*.key
+*.secret
+
+# Backups & runtime artifacts
+backups/
+*.sql.gz
+*.json.enc
+*.log
+tmp/
+
+# Package managers
+node_modules/
+vendor/
+.wrangler/
+dist/

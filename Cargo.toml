@@ -19,7 +19,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "3.3.4"
+version = "4.0.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -43,12 +43,16 @@ uuid         = { version = "1.6.1", features = ["v4", "serde"] }
 chrono       = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1.33", features = ["serde-with-str"] }
 
-# Auth
-jsonwebtoken = "9.2"
-argon2       = "0.5.3"
-rand         = "0.8"
-hex          = "0.4"
-ring         = { version = "0.17" }
+# Auth & Licensing Crypto
+jsonwebtoken  = "9.2"
+argon2        = "0.5.3"
+rand          = "0.8"
+hex           = "0.4"
+ring          = { version = "0.17" }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast"] }
+base64        = "0.22"
+sha2          = "0.10"
+hmac          = "0.12"
 
 # CSV processing
 csv          = "1.3"
