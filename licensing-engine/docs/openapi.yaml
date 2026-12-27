@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SMEazy Digital Solutions — WordPress Licensing, Catalog & Off-Server Backup API
-  version: 1.1.0
+  version: 1.2.1
   contact:
     name: Structellect Industries — SMEazy Digital Solutions
     email: support@structellect.co.ke
@@ -35,12 +35,13 @@ paths:
               properties:
                 product_id: { type: integer }
                 product_slug: { type: string, example: smeazy-pos }
+                cycle_code: { type: string, enum: [monthly, semiannual, annual, lifetime], default: annual }
                 order_type: { type: string, enum: [NEW_LICENSE, RENEWAL] }
                 target_license_id: { type: string, nullable: true }
                 agreement_version: { type: string, example: v2.0-2026-12 }
                 content_sha256: { type: string }
                 accepted: { type: boolean }
-                payment_provider: { type: string, enum: [PESAPAL, MPESA, MANUAL_ADMIN] }
+                payment_provider: { type: string, enum: [PAYSTACK, PESAPAL, MPESA, MANUAL_ADMIN] }
                 phone: { type: string, example: "254712345678" }
       responses:
         '201': { description: Order created with gateway redirect, STK poll info, or manual instructions }
@@ -59,6 +60,13 @@ paths:
       responses:
         '200':
           description: Order status (`PENDING`, `VERIFIED`, `FAILED`) and `redirect_url`
+
+  /wp-json/smeazy-licensing/v1/webhooks/paystack:
+    post:
+      summary: Paystack Sandbox/Live webhook (verified via constant-time HMAC-SHA512 X-Paystack-Signature + server-side transaction/verify)
+      responses:
+        '200': { description: Event accepted or processed }
+        '401': { description: Invalid or missing X-Paystack-Signature }
 
   /wp-json/smeazy-licensing/v1/webhooks/pesapal:
     post:
@@ -129,9 +137,9 @@ paths:
     post:
       summary: Public POS activation endpoint binding License Number strictly to 1 anonymized company_hash
       description: >
-        Binds UNUSED keys (`activated_at = UTC_NOW`, `renewal_at = +12 calendar months`),
+        Binds UNUSED keys (`activated_at = UTC_NOW`, `renewal_at = +1/+6/+12 calendar months` or `NULL` for `lifetime`),
         preserves admin-locked backdated dates (`activation_date_locked = 1`) verbatim without overwriting,
-        returns idempotent refreshed cert for same `company_hash`, and rejects a second company with `409 Conflict`.
+        returns idempotent refreshed cert (`cycle_code`, `is_lifetime`) for same `company_hash`, and rejects a second company with `409 Conflict`.
       requestBody:
         required: true
         content:
@@ -142,7 +150,7 @@ paths:
               properties:
                 license_key: { type: string, example: SMZ-7K4M-9P2W-8X3Q-V5TN }
                 company_hash: { type: string, minLength: 32, maxLength: 64 }
-                app_version: { type: string, example: "4.0.0" }
+                app_version: { type: string, example: "4.1.0" }
       responses:
         '200': { description: Signed SMZCERT1 certificate and lifecycle metadata }
         '403': { description: License suspended }
@@ -179,7 +187,7 @@ paths:
               properties:
                 certificate: { type: string, description: Signed SMZCERT1 certificate }
                 product_slug: { type: string, example: smeazy-pos }
-                current_version: { type: string, example: "4.0.0" }
+                current_version: { type: string, example: "4.1.0" }
                 target: { type: string, example: windows }
                 arch: { type: string, example: x86_64 }
       responses:
@@ -230,6 +238,12 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: Order verified and license minted/renewed }
+
+  /wp-json/smeazy-catalog/v1/products:
+    get:
+      summary: Public digital product catalog (strictly filters out products with 0 enabled licensing cycles; computes live UTC-aware discount offers)
+      responses:
+        '200': { description: Array of publishable products with enabled cycles and active effective pricing }
 
   /wp-json/smeazy-catalog/v1/admin/upload-chunk:
     post:

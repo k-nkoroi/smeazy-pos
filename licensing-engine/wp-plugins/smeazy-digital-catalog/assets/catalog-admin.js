@@ -16,6 +16,118 @@
     });
   }
 
+  // 0. Multi-Cycle Licensing Matrix & Discount Offer Live Preview + Quick-Fill Dates
+  var cyclesMatrix = document.getElementById('smz-cycles-matrix');
+  if (cyclesMatrix) {
+    function pad2(n) { return n < 10 ? '0' + n : String(n); }
+    function toLocalInputVal(d) {
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+    function updateCardPreview(card) {
+      var toggle = card.querySelector('.smz-cyc-offer-toggle');
+      var panel = card.querySelector('.smz-cyc-offer-panel');
+      var preview = card.querySelector('.smz-cyc-preview');
+      if (panel && toggle) {
+        panel.style.display = toggle.checked ? '' : 'none';
+      }
+      if (!preview || !toggle || !toggle.checked) return;
+
+      var reg = parseFloat((card.querySelector('.smz-cyc-regular') || {}).value || '0');
+      var type = (card.querySelector('.smz-cyc-offer-type') || {}).value || 'percentage';
+      var val = parseFloat((card.querySelector('.smz-cyc-offer-value') || {}).value || '0');
+      var fromStr = (card.querySelector('.smz-cyc-valid-from') || {}).value || '';
+      var untilStr = (card.querySelector('.smz-cyc-valid-until') || {}).value || '';
+
+      if (isNaN(reg) || reg < 0) {
+        preview.style.background = '#fef2f2';
+        preview.style.borderColor = '#fca5a5';
+        preview.textContent = 'Invalid Regular Price: must be >= 0 KES.';
+        return;
+      }
+      if (!untilStr) {
+        preview.style.background = '#fffbeb';
+        preview.style.borderColor = '#fcd34d';
+        preview.textContent = 'Valid Until date/time is required when Discount Offer is enabled (use the quick-fill buttons above).';
+        return;
+      }
+      if (fromStr && untilStr <= fromStr) {
+        preview.style.background = '#fef2f2';
+        preview.style.borderColor = '#fca5a5';
+        preview.textContent = 'Invalid window: Valid Until must be later than Valid From.';
+        return;
+      }
+
+      var finalPrice = reg;
+      var saved = 0;
+      if (type === 'percentage') {
+        if (isNaN(val) || val < 0 || val > 100) {
+          preview.style.background = '#fef2f2';
+          preview.style.borderColor = '#fca5a5';
+          preview.textContent = 'Percentage discount must be between 0% and 100%.';
+          return;
+        }
+        saved = Math.round(reg * (val / 100) * 100) / 100;
+        finalPrice = Math.max(0, Math.round((reg - saved) * 100) / 100);
+      } else if (type === 'fixed_kes') {
+        if (isNaN(val) || val < 0 || val > reg) {
+          preview.style.background = '#fef2f2';
+          preview.style.borderColor = '#fca5a5';
+          preview.textContent = 'Fixed KES discount cannot be negative or exceed Regular Price (KES ' + reg + ').';
+          return;
+        }
+        saved = val;
+        finalPrice = Math.max(0, Math.round((reg - saved) * 100) / 100);
+      } else if (type === 'sale_price') {
+        if (isNaN(val) || val < 0 || val > reg) {
+          preview.style.background = '#fef2f2';
+          preview.style.borderColor = '#fca5a5';
+          preview.textContent = 'Sale Price must be between KES 0 and Regular Price (KES ' + reg + ').';
+          return;
+        }
+        finalPrice = val;
+        saved = Math.round((reg - finalPrice) * 100) / 100;
+      }
+
+      var pct = reg > 0 ? Math.round((saved / reg) * 1000) / 10 : 0;
+      var untilDt = new Date(untilStr);
+      var expired = !isNaN(untilDt.getTime()) && Date.now() > untilDt.getTime();
+      if (expired) {
+        preview.style.background = '#fffbeb';
+        preview.style.borderColor = '#fcd34d';
+        preview.textContent = 'Offer Expired — Reverts automatically to Regular Price: KES ' + Math.round(reg).toLocaleString();
+      } else {
+        preview.style.background = '#ecfdf5';
+        preview.style.borderColor = '#6ee7b7';
+        preview.textContent = 'Final Price: KES ' + Math.round(finalPrice).toLocaleString() + ' · Saves KES ' + Math.round(saved).toLocaleString() + ' (' + pct + '%) until ' + untilStr.replace('T', ' ');
+      }
+    }
+
+    cyclesMatrix.querySelectorAll('.smz-cycle-admin-card').forEach(function (card) {
+      updateCardPreview(card);
+    });
+
+    cyclesMatrix.addEventListener('input', function (ev) {
+      var card = ev.target.closest('.smz-cycle-admin-card');
+      if (card) updateCardPreview(card);
+    });
+    cyclesMatrix.addEventListener('change', function (ev) {
+      var card = ev.target.closest('.smz-cycle-admin-card');
+      if (card) updateCardPreview(card);
+    });
+    cyclesMatrix.addEventListener('click', function (ev) {
+      var btn = ev.target.closest('.smz-quick-days');
+      if (!btn) return;
+      var card = btn.closest('.smz-cycle-admin-card');
+      var days = parseInt(btn.getAttribute('data-days') || '7', 10);
+      var untilInput = card && card.querySelector('.smz-cyc-valid-until');
+      if (!untilInput) return;
+      var d = new Date(Date.now() + days * 86400 * 1000);
+      d.setHours(23, 59, 0, 0);
+      untilInput.value = toLocalInputVal(d);
+      updateCardPreview(card);
+    });
+  }
+
   // 1. Static Demo ZIP upload / remove
   var demoBtn = document.getElementById('smeazy-upload-demo-btn');
   var demoInput = document.getElementById('smeazy-demo-zip-input');

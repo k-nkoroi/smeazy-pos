@@ -71,15 +71,102 @@ function addDaysIso(iso: string, delta: number): string {
 }
 
 function recalcOrder(order: any) {
-  const sub = (order.items ?? []).reduce(
-    (sum: number, i: any) => sum + Math.max(0, Number(i.quantity || 0) * Number(i.unit_price || 0) - Number(i.discount || 0)),
-    0,
-  )
+  // Ghost-discount fix: recompute subtotal authoritatively from items & clamp discounts cleanly
+  const sub = (order.items ?? []).reduce((sum: number, i: any) => {
+    const lineGross = Math.max(0, Number(i.quantity || 0) * Number(i.unit_price || 0))
+    const clampedDisc = Math.min(Math.max(0, Number(i.discount || 0)), lineGross)
+    i.discount = Math.round(clampedDisc * 100) / 100
+    return sum + (lineGross - i.discount)
+  }, 0)
   order.subtotal = Math.round(sub * 100) / 100
-  order.total_amount = Math.max(0, Math.round((order.subtotal - Number(order.discount || 0)) * 100) / 100)
+  order.discount = Math.min(Math.max(0, Number(order.discount || 0)), order.subtotal)
+  order.total_amount = Math.max(0, Math.round((order.subtotal - order.discount) * 100) / 100)
   order.paid_amount = (order.payments ?? []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0)
   order.balance_due = Math.max(0, Math.round((order.total_amount - order.paid_amount) * 100) / 100)
   order.tax_amount = Math.round((order.total_amount - order.total_amount / 1.16) * 100) / 100
+}
+
+function ensureDemoStaffShifts(state: DemoState) {
+  if (!Array.isArray(state.staffRfidTags)) {
+    state.staffRfidTags = [
+      {
+        id: 'stag_demo_1',
+        user_id: 'usr_cashier',
+        staff_name: 'Brian Ochieng',
+        username: 'brian_cashier',
+        role_type: 'cashier',
+        department: 'Sales & Inventory',
+        card_uid: '665A893B',
+        chip_type: 'MIFARE_CLASSIC_1K',
+        has_block4_token: true,
+        label: 'Counter Badge #1',
+        status: 'ACTIVE',
+        provisioned_at: nowSql(),
+        revoked_at: null,
+        last_tapped_at: nowSql(),
+        on_shift: true,
+      },
+      {
+        id: 'stag_demo_2',
+        user_id: 'usr_waiter',
+        staff_name: 'Grace Wanjiku',
+        username: 'grace_waiter',
+        role_type: 'operational_staff',
+        department: 'Front of House',
+        card_uid: '449B21C8',
+        chip_type: 'MIFARE_CLASSIC_1K',
+        has_block4_token: true,
+        label: 'Floor Badge #2',
+        status: 'ACTIVE',
+        provisioned_at: nowSql(),
+        revoked_at: null,
+        last_tapped_at: nowSql(),
+        on_shift: false,
+      },
+    ]
+  }
+  if (!Array.isArray(state.staffShifts)) {
+    const now = Date.now()
+    const twoHrsAgo = new Date(now - 2 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const yestIn = new Date(now - 26 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const yestOut = new Date(now - 18 * 3600_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    state.staffShifts = [
+      {
+        id: 'shf_demo_open',
+        business_id: state.business.id,
+        user_id: 'usr_cashier',
+        staff_name: 'Brian Ochieng',
+        role_type: 'cashier',
+        department: 'Sales & Inventory',
+        rfid_tag_id: 'stag_demo_1',
+        rfid_uid: '665A893B',
+        clock_in_at: twoHrsAgo,
+        clock_out_at: null,
+        duration_minutes: null,
+        clock_in_method: 'rfid',
+        clock_out_method: null,
+        status: 'open',
+        notes: null,
+      },
+      {
+        id: 'shf_demo_closed',
+        business_id: state.business.id,
+        user_id: 'usr_waiter',
+        staff_name: 'Grace Wanjiku',
+        role_type: 'operational_staff',
+        department: 'Front of House',
+        rfid_tag_id: 'stag_demo_2',
+        rfid_uid: '449B21C8',
+        clock_in_at: yestIn,
+        clock_out_at: yestOut,
+        duration_minutes: 480,
+        clock_in_method: 'rfid',
+        clock_out_method: 'rfid',
+        status: 'closed',
+        notes: null,
+      },
+    ]
+  }
 }
 
 function formatOrderSummaryRow(o: any) {
@@ -269,11 +356,17 @@ function buildRemoteExecSnapshot(state: DemoState): RemoteExecSnapshot {
     table_service_requests: state.serviceRequests,
   }
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     syncedAt: new Date().toISOString(),
     supabaseUrl: 'https://demo.smeazy.local',
     business: state.business,
     tables: tablesMap,
+    secretStatus: {
+      daraja_configured: false,
+      risiti_configured: false,
+      members_configured: Boolean(state.membersProgram?.config?.enabled),
+      supabase_sync_configured: true,
+    },
     rowCounts: {},
     totalRows: state.orders.length + allItems.length,
   }
@@ -318,7 +411,7 @@ function handleMembersProxy(state: DemoState, reqBody: any): { status: number; b
   const body = reqBody.body || {}
   const mp = state.membersProgram
   const topupReqs = ensureDemoTopupRequests(mp)
-  const idx = url.indexOf('/v1/')
+  const idx = url.lastIndexOf('/v1/')
   const sub = idx >= 0 ? url.slice(idx) : url
   const [subPath, qs] = sub.split('?')
   const sp = new URLSearchParams(qs || '')
@@ -640,6 +733,22 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
   }
   const body = parseBody(config.data)
 
+  // ── LAN SERVER DISCOVERY ────────────────────────────────────────────────────
+  if (path === '/discovery') {
+    return okResponse(config, {
+      app: 'SMEazy POS',
+      version: '4.1.0',
+      port: '8000',
+      addresses: ['192.168.1.42'],
+      business: {
+        id: state.business.id,
+        name: state.business.name,
+        industry_package: state.business.industry_package || 'hospitality',
+        logo_url: state.business.logo_url ?? null,
+      },
+    })
+  }
+
   // ── AUTH & STAFF & BUSINESS ─────────────────────────────────────────────────
   if (path === '/auth/login' && method === 'POST') {
     const email = String(body.email || '').toLowerCase()
@@ -764,7 +873,11 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
 
   if (path === '/settings/receipt-templates') {
     if (method === 'POST') {
-      const t = { id: demoId('tpl'), ...body }
+      const t = {
+        id: demoId('tpl'),
+        logo_width_px: Math.min(240, Math.max(24, Number(body.logo_width_px) || (body.template_type === 'order_note' ? 40 : 64))),
+        ...body,
+      }
       state.receiptTemplates.push(t)
       saveDemoState(state)
       return okResponse(config, wrap(t), 201)
@@ -780,8 +893,171 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
       return okResponse(config, wrap({ deleted: true }))
     }
     const t = state.receiptTemplates.find((x) => x.id === m![1])
-    if (t && method === 'PUT') { Object.assign(t, body); saveDemoState(state) }
+    if (t && method === 'PUT') {
+      if (body.logo_width_px !== undefined) {
+        body.logo_width_px = Math.min(240, Math.max(24, Number(body.logo_width_px) || 64))
+      }
+      Object.assign(t, body)
+      appendDemoAudit(state, 'receipt_template.update', 'receipt_template', t.id, `Updated template "${t.name}" (logo ${t.logo_width_px ?? 64}px)`)
+      saveDemoState(state)
+    }
     return okResponse(config, wrap(t))
+  }
+
+  // ── STAFF RFID BADGES & SHIFT ATTENDANCE DEMO SIMULATION ──────────────────
+  if (path.startsWith('/staff/') && path.includes('/rfid')) {
+    ensureDemoStaffShifts(state)
+    if (path === '/staff/rfid/tags' && method === 'GET') {
+      const openIds = new Set(state.staffShifts!.filter((s) => s.status === 'open').map((s) => s.user_id))
+      return okResponse(config, wrap(state.staffRfidTags!.map((t) => ({ ...t, on_shift: openIds.has(t.user_id) }))))
+    }
+    let rm = path.match(/^\/staff\/([^/]+)\/rfid\/prepare$/)
+    if (rm && method === 'POST') {
+      const member = state.staff.find((s) => s.id === rm![1] || s.user_id === rm![1])
+      const uid = String(body.card_uid || '').replace(/[\s:-]/g, '').toUpperCase()
+      return okResponse(config, wrap({
+        staff_user_id: rm[1],
+        staff_name: member?.display_name || member?.full_name || 'Staff',
+        card_uid: uid,
+        chip_type: body.chip_type || 'MIFARE_CLASSIC_1K',
+        token_hex: 'A1B2C3D4E5F60718293A4B5C6D7E8F90',
+      }))
+    }
+    rm = path.match(/^\/staff\/([^/]+)\/rfid\/bind$/)
+    if (rm && method === 'POST') {
+      const member = state.staff.find((s) => s.id === rm![1] || s.user_id === rm![1])
+      const uid = String(body.card_uid || '').replace(/[\s:-]/g, '').toUpperCase()
+      for (const t of state.staffRfidTags!) {
+        if (t.user_id === rm[1] && t.status === 'ACTIVE') { t.status = 'REVOKED'; t.revoked_at = nowSql() }
+      }
+      const created = {
+        id: demoId('stag'),
+        user_id: rm[1],
+        staff_name: member?.display_name || member?.full_name || 'Staff',
+        username: member?.username || 'staff',
+        role_type: member?.role || 'operational_staff',
+        department: member?.department || null,
+        card_uid: uid,
+        chip_type: body.chip_type || 'MIFARE_CLASSIC_1K',
+        has_block4_token: Boolean(body.token_hex),
+        label: body.label || 'Staff Badge',
+        status: 'ACTIVE',
+        provisioned_at: nowSql(),
+        revoked_at: null,
+        last_tapped_at: null,
+        on_shift: false,
+      }
+      state.staffRfidTags!.unshift(created)
+      appendDemoAudit(state, 'staff.rfid_provision', 'staff_rfid_tag', created.id, `Provisioned RFID badge ${uid} for ${created.staff_name}`)
+      saveDemoState(state)
+      return okResponse(config, wrap(created), 201)
+    }
+    rm = path.match(/^\/staff\/rfid\/tags\/([^/]+)\/revoke$/)
+    if (rm && method === 'POST') {
+      const t = state.staffRfidTags!.find((x) => x.id === rm![1])
+      if (t) { t.status = 'REVOKED'; t.revoked_at = nowSql(); saveDemoState(state) }
+      return okResponse(config, wrap({ revoked: true, id: rm[1] }))
+    }
+  }
+
+  if (path.startsWith('/shifts') || path === '/auth/rfid-shift-tap') {
+    ensureDemoStaffShifts(state)
+    if (path === '/shifts/active' && method === 'GET') {
+      return okResponse(config, wrap(state.staffShifts!.filter((s) => s.status === 'open')))
+    }
+    if (path === '/shifts' && method === 'GET') {
+      let list = state.staffShifts!.slice()
+      if (params.status) list = list.filter((s) => s.status === params.status)
+      if (params.user_id) list = list.filter((s) => s.user_id === params.user_id)
+      const active = state.staffShifts!.filter((s) => s.status === 'open')
+      const totalMins = list.reduce((acc, s) => acc + Number(s.duration_minutes ?? 120), 0)
+      return okResponse(config, wrap({
+        shifts: list,
+        active_shifts: active,
+        active_count: active.length,
+        total_minutes: totalMins,
+        total_hours: Math.round((totalMins / 60) * 100) / 100,
+        summary_by_staff: [],
+      }))
+    }
+    if (path === '/shifts/export' && method === 'GET') {
+      const header = 'shift_id,staff_name,role,status,clock_in_utc,clock_out_utc,duration_minutes\n'
+      const rows = state.staffShifts!.map((s) => `${s.id},"${s.staff_name}",${s.role_type},${s.status},${s.clock_in_at},${s.clock_out_at || ''},${s.duration_minutes ?? 0}`).join('\n')
+      return okResponse(config, new Blob([header + rows], { type: 'text/csv' }))
+    }
+    if ((path === '/shifts/rfid-tap' || path === '/auth/rfid-shift-tap') && method === 'POST') {
+      const uid = String(body.card_uid || '').replace(/[\s:-]/g, '').toUpperCase()
+      const tag = state.staffRfidTags!.find((t) => t.card_uid === uid && t.status === 'ACTIVE')
+      if (!tag) return errResponse(config, 404, 'NOT_FOUND', `RFID badge ${uid} is not registered to any staff member`)
+      const open = state.staffShifts!.find((s) => s.user_id === tag.user_id && s.status === 'open')
+      const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+      tag.last_tapped_at = nowIso
+      if (open) {
+        open.status = 'closed'
+        open.clock_out_at = nowIso
+        open.clock_out_method = 'rfid'
+        open.duration_minutes = Math.max(1, Math.round((Date.now() - Date.parse(open.clock_in_at)) / 60_000))
+        appendDemoAudit(state, 'shift.clock_out', 'staff_shift', open.id, `${tag.staff_name} clocked OUT via RFID`)
+        saveDemoState(state)
+        return okResponse(config, wrap({ action: 'clock_out', message: `Goodbye, ${tag.staff_name}! Clocked out.`, staff_user_id: tag.user_id, staff_name: tag.staff_name, role_type: tag.role_type, department: tag.department, shift: open }))
+      }
+      const created = {
+        id: demoId('shf'),
+        business_id: state.business.id,
+        user_id: tag.user_id,
+        staff_name: tag.staff_name,
+        role_type: tag.role_type,
+        department: tag.department,
+        rfid_tag_id: tag.id,
+        rfid_uid: tag.card_uid,
+        clock_in_at: nowIso,
+        clock_out_at: null,
+        duration_minutes: null,
+        clock_in_method: 'rfid',
+        clock_out_method: null,
+        status: 'open',
+        notes: null,
+      }
+      state.staffShifts!.unshift(created)
+      appendDemoAudit(state, 'shift.clock_in', 'staff_shift', created.id, `${tag.staff_name} clocked IN via RFID`)
+      saveDemoState(state)
+      return okResponse(config, wrap({ action: 'clock_in', message: `Welcome, ${tag.staff_name}! Shift started.`, staff_user_id: tag.user_id, staff_name: tag.staff_name, role_type: tag.role_type, department: tag.department, shift: created }))
+    }
+    if (path === '/shifts/manual-clock-in' && method === 'POST') {
+      const member = state.staff.find((s) => s.id === body.user_id || s.user_id === body.user_id)
+      const created = {
+        id: demoId('shf'),
+        business_id: state.business.id,
+        user_id: body.user_id,
+        staff_name: member?.display_name || member?.full_name || 'Staff',
+        role_type: member?.role || 'operational_staff',
+        department: member?.department || null,
+        rfid_tag_id: null,
+        rfid_uid: null,
+        clock_in_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+        clock_out_at: null,
+        duration_minutes: null,
+        clock_in_method: 'manual_manager',
+        clock_out_method: null,
+        status: 'open',
+        notes: body.notes || null,
+      }
+      state.staffShifts!.unshift(created)
+      saveDemoState(state)
+      return okResponse(config, wrap(created), 201)
+    }
+    const sm = path.match(/^\/shifts\/([^/]+)\/manual-clock-out$/)
+    if (sm && method === 'POST') {
+      const sh = state.staffShifts!.find((s) => s.id === sm[1])
+      if (sh) {
+        sh.status = 'closed'
+        sh.clock_out_at = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+        sh.clock_out_method = 'manual_manager'
+        sh.duration_minutes = Math.max(1, Math.round((Date.now() - Date.parse(sh.clock_in_at)) / 60_000))
+        saveDemoState(state)
+      }
+      return okResponse(config, wrap(sh))
+    }
   }
 
   if (path === '/audit-logs') {
@@ -933,7 +1209,21 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
   if (m && method === 'GET') {
     const ord = state.orders.find((o) => o.id === m![1])
     if (!ord) return errResponse(config, 404, 'NOT_FOUND', 'Order not found')
-    return okResponse(config, wrap(ord))
+    recalcOrder(ord)
+    return okResponse(config, wrap({
+      ...ord,
+      total_amount: Number(ord.total_amount ?? 0),
+      discount: Number(ord.discount ?? 0),
+      paid_amount: Number(ord.paid_amount ?? 0),
+      amount_paid: Number(ord.paid_amount ?? 0),
+      balance_due: Number(ord.balance_due ?? 0),
+      items: (ord.items ?? []).map((it: any) => ({
+        ...it,
+        quantity: Number(it.quantity ?? 1),
+        unit_price: Number(it.unit_price ?? 0),
+        discount: Number(it.discount ?? 0),
+      })),
+    }))
   }
   m = path.match(/^\/pos\/orders\/([^/]+)\/items$/)
   if (m && method === 'POST') {
@@ -1024,11 +1314,25 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
     } else if (act === 'checkout') {
       if (body.discount != null) ord.discount = Number(body.discount)
       const lines = Array.isArray(body.payments) ? body.payments : []
+      let paidNow = 0
+      const addedPayments: any[] = []
       for (const p of lines) {
-        ord.payments.push({ id: demoId('pay'), method: p.method || 'cash', amount: Number(p.amount || 0), reference: p.reference || '', created_at: nowSql() })
+        const pAmt = Number(p.amount || 0)
+        paidNow += pAmt
+        const rec = { id: demoId('pay'), method: p.method || 'cash', amount: pAmt, reference: p.reference || '', created_at: nowSql() }
+        ord.payments.push(rec)
+        addedPayments.push(rec)
       }
       recalcOrder(ord)
-      ord.status = ord.balance_due > 0.01 && ord.customer_id ? 'tab' : 'paid'
+      const netTotal = Math.max(0, Number(ord.total_amount || 0) - Number(ord.discount || 0))
+      const totalPaidAll = (ord.payments ?? []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0)
+      const changeDue = Math.max(0, totalPaidAll - netTotal)
+      const balDue = Math.max(0, netTotal - totalPaidAll)
+      const netExclVat = Math.round((netTotal / 1.16) * 100) / 100
+      const vatAmt = Math.round((netTotal - netExclVat) * 100) / 100
+      ord.paid_amount = totalPaidAll
+      ord.balance_due = balDue
+      ord.status = balDue > 0.01 && (ord.customer_id || body.allow_partial) ? 'tab' : 'paid'
       ord.closed_at = ord.status === 'paid' ? nowSql() : null
       for (const line of ord.items) {
         const prod = state.products.find((p) => p.id === line.item_id)
@@ -1036,19 +1340,63 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
       }
       const tbl = state.tables.find((t) => t.order_id === ord.id)
       if (tbl) { tbl.status = 'available'; delete tbl.order_id; delete tbl.order_total; delete tbl.waitstaff_name; delete tbl.guest_count; delete tbl.opened_at }
-      appendDemoAudit(state, 'order.checkout', 'pos_order', ord.id, `Closed ${ord.order_number} (${ord.status.toUpperCase()}) — KES ${ord.total_amount.toLocaleString()}`)
+      appendDemoAudit(state, 'order.checkout', 'pos_order', ord.id, `Closed ${ord.order_number} (${ord.status.toUpperCase()}) — KES ${netTotal.toLocaleString()}`)
+      saveDemoState(state)
+      return okResponse(config, wrap({
+        ...ord,
+        order_id: ord.id,
+        total: netTotal,
+        net_amount: netExclVat,
+        vat_amount: vatAmt,
+        paid: paidNow,
+        change_due: changeDue,
+        balance_due: balDue,
+        payments: addedPayments.length > 0 ? addedPayments : ord.payments,
+      }))
     } else if (act === 'pay' || act === 'settle') {
-      const amt = Number(body.amount ?? body.payments?.reduce((s: number, p: any) => s + Number(p.amount || 0), 0) ?? ord.balance_due)
-      ord.payments.push({ id: demoId('pay'), method: body.method || body.payments?.[0]?.method || 'mpesa', amount: amt, reference: body.reference || '', created_at: nowSql() })
+      let amt = Number(body.custom_amount ?? body.amount ?? body.payments?.reduce((s: number, p: any) => s + Number(p.amount || 0), 0) ?? 0)
+      if (Array.isArray(body.items) && body.items.length > 0) {
+        let itemTotal = 0
+        for (const sel of body.items) {
+          const line = (ord.items ?? []).find((x: any) => x.id === sel.item_id)
+          if (line) {
+            const q = Math.min(Math.max(0, Number(sel.quantity || 0)), Math.max(0, Number(line.quantity || 0) - Number(line.paid_quantity || 0)))
+            const perUnit = Number(line.unit_price || 0) - (Number(line.discount || 0) / Math.max(1, Number(line.quantity || 1)))
+            line.paid_quantity = Number(line.paid_quantity || 0) + q
+            itemTotal += perUnit * q
+          }
+        }
+        amt = Math.round(itemTotal * 100) / 100
+      }
+      if (amt <= 0) amt = Number(ord.balance_due || 0)
+      const tendered = Number(body.tendered_amount ?? amt)
+      const changeDue = Math.max(0, Math.round((tendered - amt) * 100) / 100)
+      const payRec = { id: demoId('pay'), method: body.method || body.payments?.[0]?.method || 'mpesa', amount: amt, reference: body.reference || '', created_at: nowSql() }
+      ord.payments.push(payRec)
       recalcOrder(ord)
       if (ord.balance_due <= 0.01) { ord.status = 'paid'; ord.closed_at = nowSql() }
       const cus = state.customers.find((c) => c.id === ord.customer_id)
       if (cus) {
         const openTabs = state.orders.filter((o) => o.customer_id === cus.id && o.status === 'tab')
         cus.open_tabs_count = openTabs.length
-        cus.open_tab_balance = openTabs.reduce((s, o) => s + o.balance_due, 0)
+        cus.open_tab_balance = openTabs.reduce((s, o) => s + Number(o.balance_due || 0), 0)
       }
       appendDemoAudit(state, 'tab.settle', 'pos_order', ord.id, `Settled KES ${amt.toLocaleString()} on tab ${ord.order_number}`)
+      saveDemoState(state)
+      const tabDetail = {
+        ...formatOrderFullDetail(ord),
+        remaining_balance: Number(ord.balance_due || 0),
+        unallocated_paid_amount: 0,
+      }
+      return okResponse(config, wrap({
+        ...ord,
+        status: ord.status,
+        paid_now: amt,
+        change_due: changeDue,
+        balance_due: Number(ord.balance_due || 0),
+        payment: payRec,
+        tab: tabDetail,
+      }))
     } else if (act === 'tab') {
       return okResponse(config, wrap({
         ...formatOrderFullDetail(ord),
@@ -1170,15 +1518,32 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
     return okResponse(config, wrap(r))
   }
 
+  const formatDemoCustomer = (c: any) => {
+    const tabOrders = state.orders.filter((o) => o.customer_id === c.id && o.status === 'tab')
+    const liveBalance = tabOrders.length > 0
+      ? tabOrders.reduce((s, o) => s + Number(o.balance_due ?? 0), 0)
+      : Number(c.balance_due ?? c.open_tab_balance ?? 0)
+    const liveOpenTabs = tabOrders.length > 0 ? tabOrders.length : Number(c.open_tabs ?? c.open_tabs_count ?? 0)
+    return {
+      ...c,
+      balance_due: liveBalance,
+      open_tab_balance: liveBalance,
+      open_tabs: liveOpenTabs,
+      open_tabs_count: liveOpenTabs,
+    }
+  }
+
   if (path === '/customers') {
     if (method === 'POST') {
-      const c = { id: demoId('cus'), name: body.name || 'Customer', phone: body.phone || '', email: body.email || '', notes: body.notes || '', open_tab_balance: 0, open_tabs_count: 0 }
+      const c = { id: demoId('cus'), name: body.name || 'Customer', phone: body.phone || '', email: body.email || '', notes: body.notes || '', open_tab_balance: 0, open_tabs_count: 0, balance_due: 0, open_tabs: 0 }
       state.customers.unshift(c)
       saveDemoState(state)
-      return okResponse(config, wrap(c), 201)
+      return okResponse(config, wrap(formatDemoCustomer(c)), 201)
     }
     const q = String(params.search || '').toLowerCase()
-    const list = state.customers.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.phone || '').includes(q))
+    const list = state.customers
+      .filter((c) => !q || c.name.toLowerCase().includes(q) || (c.phone || '').includes(q))
+      .map(formatDemoCustomer)
     return okResponse(config, wrap(list))
   }
   m = path.match(/^\/customers\/([^/]+)$/)
@@ -1187,7 +1552,7 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
     if (!c) return errResponse(config, 404, 'NOT_FOUND', 'Customer not found')
     if (method === 'PUT') { Object.assign(c, body); saveDemoState(state) }
     const orders = state.orders.filter((o) => o.customer_id === c.id).map(formatOrderSummaryRow)
-    return okResponse(config, wrap({ ...c, orders }))
+    return okResponse(config, wrap({ ...formatDemoCustomer(c), orders }))
   }
 
   // ── KITCHEN DISPLAY SYSTEM (KDS) ────────────────────────────────────────────
@@ -1714,6 +2079,89 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
     }
     const list = Object.values(map).map((s: any) => ({ ...s, avg_order_value: s.orders_count ? Math.round(s.net_sales / s.orders_count) : 0 })).sort((a: any, b: any) => b.net_sales - a.net_sales)
     return okResponse(config, wrap({ staff: list, total_net_sales: list.reduce((s: number, x: any) => s + x.net_sales, 0), total_orders: paid.length }))
+  }
+  if (path === '/sync/config' && method === 'get') {
+    return okResponse(config, wrap({
+      company_id: state.business.id,
+      device_id: 'demo-device-001',
+      device_name: 'Demo Counter PC',
+      runtime_mode: 'HOST_SERVER',
+      supabase_url: 'https://demo.supabase.co',
+      has_anon_key: true,
+      sync_enabled: true,
+      auth_email: 'sync@savannahbreeze.co.ke',
+      authenticated: true,
+      auth_expired: false,
+      last_pull_cursor: 42,
+      last_pull_at: new Date().toISOString(),
+      last_push_at: new Date().toISOString(),
+      last_backup_at: new Date().toISOString(),
+      last_backup_size_bytes: 18432,
+      last_error: null,
+      pending_outbox_count: 0,
+      failed_outbox_count: 0,
+      synced_outbox_count: 18,
+    }))
+  }
+  if (path === '/sync/config' && method === 'put') {
+    return okResponse(config, wrap({
+      company_id: state.business.id,
+      device_id: 'demo-device-001',
+      device_name: body?.device_name || 'Demo Counter PC',
+      runtime_mode: body?.runtime_mode || 'HOST_SERVER',
+      supabase_url: body?.supabase_url || 'https://demo.supabase.co',
+      has_anon_key: true,
+      sync_enabled: body?.sync_enabled ?? true,
+      auth_email: body?.auth_email || 'sync@savannahbreeze.co.ke',
+      authenticated: true,
+      auth_expired: false,
+      last_pull_cursor: 42,
+      last_pull_at: new Date().toISOString(),
+      last_push_at: new Date().toISOString(),
+      last_backup_at: new Date().toISOString(),
+      last_backup_size_bytes: 18432,
+      last_error: null,
+      pending_outbox_count: 0,
+      failed_outbox_count: 0,
+      synced_outbox_count: 18,
+    }))
+  }
+  if (path === '/sync/outbox' && method === 'get') {
+    return okResponse(config, wrap({ pending_count: 0, failed_count: 0, synced_count: 18, items: [] }))
+  }
+  if ((path === '/sync/push-now' || path === '/sync/pull-now') && method === 'post') {
+    return okResponse(config, wrap({ attempted: 0, accepted: 0, applied: 0, skipped_echoes: 0, skipped_stale: 0, new_cursor: 42, error: null, auth_expired: false }))
+  }
+  if (path === '/sync/backup-now' && method === 'post') {
+    return okResponse(config, wrap({
+      id: `snap_demo_${Date.now()}`,
+      company_id: state.business.id,
+      device_id: 'demo-device-001',
+      storage_path: `${state.business.id}/demo-backup.json.gz`,
+      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      schema_version: '4.3.0',
+      size_bytes: 18944,
+      row_counts_json: '{}',
+      created_at: new Date().toISOString(),
+    }))
+  }
+  if (path === '/sync/backups' && method === 'get') {
+    return okResponse(config, wrap({
+      backups: [{
+        id: 'snap_demo_01',
+        company_id: state.business.id,
+        device_id: 'demo-device-001',
+        storage_path: `${state.business.id}/20261227T000000Z.json.gz`,
+        sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        schema_version: '4.3.0',
+        size_bytes: 18432,
+        row_counts_json: '{}',
+        created_at: new Date().toISOString(),
+      }],
+    }))
+  }
+  if (path === '/sync/restore' && method === 'post') {
+    return okResponse(config, wrap({ restored: true, restored_rows: 142, safety_copy: 'smeazy.db.pre-restore' }))
   }
   if (path === '/analytics/service-requests') {
     const reqs = state.serviceRequests

@@ -2,8 +2,8 @@
 /**
  * Plugin Name: SMEazy Licensing Engine
  * Plugin URI:  https://smeazy.structellect.co.ke
- * Description: Production licensing engine for SMEazy Digital Solutions (Structellect Industries): encrypted Ed25519 signing vault, clickwrap v2.0 checkout, PesaPal/Daraja/Manual payments, customer My Purchases portal, admin beta provisioning with backdated activation, REST API (/wp-json/smeazy-licensing/v1/*), and Cloudflare D1/R2 off-server backup sync.
- * Version:     1.1.0
+ * Description: Production licensing engine for SMEazy Digital Solutions (Structellect Industries): encrypted Ed25519 signing vault, clickwrap v2.0 checkout, Paystack/PesaPal/Daraja/Manual payments, customer My Purchases portal, admin beta provisioning with backdated activation, REST API (/wp-json/smeazy-licensing/v1/*), and Cloudflare D1/R2 off-server backup sync.
+ * Version:     1.2.1
  * Requires at least: 6.0
  * Requires PHP: 8.1
  * Author:      Structellect Industries — SMEazy Digital Solutions
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'SMEAZY_LIC_VERSION', '1.1.0' );
+define( 'SMEAZY_LIC_VERSION', '1.2.1' );
 define( 'SMEAZY_LIC_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SMEAZY_LIC_URL', plugin_dir_url( __FILE__ ) );
 
@@ -89,6 +89,7 @@ register_deactivation_hook( __FILE__, 'smeazy_lic_deactivate' );
  * Boot plugin services on plugins_loaded.
  */
 function smeazy_lic_boot() {
+    Smeazy_Lic_DB::maybe_upgrade();
     Smeazy_Lic_Rest::init();
     Smeazy_Lic_Shortcodes::init();
     if ( is_admin() ) {

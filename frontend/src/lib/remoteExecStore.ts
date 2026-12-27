@@ -1,21 +1,20 @@
 /**
- * Remote Executive Portal — Pull-Only Supabase JSON Snapshot Store (v3.1.2).
+ * Remote Executive Portal — Pull-Only Zero-Secrets Supabase JSON Snapshot Store (v4.1.0).
  *
- * Designed for Android tablets/phones and remote desktop/web devices that do NOT
- * host a local SQLite database or sidecar server:
- * - Pulls read-only (`GET` only, never pushes/writes) from Supabase PostgREST.
- * - Saves the pulled dataset as a local JSON file (`remote_exec_data.json`) in
- *   Tauri's app_data_dir (with IndexedDB fallback in plain web browsers).
- * - Authenticates Executive & Owner accounts locally against the JSON snapshot
- *   using Argon2 password verification (native Rust via Tauri, or @noble/hashes
- *   in browser). Non-executive operational accounts are denied remote access.
- * - Feeds the Executive Insights dashboard directly from the local JSON file so
- *   switching date ranges & lenses is instant and works even while offline.
+ * Designed for Android tablets/phones and remote desktop/web devices:
+ * - Pulls read-only (`GET` only, never pushes/writes) across all 37 non-secret operational tables.
+ * - STRICT SECURITY RULE: NEVER pulls, stores, or exposes Risiti API keys, webhook secrets,
+ *   JWT secrets, Argon2 password hashes, POS PINs, raw license keys, or Daraja/M-Pesa passkeys.
+ *   Sensitive settings are converted strictly into boolean `secretStatus` (`configured: true/false`).
+ * - Feeds ALL POS views (Executive Insights, Dashboard, Orders, Refunds, Floor Plan, Kitchen,
+ *   Inventory, Accommodation, Bookings, Customers, Analytics, Registers, Staff, Logs, Settings)
+ *   via `remoteExecAdapter.ts` when operating in Cloud Snapshot Mode.
+ * - For real-time writes & hardware actions, Executives can switch to Live Remote Mode anytime.
  */
 
 import { isTauri, getSupabaseCloudConfig, setSupabaseCloudConfig } from './api'
 
-export const REMOTE_EXEC_AUTO_SYNC_INTERVAL_MS = 2 * 60 * 1000 // 2 minutes (rational interval for remote execs)
+export const REMOTE_EXEC_AUTO_SYNC_INTERVAL_MS = 2 * 60 * 1000 // 2 minutes
 
 export const REMOTE_EXEC_TABLES = [
   'tenants',
@@ -23,36 +22,95 @@ export const REMOTE_EXEC_TABLES = [
   'user_profiles',
   'user_roles',
   'businesses',
+  'company_licenses',
   'staff_records',
   'staff_roles',
-  'business_settings',
+  'staff_rfid_tags',
+  'staff_shifts',
+  'registers',
+  'register_categories',
   'product_categories',
   'inventory_items',
+  'recipe_components',
+  'suppliers',
+  'requisitions',
+  'requisition_lines',
   'inventory_batches',
   'inventory_movements',
+  'stock_takes',
+  'stock_take_lines',
+  'floor_tables',
+  'customers',
   'pos_orders',
   'pos_order_items',
   'payment_records',
+  'tab_settlements',
   'refund_requests',
+  'kitchen_orders',
+  'kitchen_order_items',
+  'accommodation_rooms',
+  'event_venues',
+  'bookings',
+  'business_settings',
+  'receipt_templates',
+  'wallet_ledger',
+  'audit_logs',
   'table_service_requests',
 ] as const
 
 export type RemoteExecTableName = (typeof REMOTE_EXEC_TABLES)[number]
 
+/** Explicit safe column projections so secrets NEVER cross the wire or touch local JSON storage. */
+const TABLE_SAFE_SELECT: Partial<Record<RemoteExecTableName, string>> = {
+  users: 'id,username,email,sys_admin,business_staff,display_name,created_at,updated_at',
+  staff_records: 'id,user_id,business_id,department,employment_type,base_salary,hire_date,role_type,full_name,phone,is_active',
+  staff_rfid_tags: 'id,business_id,user_id,card_uid,chip_type,label,status,provisioned_by,provisioned_at,revoked_at,revoked_by,last_tapped_at,updated_at',
+  company_licenses: 'company_id,license_id,license_number_masked,anon_company_id,plan_code,cycle_code,renewal_cycle_months,is_lifetime,activation_date,renewal_date,grace_deadline_at,grace_hours,status,cert_version,last_seen_utc,last_verified_at,updated_at',
+}
+
+export function isSensitiveSettingKey(key: string): boolean {
+  const k = key.trim().toLowerCase()
+  return (
+    k.includes('secret') ||
+    k.includes('passkey') ||
+    k.includes('password') ||
+    k.includes('private_key') ||
+    k.includes('api_key') ||
+    k.includes('access_token') ||
+    k.startsWith('daraja_') ||
+    k.startsWith('mpesa_consumer_') ||
+    k.startsWith('jwt_') ||
+    k.startsWith('risiti_') ||
+    k === 'supabase_service_key' ||
+    k === 'members_supabase_key' ||
+    k === 'members_pos_staff_api_key' ||
+    k === 'pos_staff_api_key'
+  )
+}
+
 export interface RemoteExecBusiness {
   id: string
   tenant_id: string
   name: string
+  registration_no?: string | null
   industry_package: string
   logo_url?: string | null
 }
 
+export interface RemoteExecSecretStatus {
+  daraja_configured: boolean
+  risiti_configured: boolean
+  members_configured: boolean
+  supabase_sync_configured: boolean
+}
+
 export interface RemoteExecSnapshot {
-  schemaVersion: 1
+  schemaVersion: 2
   syncedAt: string
   supabaseUrl: string
   business: RemoteExecBusiness
   tables: Record<RemoteExecTableName, any[]>
+  secretStatus: RemoteExecSecretStatus
   rowCounts: Record<string, number>
   totalRows: number
 }
@@ -70,7 +128,6 @@ const IDB_NAME = 'smeazy_remote_exec_store'
 const IDB_STORE = 'snapshots'
 const IDB_KEY = 'latest'
 
-// In-memory cache of the loaded JSON snapshot so date/lens switching is instant.
 let cachedSnapshot: RemoteExecSnapshot | null = null
 
 export interface RemoteExecMeta {
@@ -106,7 +163,56 @@ function normalizeUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '')
 }
 
-// ── IndexedDB fallback for plain browser environments (avoids 5MB localStorage cap) ──
+/** Sanitize pulled rows in-memory BEFORE saving to disk/IndexedDB so ZERO secrets ever persist. */
+export function sanitizePulledTables(
+  tables: Record<RemoteExecTableName, any[]>,
+): RemoteExecSecretStatus {
+  const status: RemoteExecSecretStatus = {
+    daraja_configured: false,
+    risiti_configured: false,
+    members_configured: false,
+    supabase_sync_configured: true,
+  }
+
+  // Belt-and-suspenders strip on users, staff_records, company_licenses
+  tables.users = (tables.users ?? []).map((u: any) => {
+    const { password_hash: _ph, ...safe } = u ?? {}
+    return safe
+  })
+  tables.staff_records = (tables.staff_records ?? []).map((s: any) => {
+    const { pos_pin: _pin, ...safe } = s ?? {}
+    return safe
+  })
+  tables.staff_rfid_tags = (tables.staff_rfid_tags ?? []).map((t: any) => {
+    const { token_hash: _th, ...safe } = t ?? {}
+    return safe
+  })
+  tables.company_licenses = (tables.company_licenses ?? []).map((l: any) => {
+    const { license_number_stored: _lk, ...safe } = l ?? {}
+    return safe
+  })
+
+  // Strip every secret row from business_settings and convert into boolean configured flags
+  const cleanSettings: any[] = []
+  for (const row of tables.business_settings ?? []) {
+    const k = String(row?.key ?? '')
+    const val = String(row?.value ?? '').trim()
+    if (isSensitiveSettingKey(k)) {
+      if (val) {
+        const lower = k.toLowerCase()
+        if (lower.startsWith('daraja_') || lower.startsWith('mpesa_')) status.daraja_configured = true
+        if (lower.startsWith('risiti_')) status.risiti_configured = true
+        if (lower.includes('members')) status.members_configured = true
+      }
+      continue
+    }
+    cleanSettings.push(row)
+  }
+  tables.business_settings = cleanSettings
+  return status
+}
+
+// ── IndexedDB fallback for plain browser environments ───────────────────────
 function openIdb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, 1)
@@ -207,6 +313,11 @@ export async function loadRemoteExecSnapshot(forceReload = false): Promise<Remot
   try {
     const parsed = JSON.parse(raw) as RemoteExecSnapshot
     if (parsed && parsed.tables && parsed.business) {
+      // Ensure every table key exists & scrub any legacy v1 snapshot secrets in memory
+      for (const tbl of REMOTE_EXEC_TABLES) {
+        if (!Array.isArray(parsed.tables[tbl])) parsed.tables[tbl] = []
+      }
+      parsed.secretStatus = sanitizePulledTables(parsed.tables)
       cachedSnapshot = parsed
       return parsed
     }
@@ -214,6 +325,10 @@ export async function loadRemoteExecSnapshot(forceReload = false): Promise<Remot
     return null
   }
   return null
+}
+
+export function getCachedRemoteExecSnapshot(): RemoteExecSnapshot | null {
+  return cachedSnapshot
 }
 
 export async function clearRemoteExecSnapshot(): Promise<void> {
@@ -243,7 +358,6 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 20_0
   }
 }
 
-/** Lightweight reachability probe to Supabase (read-only GET). */
 export async function pingSupabase(rawUrl: string, rawKey: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return false
   const url = normalizeUrl(rawUrl)
@@ -271,11 +385,11 @@ async function pullTableRows(url: string, key: string, table: RemoteExecTableNam
   const rows: any[] = []
   const pageSize = 1000
   let offset = 0
+  const selectCols = TABLE_SAFE_SELECT[table] ?? '*'
 
-  // Paginate read-only GET requests until a short page is returned
   while (true) {
     const resp = await fetchWithTimeout(
-      `${url}/rest/v1/${table}?select=*`,
+      `${url}/rest/v1/${table}?select=${encodeURIComponent(selectCols)}`,
       {
         method: 'GET',
         headers: {
@@ -304,9 +418,8 @@ async function pullTableRows(url: string, key: string, table: RemoteExecTableNam
 }
 
 /**
- * Pull all executive-relevant tables from Supabase (strictly read-only GET)
- * and persist them as a local JSON file (`remote_exec_data.json`).
- * Never pushes or modifies any data in Supabase.
+ * Pull all non-secret operational tables from Supabase (strictly read-only GET),
+ * strip any secrets, and persist them locally as `remote_exec_data.json`.
  */
 export async function pullRemoteExecSnapshot(
   rawUrl: string,
@@ -317,11 +430,10 @@ export async function pullRemoteExecSnapshot(
   if (!url) throw new Error('Supabase Project URL is required')
   if (!key) throw new Error('Supabase Anon Key is required')
 
-  // Step 1: Verify connectivity and schema readiness
   let checkResp: Response
   try {
     checkResp = await fetchWithTimeout(
-      `${url}/rest/v1/businesses?select=id,tenant_id,name,industry_package,logo_url,is_archived&limit=10`,
+      `${url}/rest/v1/businesses?select=id,tenant_id,name,registration_no,industry_package,logo_url,is_archived&limit=10`,
       {
         method: 'GET',
         headers: {
@@ -335,36 +447,35 @@ export async function pullRemoteExecSnapshot(
     throw new Error(
       err?.name === 'AbortError'
         ? 'Timed out connecting to Supabase. Check your internet connection.'
-        : 'Cannot reach Supabase. Check your internet connection and Project URL.'
+        : 'Cannot reach Supabase. Check your internet connection and Project URL.',
     )
   }
 
   if (!checkResp.ok) {
     const txt = await checkResp.text().catch(() => '')
     throw new Error(
-      `Supabase rejected the connection (HTTP ${checkResp.status}). Verify your URL and Anon Key, and confirm supabase/full_schema.sql is applied.${txt ? ` (${txt.slice(0, 140)})` : ''}`
+      `Supabase rejected the connection (HTTP ${checkResp.status}). Verify your URL and Anon Key, and confirm supabase/full_schema.sql is applied.${txt ? ` (${txt.slice(0, 140)})` : ''}`,
     )
   }
 
   const businessesCheck = await checkResp.json().catch(() => [])
   if (!Array.isArray(businessesCheck) || businessesCheck.length === 0) {
     throw new Error(
-      'Connected to Supabase, but no business data was found yet. Push from your primary SMEazy POS terminal (Settings → Supabase Cloud Sync) first.'
+      'Connected to Supabase, but no business data was found yet. Push from your primary SMEazy POS terminal (Settings → Supabase Cloud Sync) first.',
     )
   }
 
-  // Step 2: Pull tables in parallel batches of 5 (read-only GET)
   const tables = {} as Record<RemoteExecTableName, any[]>
   const rowCounts: Record<string, number> = {}
   const errors: string[] = []
   let tablesSynced = 0
   let totalRows = 0
 
-  const batchSize = 5
+  const batchSize = 6
   for (let i = 0; i < REMOTE_EXEC_TABLES.length; i += batchSize) {
     const batch = REMOTE_EXEC_TABLES.slice(i, i + batchSize)
     const results = await Promise.allSettled(
-      batch.map(async tbl => ({ tbl, rows: await pullTableRows(url, key, tbl) }))
+      batch.map(async tbl => ({ tbl, rows: await pullTableRows(url, key, tbl) })),
     )
     for (let j = 0; j < results.length; j++) {
       const tbl = batch[j]
@@ -375,7 +486,6 @@ export async function pullRemoteExecSnapshot(
         totalRows += r.value.rows.length
         tablesSynced += 1
       } else {
-        // Preserve previously cached rows for a table if a non-critical table errored
         tables[tbl] = cachedSnapshot?.tables?.[tbl] ?? []
         rowCounts[tbl] = tables[tbl].length
         errors.push(r.reason?.message ?? `${tbl}: pull failed`)
@@ -383,10 +493,11 @@ export async function pullRemoteExecSnapshot(
     }
   }
 
-  // If core auth/business tables failed completely, do not overwrite a good snapshot
   if (errors.length > 0 && (!tables.businesses?.length || !tables.users?.length)) {
     throw new Error(`Failed to sync required data from Supabase: ${errors[0]}`)
   }
+
+  const secretStatus = sanitizePulledTables(tables)
 
   const activeBiz =
     (tables.businesses ?? []).find((b: any) => !b.is_archived || Number(b.is_archived) === 0) ??
@@ -394,17 +505,19 @@ export async function pullRemoteExecSnapshot(
     businessesCheck[0]
 
   const snapshot: RemoteExecSnapshot = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     syncedAt: new Date().toISOString(),
     supabaseUrl: url,
     business: {
       id: activeBiz.id,
       tenant_id: activeBiz.tenant_id,
       name: activeBiz.name,
+      registration_no: activeBiz.registration_no ?? null,
       industry_package: activeBiz.industry_package ?? 'hospitality',
       logo_url: activeBiz.logo_url ?? null,
     },
     tables,
+    secretStatus,
     rowCounts,
     totalRows,
   }
@@ -420,75 +533,7 @@ export async function pullRemoteExecSnapshot(
   }
 }
 
-// ── Argon2 Verification (Native Rust in Tauri, @noble/hashes fallback in Web) ──
-
-function decodePhcBase64(b64: string): Uint8Array {
-  const padded = b64.replace(/-/g, '+').replace(/_/g, '/')
-    + '='.repeat((4 - (b64.length % 4)) % 4)
-  const bin = atob(padded)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
-}
-
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i]
-  return diff === 0
-}
-
-async function verifyArgon2InBrowser(password: string, phcHash: string): Promise<boolean> {
-  // Format: $argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>
-  const parts = phcHash.split('$').filter(Boolean)
-  if (parts.length < 4) return false
-
-  const variant = parts[0]
-  let idx = 1
-  let version = 0x13
-  if (parts[idx]?.startsWith('v=')) {
-    version = parseInt(parts[idx].slice(2), 10) || 0x13
-    idx += 1
-  }
-  const paramStr = parts[idx]
-  const saltB64 = parts[idx + 1]
-  const hashB64 = parts[idx + 2]
-  if (!paramStr || !saltB64 || !hashB64) return false
-
-  let m = 19456
-  let t = 2
-  let p = 1
-  for (const kv of paramStr.split(',')) {
-    const [k, v] = kv.split('=')
-    if (k === 'm') m = parseInt(v, 10)
-    else if (k === 't') t = parseInt(v, 10)
-    else if (k === 'p') p = parseInt(v, 10)
-  }
-
-  const salt = decodePhcBase64(saltB64)
-  const expected = decodePhcBase64(hashB64)
-  const argonMod = await import('@noble/hashes/argon2.js')
-  const fn =
-    variant === 'argon2id' ? argonMod.argon2idAsync
-    : variant === 'argon2i' ? argonMod.argon2iAsync
-    : variant === 'argon2d' ? argonMod.argon2dAsync
-    : null
-  if (!fn) return false
-
-  const derived = await fn(password, salt, { m, t, p, version, dkLen: expected.length })
-  return constantTimeEqual(derived, expected)
-}
-
-export async function verifyArgon2Hash(password: string, passwordHash: string): Promise<boolean> {
-  if (!password || !passwordHash) return false
-  if (isTauri) {
-    const { invoke } = await import('@tauri-apps/api/core')
-    return invoke<boolean>('verify_argon2_password', { password, passwordHash })
-  }
-  return verifyArgon2InBrowser(password, passwordHash)
-}
-
-// ── Executive-Only Local Authentication Against JSON Snapshot ────────────────
+// ── Executive-Only Cloud Snapshot Session Resolution (Zero Password Hashes Stored) ──
 
 const ROLE_RANK: Record<string, number> = {
   admin_staff: 0,
@@ -509,6 +554,7 @@ export interface RemoteExecAuthResult {
   token: string
   onboarding_complete: boolean
   isRemoteExec: true
+  remoteMode: 'snapshot'
   user: {
     id: string
     username: string
@@ -526,33 +572,33 @@ export interface RemoteExecAuthResult {
   business: {
     id: string
     name: string
+    registration_no?: string | null
     industry_package: string
     logo_url?: string
   }
 }
 
+/**
+ * Resolve an Executive/Owner Cloud Snapshot session against the authenticated Supabase snapshot.
+ * Password hashes are strictly excluded from cloud snapshots by security policy; full password
+ * authentication & write operations run via Live Remote Mode (`POST /auth/login` on venue server).
+ */
 export async function authenticateRemoteExec(
   snapshot: RemoteExecSnapshot,
   email: string,
-  password: string,
+  _password?: string,
 ): Promise<RemoteExecAuthResult> {
   const normEmail = email.trim().toLowerCase()
-  if (!normEmail || !password) {
-    throw new Error('Enter your email and password')
+  if (!normEmail) {
+    throw new Error('Enter your Executive email address')
   }
 
   const users = snapshot.tables.users ?? []
   const userRow = users.find((u: any) => String(u.email ?? '').trim().toLowerCase() === normEmail)
   if (!userRow) {
-    throw new Error('Invalid email or password')
+    throw new Error('No Executive account found for that email in this cloud snapshot')
   }
 
-  const ok = await verifyArgon2Hash(password, String(userRow.password_hash ?? ''))
-  if (!ok) {
-    throw new Error('Invalid email or password')
-  }
-
-  // Resolve user_roles (active, newest first — mirrors IamService::login)
   const userRoles = (snapshot.tables.user_roles ?? [])
     .filter((r: any) => r.user_id === userRow.id && !r.revoked_at)
     .sort((a: any, b: any) => String(b.granted_at ?? '').localeCompare(String(a.granted_at ?? '')))
@@ -560,7 +606,6 @@ export async function authenticateRemoteExec(
   const primaryRoleFromUserRoles: string = userRoles[0]?.role_type ?? 'customer'
   const tenantId: string = userRoles[0]?.tenant_id ?? snapshot.business.tenant_id
 
-  // Resolve business for this user (primary owner OR active staff record)
   const staffRecords = (snapshot.tables.staff_records ?? []).filter((sr: any) => sr.user_id === userRow.id)
   const businesses = (snapshot.tables.businesses ?? []).filter((b: any) => !b.is_archived || Number(b.is_archived) === 0)
   const biz =
@@ -570,13 +615,11 @@ export async function authenticateRemoteExec(
         staffRecords.some((sr: any) => sr.business_id === b.id),
     ) ?? snapshot.business
 
-  // Check if staff record is deactivated
   const bizStaffRecord = staffRecords.find((sr: any) => sr.business_id === biz.id)
   if (bizStaffRecord && bizStaffRecord.is_active != null && Number(bizStaffRecord.is_active) === 0) {
     throw new Error('This account has been deactivated')
   }
 
-  // Assemble full role set (mirrors IamService::login)
   let roles: string[]
   if (primaryRoleFromUserRoles === 'entrepreneur' || primaryRoleFromUserRoles === 'solopreneur' || biz.primary_user_id === userRow.id) {
     roles = ['entrepreneur']
@@ -590,10 +633,9 @@ export async function authenticateRemoteExec(
     }
   }
 
-  // Enforce Executive-only remote access (Executive & Owner only — Admin, Cashier, Storekeeper, Waitstaff denied)
   const hasExecAccess = roles.some(r => r === 'executive_staff' || r === 'entrepreneur' || r === 'solopreneur')
   if (!hasExecAccess) {
-    throw new Error('Remote Supabase access is restricted to Executive accounts only.')
+    throw new Error('Remote Executive Portal access is restricted to Executive & Owner accounts.')
   }
 
   const tenantRow = (snapshot.tables.tenants ?? []).find((t: any) => t.id === tenantId) ?? {
@@ -610,6 +652,7 @@ export async function authenticateRemoteExec(
     token: `remote-exec:${userRow.id}:${Date.now()}`,
     onboarding_complete: true,
     isRemoteExec: true,
+    remoteMode: 'snapshot',
     user: {
       id: userRow.id,
       username: userRow.username,
@@ -627,13 +670,13 @@ export async function authenticateRemoteExec(
     business: {
       id: biz.id,
       name: biz.name,
+      registration_no: biz.registration_no ?? undefined,
       industry_package: biz.industry_package ?? 'hospitality',
       logo_url: biz.logo_url ?? undefined,
     },
   }
 }
 
-/** Extract clock/payment settings from the JSON snapshot for useClockStore hydration. */
 export function getClockSettingsFromSnapshot(
   snapshot: RemoteExecSnapshot,
   businessId: string,
@@ -652,7 +695,6 @@ export function getClockSettingsFromSnapshot(
   }
 }
 
-/** Extract read-only profile fields from the JSON snapshot for ProfilePage. */
 export function getUserProfileFromSnapshot(snapshot: RemoteExecSnapshot, userId: string) {
   const user = (snapshot.tables.users ?? []).find((u: any) => u.id === userId)
   const profile = (snapshot.tables.user_profiles ?? []).find((p: any) => p.user_id === userId)

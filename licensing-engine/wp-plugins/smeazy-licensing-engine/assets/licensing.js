@@ -2,22 +2,85 @@
   'use strict';
   var cfg = window.SMEAZY_LIC_CFG || {};
 
-  function apiFetch(path, opts) {
+  function refreshNonce() {
+    var ajaxUrl = cfg.ajaxUrl || '/wp-admin/admin-ajax.php';
+    return fetch(ajaxUrl + '?action=smeazy_lic_fresh_nonce&_=' + Date.now(), {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+      .then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (res) {
+        if (res && res.success && res.data && res.data.nonce) {
+          cfg.nonce = res.data.nonce;
+          return cfg.nonce;
+        }
+        return '';
+      })
+      .catch(function () { return ''; });
+  }
+
+  function buildRestUrl(path, nonce) {
+    var base = (cfg.restBase || '/wp-json/smeazy-licensing/v1') + path;
+    if (!nonce) return base;
+    return base + (base.indexOf('?') >= 0 ? '&' : '?') + '_wpnonce=' + encodeURIComponent(nonce);
+  }
+
+  function apiFetch(path, opts, retried) {
+    var nonce = cfg.nonce || '';
     var headers = Object.assign(
-      { 'Content-Type': 'application/json', 'X-WP-Nonce': cfg.nonce || '' },
+      { 'Content-Type': 'application/json', 'X-WP-Nonce': nonce },
       (opts && opts.headers) || {}
     );
-    return fetch((cfg.restBase || '/wp-json/smeazy-licensing/v1') + path, Object.assign({}, opts, {
+    return fetch(buildRestUrl(path, nonce), Object.assign({}, opts, {
       credentials: 'same-origin',
       headers: headers,
     })).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (data) {
         if (!r.ok) {
-          throw new Error((data && data.message) || ('Request failed (' + r.status + ')'));
+          var isCookieFail =
+            r.status === 403 &&
+            data &&
+            (data.code === 'rest_cookie_invalid_nonce' || /cookie check failed/i.test(String(data.message || '')));
+          if (isCookieFail && !retried) {
+            return refreshNonce().then(function (fresh) {
+              if (fresh) {
+                return apiFetch(path, opts, true);
+              }
+              throw new Error((data && data.message) || 'Session expired — please refresh the page and try again.');
+            });
+          }
+          var err = new Error((data && data.message) || ('Request failed (' + r.status + ')'));
+          err.status = r.status;
+          err.code = data && data.code;
+          throw err;
         }
         return data;
       });
     });
+  }
+
+  function checkoutAcceptWithFallback(payload) {
+    return apiFetch('/checkout/accept', { method: 'POST', body: JSON.stringify(payload) })
+      .catch(function (err) {
+        var isCookieFail =
+          err && (err.status === 403 || err.code === 'rest_cookie_invalid_nonce' || /cookie check failed/i.test(String(err.message || '')));
+        if (!isCookieFail) throw err;
+        var ajaxUrl = cfg.ajaxUrl || '/wp-admin/admin-ajax.php';
+        return fetch(ajaxUrl + '?action=smeazy_lic_checkout_accept', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (res) {
+            if (!r.ok || !res || !res.success) {
+              var msg = (res && res.data && res.data.message) || (res && res.message) || 'Checkout failed (' + r.status + ')';
+              throw new Error(msg);
+            }
+            return res.data;
+          });
+        });
+      });
   }
 
   // 1. Auth tabs
@@ -49,6 +112,42 @@
     var pollNowBtn = co.querySelector('[data-smz-poll-now]');
     var pollTimer = null;
     var activeOrderId = co.getAttribute('data-existing-order') || '';
+    var totalEl = co.querySelector('[data-smz-co-total]');
+    var termEl = co.querySelector('[data-smz-co-term]');
+    var offerNoteEl = co.querySelector('[data-smz-co-offer-note]');
+
+    function syncCycleSelection() {
+      var sel = co.querySelector('input[name="smz_cycle"]:checked');
+      if (!sel) return;
+      co.setAttribute('data-cycle-code', sel.value);
+      co.querySelectorAll('.smz-cycle-opt').forEach(function (lbl) {
+        lbl.classList.toggle('is-selected', lbl.contains(sel));
+      });
+      var finalKes = Math.round(Number(sel.getAttribute('data-final') || '0'));
+      var discKes = Math.round(Number(sel.getAttribute('data-discount') || '0'));
+      var offerOn = sel.getAttribute('data-offer-active') === '1';
+      var offerLabel = sel.getAttribute('data-offer-label') || 'Special Offer';
+      var period = sel.getAttribute('data-period') || '';
+      var formatted = 'KES ' + finalKes.toLocaleString('en-KE');
+      if (totalEl) totalEl.textContent = formatted;
+      if (termEl && period) termEl.textContent = period;
+      if (offerNoteEl) {
+        if (offerOn && discKes > 0) {
+          offerNoteEl.textContent = offerLabel + ' · Saves KES ' + discKes.toLocaleString('en-KE');
+          offerNoteEl.classList.remove('smz-hidden');
+        } else {
+          offerNoteEl.textContent = '';
+          offerNoteEl.classList.add('smz-hidden');
+        }
+      }
+      if (payBtn) {
+        payBtn.textContent = 'Purchase & Proceed to Payment — ' + formatted;
+      }
+    }
+    co.querySelectorAll('input[name="smz_cycle"]').forEach(function (r) {
+      r.addEventListener('change', syncCycleSelection);
+    });
+    syncCycleSelection();
 
     function syncGateways() {
       var sel = co.querySelector('input[name="smz_gateway"]:checked');
@@ -117,9 +216,11 @@
         errBox.classList.add('smz-hidden');
         payBtn.disabled = true;
         var selGw = co.querySelector('input[name="smz_gateway"]:checked');
+        var selCycle = co.querySelector('input[name="smz_cycle"]:checked');
         var payload = {
           product_id: parseInt(co.getAttribute('data-product-id') || '0', 10),
           product_slug: co.getAttribute('data-product-slug') || 'smeazy-pos',
+          cycle_code: (selCycle && selCycle.value) || co.getAttribute('data-cycle-code') || 'annual',
           order_type: co.getAttribute('data-order-type') || 'NEW_LICENSE',
           target_license_id: co.getAttribute('data-target-license') || null,
           agreement_version: co.getAttribute('data-agreement-version'),
@@ -129,7 +230,7 @@
           phone: phoneInput ? phoneInput.value.trim() : '',
         };
 
-        apiFetch('/checkout/accept', { method: 'POST', body: JSON.stringify(payload) })
+        checkoutAcceptWithFallback(payload)
           .then(function (res) {
             var gw = res.gateway || {};
             if (gw.mode === 'REDIRECT' && gw.redirect_url) {

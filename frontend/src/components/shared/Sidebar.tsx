@@ -19,12 +19,13 @@ interface SidebarProps {
 export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { user, logout, isRemoteExec } = useAuthStore()
+  const { user, logout, isRemoteExec, remoteMode } = useAuthStore()
   const licenseInfo = useLicenseStore(s => s.info)
   const licenseLocked = !isRemoteExec && isLicenseLocked(licenseInfo)
   const business = useDeviceStore(s => s.business)
   const roles = user?.roles
-  const execOnly = isExecutiveOnly(roles) || isRemoteExec
+  const isRemotePortal = isRemoteExec || remoteMode === 'live'
+  const execOnly = !isRemotePortal && isExecutiveOnly(roles)
   const [pendingRefunds, setPendingRefunds] = useState(0)
   const [unreadBookings, setUnreadBookings] = useState(0)
   const [pendingMembers, setPendingMembers] = useState(0)
@@ -72,25 +73,25 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   }, [canManageMembers, location.pathname])
 
   const nav: { href: string; label: string; icon: any; show: boolean; badge?: number; accent?: boolean }[] = [
-    { href: '/executive',     label: 'Executive Insights', icon: Sparkles,        show: can(roles, 'executive_dashboard'), accent: true },
-    { href: '/dashboard',     label: 'Dashboard',          icon: LayoutDashboard, show: !isRemoteExec && can(roles, 'dashboard') },
-    { href: '/orders',        label: 'Orders',             icon: FileText,        show: !isRemoteExec && can(roles, 'orders') },
-    { href: '/refunds',       label: 'Refunds',            icon: RotateCcw,       show: !isRemoteExec && can(roles, 'refund_request'), badge: pendingRefunds },
-    { href: '/floor',         label: 'Floor Plan',         icon: Grid3X3,         show: !isRemoteExec && can(roles, 'pos') },
-    { href: '/kitchen',       label: 'Kitchen',            icon: UtensilsCrossed, show: !isRemoteExec && can(roles, 'kitchen') },
-    { href: '/inventory',     label: 'Inventory',          icon: Package,         show: !isRemoteExec && can(roles, 'inventory') },
-    { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: !isRemoteExec && can(roles, 'accommodation') },
-    { href: '/bookings',      label: 'Bookings',           icon: CalendarDays,    show: !isRemoteExec && can(roles, 'accommodation'), badge: unreadBookings },
-    { href: '/customers',     label: 'Customers',          icon: Wallet,          show: !isRemoteExec && can(roles, 'customers') },
-    { href: '/members',       label: 'Members',            icon: Nfc,             show: !isRemoteExec && can(roles, 'members'), badge: pendingMembers },
-    { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: !isRemoteExec && can(roles, 'analytics') },
-    { href: '/registers',     label: 'Registers',          icon: CreditCard,      show: !isRemoteExec && can(roles, 'registers') },
-    { href: '/staff',         label: 'Staff',              icon: Users,           show: !isRemoteExec && can(roles, 'staff') },
-    { href: '/logs',          label: 'Logs',               icon: ScrollText,      show: !isRemoteExec && can(roles, 'logs') },
-    { href: '/settings',      label: 'Settings',           icon: Settings,        show: !isRemoteExec && can(roles, 'settings') },
+    { href: '/executive',     label: 'Executive Insights', icon: Sparkles,        show: isRemotePortal || can(roles, 'executive_dashboard'), accent: true },
+    { href: '/dashboard',     label: 'Dashboard',          icon: LayoutDashboard, show: isRemotePortal || can(roles, 'dashboard') },
+    { href: '/orders',        label: 'Orders',             icon: FileText,        show: isRemotePortal || can(roles, 'orders') },
+    { href: '/refunds',       label: 'Refunds',            icon: RotateCcw,       show: isRemotePortal || can(roles, 'refund_request'), badge: pendingRefunds },
+    { href: '/floor',         label: 'Floor Plan',         icon: Grid3X3,         show: isRemotePortal || can(roles, 'pos') },
+    { href: '/kitchen',       label: 'Kitchen',            icon: UtensilsCrossed, show: isRemotePortal || can(roles, 'kitchen') },
+    { href: '/inventory',     label: 'Inventory',          icon: Package,         show: isRemotePortal || can(roles, 'inventory') },
+    { href: '/accommodation', label: 'Accommodation',      icon: BedDouble,       show: isRemotePortal || can(roles, 'accommodation') },
+    { href: '/bookings',      label: 'Bookings',           icon: CalendarDays,    show: isRemotePortal || can(roles, 'accommodation'), badge: unreadBookings },
+    { href: '/customers',     label: 'Customers',          icon: Wallet,          show: isRemotePortal || can(roles, 'customers') },
+    { href: '/members',       label: 'Members',            icon: Nfc,             show: (remoteMode === 'live' || (!isRemoteExec && can(roles, 'members'))) },
+    { href: '/analytics',     label: 'Analytics',          icon: BarChart2,       show: isRemotePortal || can(roles, 'analytics') },
+    { href: '/registers',     label: 'Registers',          icon: CreditCard,      show: isRemotePortal || can(roles, 'registers') },
+    { href: '/staff',         label: 'Staff',              icon: Users,           show: isRemotePortal || can(roles, 'staff') },
+    { href: '/logs',          label: 'Logs',               icon: ScrollText,      show: isRemotePortal || can(roles, 'logs') },
+    { href: '/settings',      label: 'Settings',           icon: Settings,        show: isRemotePortal || can(roles, 'settings') },
   ].filter(n => n.show)
 
-  const hasPos = !isRemoteExec && can(roles, 'pos')
+  const hasPos = !isRemoteExec && (remoteMode === 'live' || can(roles, 'pos'))
 
   const sidebarContent = (
     <div className="flex flex-col h-full">
@@ -104,7 +105,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Exec · v4.0.0' : execOnly ? 'Executive Suite · v4.0.0' : 'SMEazy POS · v4.0.0'}
+              {isRemoteExec ? 'Remote Snapshot · v4.3.0' : remoteMode === 'live' ? 'Remote Live · v4.3.0' : execOnly ? 'Executive Suite · v4.3.0' : 'SMEazy POS · v4.3.0'}
             </p>
           </div>
         </div>

@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS public.users (
   id             TEXT PRIMARY KEY,
   username       TEXT NOT NULL UNIQUE,
   email          TEXT NOT NULL UNIQUE,
-  password_hash  TEXT NOT NULL,
+  password_hash  TEXT NOT NULL DEFAULT '',
   sys_admin      INTEGER NOT NULL DEFAULT 0,
   business_staff INTEGER NOT NULL DEFAULT 0,
   display_name   TEXT,
@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS public.company_licenses (
   anon_company_id        TEXT NOT NULL,
   company_hash           TEXT NOT NULL,
   plan_code              TEXT NOT NULL DEFAULT 'SMEAZY_POS_STANDARD',
+  cycle_code             TEXT NOT NULL DEFAULT 'annual',
+  renewal_cycle_months   INTEGER DEFAULT 12,
+  is_lifetime            INTEGER NOT NULL DEFAULT 0,
   activation_date        TEXT NOT NULL,
   renewal_date           TEXT NOT NULL,
   grace_deadline_at      TEXT NOT NULL,
@@ -111,6 +114,44 @@ CREATE TABLE IF NOT EXISTS public.staff_roles (
   role_type     TEXT NOT NULL,
   created_at    TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   UNIQUE(staff_user_id, business_id, role_type)
+);
+
+CREATE TABLE IF NOT EXISTS public.staff_rfid_tags (
+  id             TEXT PRIMARY KEY,
+  business_id    TEXT NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  user_id        TEXT NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  card_uid       TEXT NOT NULL,
+  chip_type      TEXT NOT NULL DEFAULT 'MIFARE_CLASSIC_1K',
+  token_hash     TEXT,
+  label          TEXT,
+  status         TEXT NOT NULL DEFAULT 'ACTIVE',
+  provisioned_by TEXT,
+  provisioned_at TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  revoked_at     TEXT,
+  revoked_by     TEXT,
+  last_tapped_at TEXT,
+  updated_at     TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE TABLE IF NOT EXISTS public.staff_shifts (
+  id               TEXT PRIMARY KEY,
+  business_id      TEXT NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  user_id          TEXT NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  staff_name       TEXT NOT NULL,
+  role_type        TEXT NOT NULL DEFAULT 'operational_staff',
+  department       TEXT,
+  rfid_tag_id      TEXT REFERENCES public.staff_rfid_tags(id) ON DELETE SET NULL,
+  rfid_uid         TEXT,
+  clock_in_at      TEXT NOT NULL,
+  clock_out_at     TEXT,
+  duration_minutes INTEGER,
+  clock_in_method  TEXT NOT NULL DEFAULT 'rfid',
+  clock_out_method TEXT,
+  status           TEXT NOT NULL DEFAULT 'open',
+  notes            TEXT,
+  created_by       TEXT,
+  closed_by        TEXT,
+  updated_at       TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
 
 CREATE TABLE IF NOT EXISTS public.registers (
@@ -541,7 +582,49 @@ CREATE TABLE IF NOT EXISTS public.event_venues (
   updated_at    TEXT NOT NULL
 );
 
--- Idempotent upgrade columns for existing v3.x Supabase deployments
+CREATE TABLE IF NOT EXISTS public.fiscal_item_map (
+  local_item_id            TEXT PRIMARY KEY REFERENCES public.inventory_items(id) ON DELETE CASCADE,
+  business_id              TEXT NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  external_id              TEXT NOT NULL UNIQUE,
+  risiti_item_id           TEXT,
+  item_class_code          TEXT NOT NULL DEFAULT '50202201',
+  tax_type                 TEXT NOT NULL DEFAULT 'B',
+  item_type_code           TEXT NOT NULL DEFAULT '2',
+  quantity_unit            TEXT NOT NULL DEFAULT 'U',
+  package_unit             TEXT NOT NULL DEFAULT 'NT',
+  synced_at                TEXT,
+  updated_at               TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE TABLE IF NOT EXISTS public.fiscal_outbox (
+  id                       TEXT PRIMARY KEY,
+  business_id              TEXT NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  local_sale_id            TEXT NOT NULL UNIQUE,
+  original_sale_id         TEXT,
+  doc_type                 TEXT NOT NULL DEFAULT 'invoice',
+  external_id              TEXT NOT NULL UNIQUE,
+  idempotency_key          TEXT NOT NULL UNIQUE,
+  payload_json             TEXT NOT NULL,
+  risiti_invoice_id        TEXT,
+  last_request_id          TEXT,
+  submission_state         TEXT NOT NULL DEFAULT 'local_pending',
+  is_terminal              INTEGER NOT NULL DEFAULT 0,
+  is_succeeded             INTEGER NOT NULL DEFAULT 0,
+  next_retry_at            TEXT,
+  submission_transport     TEXT,
+  is_simulated             INTEGER NOT NULL DEFAULT 0,
+  kra_invoice_number       TEXT,
+  kra_receipt_number       TEXT,
+  kra_receipt_signature    TEXT,
+  qr_code_data             TEXT,
+  error_message            TEXT,
+  attempts                 INTEGER NOT NULL DEFAULT 0,
+  created_at               TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at               TEXT NOT NULL DEFAULT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+-- Idempotent upgrade columns for existing v3.x / v4.0 Supabase deployments
+ALTER TABLE public.users ALTER COLUMN password_hash SET DEFAULT '';
 ALTER TABLE public.product_categories ADD COLUMN IF NOT EXISTS is_system INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.inventory_items ADD COLUMN IF NOT EXISTS purchase_cost DOUBLE PRECISION;
 ALTER TABLE public.inventory_items ADD COLUMN IF NOT EXISTS units_per_cost DOUBLE PRECISION NOT NULL DEFAULT 1;
@@ -552,6 +635,10 @@ ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS license_number_masked TEX
 ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS license_status TEXT;
 ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS license_activation_date TEXT;
 ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS license_renewal_date TEXT;
+ALTER TABLE public.company_licenses ADD COLUMN IF NOT EXISTS cycle_code TEXT NOT NULL DEFAULT 'annual';
+ALTER TABLE public.company_licenses ADD COLUMN IF NOT EXISTS renewal_cycle_months INTEGER DEFAULT 12;
+ALTER TABLE public.company_licenses ADD COLUMN IF NOT EXISTS is_lifetime INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.receipt_templates ADD COLUMN IF NOT EXISTS logo_width_px INTEGER NOT NULL DEFAULT 64;
 ALTER TABLE public.bookings ADD COLUMN IF NOT EXISTS venue_id TEXT;
 ALTER TABLE public.bookings ADD COLUMN IF NOT EXISTS venue_name_snapshot TEXT;
 ALTER TABLE public.bookings ADD COLUMN IF NOT EXISTS pricing_unit TEXT;
@@ -563,14 +650,14 @@ DECLARE
 BEGIN
   FOREACH tbl IN ARRAY ARRAY[
     'tenants','users','user_profiles','user_roles','businesses','company_licenses',
-    'staff_records','staff_roles','registers','register_categories',
+    'staff_records','staff_roles','staff_rfid_tags','staff_shifts','registers','register_categories',
     'product_categories','inventory_items','recipe_components','suppliers',
     'requisitions','requisition_lines','inventory_batches','inventory_movements',
     'stock_takes','stock_take_lines','floor_tables','customers','pos_orders',
     'pos_order_items','payment_records','tab_settlements','refund_requests',
     'kitchen_orders','kitchen_order_items','accommodation_rooms','event_venues','bookings',
     'business_settings','receipt_templates','wallet_ledger','audit_logs',
-    'table_service_requests'
+    'table_service_requests','fiscal_item_map','fiscal_outbox'
   ]
   LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', tbl);

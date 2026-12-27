@@ -5,6 +5,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Payment gateway adapters for SMEazy Licensing Engine:
+ * - Paystack API (Sandbox Test & Live keys, Initialize Transaction, Server-Side Verify, HMAC-SHA512 Webhook)
  * - PesaPal API 3.0 (OAuth token, SubmitOrderRequest, server-side GetTransactionStatus verification)
  * - Safaricom Daraja M-Pesa STK Push (OAuth token, processrequest, webhook secret verification)
  * - Manual / Bank Transfer (human admin approval flow)
@@ -12,6 +13,18 @@ if ( ! defined( 'ABSPATH' ) ) {
 class Smeazy_Lic_Gateways {
     public static function available_gateways() {
         $list = array();
+        if ( (bool) Smeazy_Lic_Vault::get( 'paystack_enabled', 0 ) ) {
+            $is_sandbox = 'live' !== Smeazy_Lic_Vault::get( 'paystack_env', 'sandbox' );
+            $list[]     = array(
+                'id'    => 'PAYSTACK',
+                'label' => $is_sandbox
+                    ? 'Paystack — Cards & M-Pesa (Sandbox Test)'
+                    : 'Paystack (Cards, M-Pesa & Bank)',
+                'note'  => $is_sandbox
+                    ? 'Sandbox test mode active — instant automated license unlock.'
+                    : 'Instant automated verification via Paystack (Visa, Mastercard, M-Pesa).',
+            );
+        }
         if ( (bool) Smeazy_Lic_Vault::get( 'pesapal_enabled', 0 ) ) {
             $list[] = array(
                 'id'    => 'PESAPAL',
@@ -34,6 +47,28 @@ class Smeazy_Lic_Gateways {
             );
         }
         return $list;
+    }
+
+    public static function paystack_base_url() {
+        return 'https://api.paystack.co';
+    }
+
+    public static function paystack_env() {
+        return 'live' === Smeazy_Lic_Vault::get( 'paystack_env', 'sandbox' ) ? 'live' : 'sandbox';
+    }
+
+    public static function paystack_active_secret_key() {
+        $key_name = 'live' === self::paystack_env() ? 'paystack_live_secret_key' : 'paystack_test_secret_key';
+        return Smeazy_Lic_Vault::get_secret( $key_name );
+    }
+
+    public static function paystack_active_public_key() {
+        $key_name = 'live' === self::paystack_env() ? 'paystack_live_public_key' : 'paystack_test_public_key';
+        return Smeazy_Lic_Vault::get_secret( $key_name );
+    }
+
+    public static function get_paystack_webhook_url() {
+        return rest_url( 'smeazy-licensing/v1/webhooks/paystack' );
     }
 
     public static function pesapal_base_url() {
@@ -77,6 +112,9 @@ class Smeazy_Lic_Gateways {
     public static function initiate_payment( array $order, WP_User $user, array $product_meta, $phone = '' ) {
         $provider = strtoupper( (string) $order['payment_provider'] );
 
+        if ( 'PAYSTACK' === $provider ) {
+            return self::initiate_paystack( $order, $user, $product_meta );
+        }
         if ( 'PESAPAL' === $provider ) {
             return self::initiate_pesapal( $order, $user, $product_meta );
         }
@@ -106,6 +144,200 @@ class Smeazy_Lic_Gateways {
             'instructions' => $instructions,
             'poll_url'     => rest_url( 'smeazy-licensing/v1/orders/' . $order['id'] . '/status' ),
         );
+    }
+
+    /**
+     * Initialize a Paystack Checkout transaction (Sandbox or Live depending on active environment).
+     *
+     * @param array<string, mixed> $order
+     * @param WP_User              $user
+     * @param array<string, mixed> $product_meta
+     * @return array<string, mixed>|WP_Error
+     */
+    private static function initiate_paystack( array $order, WP_User $user, array $product_meta ) {
+        $env        = self::paystack_env();
+        $secret_key = self::paystack_active_secret_key();
+        if ( '' === $secret_key ) {
+            return new WP_Error(
+                'paystack_unconfigured',
+                sprintf( 'Paystack %s Secret Key is not configured in Licensing Settings.', 'live' === $env ? 'Live' : 'Sandbox (Test)' ),
+                array( 'status' => 422 )
+            );
+        }
+
+        // Guard against mismatched test/live keys
+        if ( 'sandbox' === $env && 0 === strpos( $secret_key, 'sk_live_' ) ) {
+            return new WP_Error( 'paystack_key_mismatch', 'Paystack is set to Sandbox mode, but a Live secret key (sk_live_) was provided in the Sandbox slot.', array( 'status' => 422 ) );
+        }
+        if ( 'live' === $env && 0 === strpos( $secret_key, 'sk_test_' ) ) {
+            return new WP_Error( 'paystack_key_mismatch', 'Paystack is set to Live mode, but a Test secret key (sk_test_) was provided in the Live slot.', array( 'status' => 422 ) );
+        }
+
+        $amount_minor = (int) round( (float) $order['amount_kes'] * 100 );
+        if ( $amount_minor <= 0 ) {
+            return new WP_Error( 'paystack_invalid_amount', 'Paystack requires a positive payable amount (> KES 0).', array( 'status' => 422 ) );
+        }
+
+        $callback = add_query_arg(
+            array(
+                'smeazy_order' => $order['id'],
+                'gateway'      => 'paystack',
+                'reference'    => $order['payment_ref'],
+            ),
+            Smeazy_Lic_Vault::get_page_url( 'checkout_page_id', '/checkout/' )
+        );
+
+        $raw_channels = (string) Smeazy_Lic_Vault::get( 'paystack_channels', 'card,mobile_money,bank' );
+        $channels     = array_values( array_filter( array_map( 'trim', explode( ',', strtolower( $raw_channels ) ) ) ) );
+        if ( empty( $channels ) ) {
+            $channels = array( 'card', 'mobile_money', 'bank' );
+        }
+
+        $payload = array(
+            'email'        => $user->user_email,
+            'amount'       => $amount_minor,
+            'currency'     => strtoupper( (string) ( $order['currency'] ?: 'KES' ) ),
+            'reference'    => (string) $order['payment_ref'],
+            'callback_url' => $callback,
+            'channels'     => $channels,
+            'metadata'     => array(
+                'order_id'     => $order['id'],
+                'user_id'      => (int) $user->ID,
+                'product_slug' => $product_meta['slug'],
+                'product_name' => $product_meta['name'],
+                'cycle_code'   => (string) ( $order['cycle_code'] ?? 'annual' ),
+                'order_type'   => (string) $order['order_type'],
+                'environment'  => $env,
+            ),
+        );
+
+        $res = wp_remote_post(
+            self::paystack_base_url() . '/transaction/initialize',
+            array(
+                'timeout' => 20,
+                'headers' => array(
+                    'Accept'        => 'application/json',
+                    'Content-Type'  => 'application/json',
+                    'Authorization' => 'Bearer ' . $secret_key,
+                ),
+                'body'    => wp_json_encode( $payload ),
+            )
+        );
+        if ( is_wp_error( $res ) ) {
+            return $res;
+        }
+        $http_code = (int) wp_remote_retrieve_response_code( $res );
+        $body      = json_decode( (string) wp_remote_retrieve_body( $res ), true );
+        if ( $http_code < 200 || $http_code >= 300 || empty( $body['status'] ) || empty( $body['data']['authorization_url'] ) ) {
+            $msg = is_array( $body ) && ! empty( $body['message'] ) ? (string) $body['message'] : 'Paystack rejected transaction initialization.';
+            return new WP_Error( 'paystack_init_failed', 'Paystack error: ' . $msg, array( 'status' => 502 ) );
+        }
+
+        $tracking_ref = ! empty( $body['data']['reference'] ) ? (string) $body['data']['reference'] : (string) $order['payment_ref'];
+        global $wpdb;
+        $wpdb->update(
+            Smeazy_Lic_DB::table( 'orders' ),
+            array(
+                'external_tracking_id' => sanitize_text_field( $tracking_ref ),
+                'updated_at'           => gmdate( 'Y-m-d H:i:s' ),
+            ),
+            array( 'id' => $order['id'] )
+        );
+
+        return array(
+            'mode'         => 'REDIRECT',
+            'order_id'     => $order['id'],
+            'payment_ref'  => $order['payment_ref'],
+            'reference'    => $tracking_ref,
+            'access_code'  => (string) ( $body['data']['access_code'] ?? '' ),
+            'redirect_url' => (string) $body['data']['authorization_url'],
+            'environment'  => $env,
+            'poll_url'     => rest_url( 'smeazy-licensing/v1/orders/' . $order['id'] . '/status' ),
+        );
+    }
+
+    /**
+     * Server-side Paystack transaction verification (`GET /transaction/verify/{reference}`).
+     * Strictly verifies status === 'success', matching reference, currency, and paid minor-unit amount.
+     *
+     * @param string      $reference
+     * @param float|null  $expected_amount_kes
+     * @param string      $expected_currency
+     * @return array<string, mixed>|WP_Error
+     */
+    public static function verify_paystack_transaction( $reference, $expected_amount_kes = null, $expected_currency = 'KES' ) {
+        $secret_key = self::paystack_active_secret_key();
+        if ( '' === $secret_key ) {
+            return new WP_Error( 'paystack_unconfigured', 'Paystack Secret Key is not configured.' );
+        }
+        $clean_ref = trim( (string) $reference );
+        if ( '' === $clean_ref ) {
+            return new WP_Error( 'missing_reference', 'Paystack transaction reference is required.' );
+        }
+
+        $res = wp_remote_get(
+            self::paystack_base_url() . '/transaction/verify/' . rawurlencode( $clean_ref ),
+            array(
+                'timeout' => 15,
+                'headers' => array(
+                    'Accept'        => 'application/json',
+                    'Authorization' => 'Bearer ' . $secret_key,
+                ),
+            )
+        );
+        if ( is_wp_error( $res ) ) {
+            return $res;
+        }
+        $body = json_decode( (string) wp_remote_retrieve_body( $res ), true );
+        if ( ! is_array( $body ) || empty( $body['data'] ) || ! is_array( $body['data'] ) ) {
+            return new WP_Error( 'paystack_bad_response', 'Invalid response from Paystack verify endpoint.' );
+        }
+
+        $data          = $body['data'];
+        $tx_status     = strtolower( (string) ( $data['status'] ?? '' ) );
+        $tx_currency   = strtoupper( (string) ( $data['currency'] ?? '' ) );
+        $tx_ref        = (string) ( $data['reference'] ?? '' );
+        $tx_amt_minor  = (int) ( $data['amount'] ?? 0 );
+        $tx_channel    = (string) ( $data['channel'] ?? 'paystack' );
+        $tx_domain     = (string) ( $data['domain'] ?? self::paystack_env() );
+        $expected_min  = null !== $expected_amount_kes ? (int) round( (float) $expected_amount_kes * 100 ) : 0;
+
+        $amount_ok   = null === $expected_amount_kes || $tx_amt_minor >= $expected_min;
+        $currency_ok = '' === $expected_currency || strtoupper( $expected_currency ) === $tx_currency;
+        $ref_ok      = hash_equals( $clean_ref, $tx_ref );
+
+        return array(
+            'verified'        => ! empty( $body['status'] ) && 'success' === $tx_status && $ref_ok && $amount_ok && $currency_ok,
+            'tx_status'       => $tx_status,
+            'reference'       => $tx_ref,
+            'amount_minor'    => $tx_amt_minor,
+            'amount_kes'      => round( $tx_amt_minor / 100, 2 ),
+            'currency'        => $tx_currency,
+            'channel'         => $tx_channel,
+            'domain'          => $tx_domain,
+            'gateway_response'=> (string) ( $data['gateway_response'] ?? '' ),
+            'raw'             => $body,
+        );
+    }
+
+    /**
+     * Constant-time verification of Paystack `X-Paystack-Signature` (HMAC-SHA512 over raw JSON body).
+     *
+     * @param string $raw_body
+     * @param string $signature_header
+     * @return bool
+     */
+    public static function verify_paystack_webhook_signature( $raw_body, $signature_header ) {
+        $sig = strtolower( trim( (string) $signature_header ) );
+        if ( '' === $sig ) {
+            return false;
+        }
+        $secret = self::paystack_active_secret_key();
+        if ( '' === $secret ) {
+            return false;
+        }
+        $expected = hash_hmac( 'sha512', (string) $raw_body, $secret );
+        return hash_equals( $expected, $sig );
     }
 
     private static function pesapal_token() {

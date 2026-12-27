@@ -6,7 +6,7 @@
  * Concurrent visitors on `https://smeazy.structellect.co.ke/smeazy-pos/demo/` NEVER collide.
  */
 
-const STORAGE_KEY = 'smeazy_live_demo_state_v4'
+const STORAGE_KEY = 'smeazy_live_demo_state_v4_3'
 
 export interface DemoState {
   schema_version: string
@@ -41,6 +41,8 @@ export interface DemoState {
   settings: Record<string, string>
   license: any
   serviceRequests: any[]
+  staffRfidTags?: any[]
+  staffShifts?: any[]
 }
 
 let memoryState: DemoState | null = null
@@ -52,14 +54,14 @@ function readFromStorage(): DemoState | null {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (parsed && parsed.schema_version === '4.0.0' && parsed.business) return parsed
+      if (parsed && parsed.schema_version === '4.3.0' && parsed.business) return parsed
     }
   } catch { /* ignore */ }
   try {
     const raw = sessionStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (parsed && parsed.schema_version === '4.0.0' && parsed.business) return parsed
+      if (parsed && parsed.schema_version === '4.3.0' && parsed.business) return parsed
     }
   } catch { /* ignore */ }
   return null

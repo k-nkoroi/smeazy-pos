@@ -101,8 +101,27 @@ impl InventoryService {
         .bind(id).bind(business_id)
         .execute(&self.db).await.map_err(ApiError::from)?;
 
-        sqlx::query_as::<_, Category>("SELECT * FROM product_categories WHERE id=?")
-            .bind(id).fetch_one(&self.db).await.map_err(ApiError::from)
+        let cat = sqlx::query_as::<_, Category>("SELECT * FROM product_categories WHERE id=?")
+            .bind(id).fetch_one(&self.db).await.map_err(ApiError::from)?;
+        smeazy_common::sync_outbox::enqueue_sync_event(
+            &self.db,
+            business_id,
+            "sync_categories",
+            &cat.id,
+            "UPSERT",
+            serde_json::json!({
+                "id": cat.id,
+                "company_id": business_id,
+                "name": cat.name,
+                "color": cat.color,
+                "department": cat.department,
+                "sort_order": cat.sort_order,
+                "is_active": cat.is_active,
+            }),
+            format!("cat:{}:upd:{}", cat.id, Uuid::new_v4().simple()),
+        )
+        .await;
+        Ok(cat)
     }
 
     pub async fn create_category(&self, business_id: &str, req: CreateCategoryReq) -> Result<Category, ApiError> {
@@ -376,21 +395,62 @@ impl InventoryService {
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.price_update", "inventory_item", summary)
             .actor(ctx.user_id.to_string()).entity(item_id, after.name.clone())
             .meta(&serde_json::json!({ "old_sale": before.sale_price, "new_sale": after.sale_price, "old_cost": before.cost_price, "new_cost": after.cost_price }))).await;
+        smeazy_common::sync_outbox::enqueue_sync_event(
+            &self.db,
+            &bid,
+            "sync_products",
+            &after.id,
+            "UPSERT",
+            serde_json::json!({
+                "id": after.id,
+                "company_id": bid,
+                "category_id": after.category_id,
+                "sku": after.sku,
+                "name": after.name,
+                "item_type": after.item_type,
+                "sale_price": after.sale_price,
+                "cost_price": after.cost_price,
+                "reorder_level": after.reorder_level,
+                "unit_of_measure": after.unit_of_measure,
+                "is_active": after.is_active,
+            }),
+            format!("prod:{}:price:{}", after.id, Uuid::new_v4().simple()),
+        )
+        .await;
         Ok(after)
     }
 
     pub async fn adjust_stock(&self, ctx: &TenantContext, item_id: &str, req: AdjustStockReq) -> Result<InventoryItem, ApiError> {
         let bid = ctx.business_id.map(|b| b.to_string()).unwrap_or_default();
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
         sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand + ?, updated_at=datetime('now') WHERE id=? AND business_id=?")
             .bind(req.delta).bind(item_id).bind(&bid)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+        let mov_id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,moved_by,notes) VALUES (?,?,'adjustment',?,?,?)")
-            .bind(Uuid::new_v4().to_string()).bind(item_id).bind(req.delta)
+            .bind(&mov_id).bind(item_id).bind(req.delta)
             .bind(ctx.user_id.to_string()).bind(&req.reason)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+        let ledger_reason = if req.delta >= 0.0 { "RESTOCK" } else { "STOCK_TAKE_ADJ" };
+        smeazy_common::sync_outbox::record_inventory_ledger_tx(
+            &mut tx,
+            &bid,
+            item_id,
+            None,
+            req.delta,
+            ledger_reason,
+            Some(&mov_id),
+            Some(&ctx.user_id.to_string()),
+            format!("adj:{}", mov_id),
+        )
+        .await
+        .map_err(ApiError::from)?;
         // A negative manual adjustment draws down batches FEFO too, so the Expiry
         // overlay stays consistent with the item's real stock level.
-        if req.delta < 0.0 { self.consume_batches_fefo(&bid, item_id, -req.delta).await; }
+        if req.delta < 0.0 {
+            Self::consume_batches_fefo_tx(&mut tx, &bid, item_id, -req.delta).await.map_err(ApiError::from)?;
+        }
+        tx.commit().await.map_err(ApiError::from)?;
         let item = self.get_item(item_id).await?;
         if item.item_type == "assembly" {
             let _ = self.sync_recipe_product_quantities(&bid).await;
@@ -411,14 +471,30 @@ impl InventoryService {
         // Assembled product spoilage depletes ingredients; direct products deplete own stock.
         let depleted = self.deplete_ingredients(&bid, item_id, quantity, "spoil", None).await?;
         if !depleted {
+            let mut tx = self.db.begin().await.map_err(ApiError::from)?;
             sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand - ?, updated_at=datetime('now') WHERE id=? AND business_id=?")
                 .bind(quantity).bind(item_id).bind(&bid)
-                .execute(&self.db).await.map_err(ApiError::from)?;
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
+            let mov_id = Uuid::new_v4().to_string();
             sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,moved_by,notes) VALUES (?,?,'spoil',?,?,?)")
-                .bind(Uuid::new_v4().to_string()).bind(item_id).bind(-quantity)
+                .bind(&mov_id).bind(item_id).bind(-quantity)
                 .bind(ctx.user_id.to_string()).bind(reason)
-                .execute(&self.db).await.map_err(ApiError::from)?;
-            self.consume_batches_fefo(&bid, item_id, quantity).await;
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
+            smeazy_common::sync_outbox::record_inventory_ledger_tx(
+                &mut tx,
+                &bid,
+                item_id,
+                None,
+                -quantity,
+                "WASTE",
+                Some(&mov_id),
+                Some(&ctx.user_id.to_string()),
+                format!("spoil:{}", mov_id),
+            )
+            .await
+            .map_err(ApiError::from)?;
+            Self::consume_batches_fefo_tx(&mut tx, &bid, item_id, quantity).await.map_err(ApiError::from)?;
+            tx.commit().await.map_err(ApiError::from)?;
         }
         let item = self.get_item(item_id).await?;
         if depleted || item.item_type == "assembly" {
@@ -528,15 +604,33 @@ impl InventoryService {
             let depleted = self.deplete_ingredients(bid, item_id, quantity, "sale", Some(order_id)).await?;
             if depleted { return Ok(()); }
         }
-        // Direct-stock product (e.g. bar item): deduct its own stock (skipping non-tracked items like Accommodation rooms).
+        // Direct-stock product (e.g. bar item): deduct its own stock atomically with append-only ledger + FEFO batches.
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
         let updated = sqlx::query("UPDATE inventory_items SET quantity_on_hand = quantity_on_hand - ?, updated_at=datetime('now') WHERE id=? AND track_inventory=1")
-            .bind(quantity).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(quantity).bind(item_id).execute(&mut *tx).await.map_err(ApiError::from)?;
         if updated.rows_affected() > 0 {
+            let mov_id = Uuid::new_v4().to_string();
             sqlx::query("INSERT INTO inventory_movements (id,item_id,order_id,movement_type,delta_qty) VALUES (?,?,?,'sale',?)")
-                .bind(Uuid::new_v4().to_string()).bind(item_id).bind(order_id).bind(-quantity)
-                .execute(&self.db).await.map_err(ApiError::from)?;
-            if let Some(ref bid) = bid { self.consume_batches_fefo(bid, item_id, quantity).await; }
+                .bind(&mov_id).bind(item_id).bind(order_id).bind(-quantity)
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
+            if let Some(ref bid) = bid {
+                smeazy_common::sync_outbox::record_inventory_ledger_tx(
+                    &mut tx,
+                    bid,
+                    item_id,
+                    None,
+                    -quantity,
+                    "SALE",
+                    Some(order_id),
+                    None,
+                    format!("sale:{}:{}:{}", order_id, item_id, mov_id),
+                )
+                .await
+                .map_err(ApiError::from)?;
+                Self::consume_batches_fefo_tx(&mut tx, bid, item_id, quantity).await.map_err(ApiError::from)?;
+            }
         }
+        tx.commit().await.map_err(ApiError::from)?;
         Ok(())
     }
 
@@ -815,6 +909,21 @@ impl InventoryService {
                 sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'stock_take',?,?)")
                     .bind(Uuid::new_v4().to_string()).bind(&line.item_id).bind(variance)
                     .bind(format!("{} stock take {}", take.scope, st_id)).execute(&mut *tx).await.map_err(ApiError::from)?;
+                if variance.abs() > 0.0001 {
+                    smeazy_common::sync_outbox::record_inventory_ledger_tx(
+                        &mut tx,
+                        business_id,
+                        &line.item_id,
+                        None,
+                        variance,
+                        "STOCK_TAKE_ADJ",
+                        Some(st_id),
+                        Some(&take.performed_by),
+                        format!("stocktake:{}:{}", st_id, line.item_id),
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
+                }
                 if variance < -0.0001 {
                     Self::consume_batches_fefo_tx(&mut tx, business_id, &line.item_id, -variance)
                         .await.map_err(ApiError::from)?;

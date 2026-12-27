@@ -319,7 +319,48 @@ class Smeazy_Cat_Demo_Runner {
         if ( ! empty( $dl_slug ) ) {
             $post = get_page_by_path( sanitize_title( (string) $dl_slug ), OBJECT, 'smeazy_product' );
             if ( $post && 'publish' === $post->post_status ) {
+                // Prefer redirecting to the real WordPress Downloads page so FSE block themes (SaasLauncher)
+                // render the exact site header, navigation bar, styles, and footer cleanly.
+                $dl_page_id = class_exists( 'Smeazy_Lic_Vault' ) ? (int) Smeazy_Lic_Vault::get( 'downloads_page_id', 0 ) : 0;
+                if ( $dl_page_id <= 0 || 'publish' !== get_post_status( $dl_page_id ) ) {
+                    $fallback_page = get_page_by_path( 'downloads' );
+                    if ( $fallback_page && 'publish' === $fallback_page->post_status ) {
+                        $dl_page_id = (int) $fallback_page->ID;
+                    }
+                }
+                if ( $dl_page_id > 0 && get_permalink( $dl_page_id ) ) {
+                    wp_safe_redirect( add_query_arg( 'product', $post->post_name, get_permalink( $dl_page_id ) ), 302 );
+                    exit;
+                }
+
                 status_header( 200 );
+                if ( function_exists( 'wp_is_block_theme' ) && wp_is_block_theme() ) {
+                    $header_html  = do_blocks( '<!-- wp:template-part {"slug":"header","tagName":"header"} /-->' );
+                    $content_html = do_shortcode( '[smeazy_downloads product="' . esc_attr( $post->post_name ) . '"]' );
+                    $footer_html  = do_blocks( '<!-- wp:template-part {"slug":"footer","tagName":"footer"} /-->' );
+                    ?><!doctype html>
+<html <?php language_attributes(); ?>>
+<head>
+  <meta charset="<?php bloginfo( 'charset' ); ?>" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title><?php echo esc_html( $post->post_title . ' Downloads — ' . get_bloginfo( 'name' ) ); ?></title>
+  <?php wp_head(); ?>
+</head>
+<body <?php body_class(); ?>>
+<?php wp_body_open(); ?>
+<div class="wp-site-blocks">
+  <?php echo $header_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+  <main class="wp-block-group" style="padding:32px 16px;">
+    <?php echo $content_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+  </main>
+  <?php echo $footer_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+</div>
+<?php wp_footer(); ?>
+</body>
+</html><?php
+                    exit;
+                }
+
                 get_header();
                 echo '<main class="smz-page-wrap">' . do_shortcode( '[smeazy_downloads product="' . esc_attr( $post->post_name ) . '"]' ) . '</main>';
                 get_footer();

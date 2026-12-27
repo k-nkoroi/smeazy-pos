@@ -4,7 +4,7 @@ Tags: digital-downloads, releases, software-catalog, cloudflare-pages-demo
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.1.0
+Stable tag: 1.1.1
 License: Proprietary
 
 Digital product catalog, off-site Cloudflare Pages live demo redirector (with on-site ZIP fallback), 2 MB chunked multi-platform installer + Tauri `.sig` release manager, and protected download portal for SMEazy Digital Solutions.

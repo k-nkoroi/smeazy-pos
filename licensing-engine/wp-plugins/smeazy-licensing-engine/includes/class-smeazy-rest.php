@@ -34,6 +34,11 @@ class Smeazy_Lic_Rest {
         ) );
 
         // Payment Webhooks (Public HTTPS; verified server-side against provider or secret token)
+        register_rest_route( self::NS, '/webhooks/paystack', array(
+            'methods'             => 'POST',
+            'callback'            => array( __CLASS__, 'webhook_paystack' ),
+            'permission_callback' => '__return_true',
+        ) );
         register_rest_route( self::NS, '/webhooks/pesapal', array(
             'methods'             => array( 'GET', 'POST' ),
             'callback'            => array( __CLASS__, 'webhook_pesapal' ),
@@ -199,6 +204,28 @@ class Smeazy_Lic_Rest {
             return new WP_Error( 'forbidden', 'Access denied.', array( 'status' => 403 ) );
         }
 
+        // If returning from Paystack while still PENDING, actively verify server-side via GET /transaction/verify/{ref}
+        if ( 'PENDING' === $order['status'] && 'PAYSTACK' === $order['payment_provider'] ) {
+            $ref   = ! empty( $order['external_tracking_id'] ) ? (string) $order['external_tracking_id'] : (string) $order['payment_ref'];
+            $check = Smeazy_Lic_Gateways::verify_paystack_transaction( $ref, (float) $order['amount_kes'], (string) $order['currency'] );
+            if ( ! is_wp_error( $check ) && ! empty( $check['verified'] ) ) {
+                $note = sprintf( 'Paystack:%s (%s/%s)', $check['reference'], $check['channel'], $check['domain'] );
+                Smeazy_Lic_Licenses::fulfill_verified_order( $order['id'], null, $note );
+                $order['status'] = 'VERIFIED';
+            } elseif ( ! is_wp_error( $check ) && in_array( $check['tx_status'], array( 'failed', 'reversed' ), true ) ) {
+                $wpdb->update(
+                    Smeazy_Lic_DB::table( 'orders' ),
+                    array(
+                        'status'     => 'FAILED',
+                        'notes'      => trim( (string) $order['notes'] . ' | PAYSTACK_FAIL:' . $check['gateway_response'] ),
+                        'updated_at' => gmdate( 'Y-m-d H:i:s' ),
+                    ),
+                    array( 'id' => $order['id'] )
+                );
+                $order['status'] = 'FAILED';
+            }
+        }
+
         // If returning from PesaPal with tracking ID while still PENDING, actively verify server-side
         if ( 'PENDING' === $order['status'] && 'PESAPAL' === $order['payment_provider'] && ! empty( $order['external_tracking_id'] ) ) {
             $check = Smeazy_Lic_Gateways::verify_pesapal_transaction( $order['external_tracking_id'] );
@@ -222,6 +249,67 @@ class Smeazy_Lic_Rest {
             'payment_ref'  => $order['payment_ref'],
             'status'       => $order['status'],
             'redirect_url' => $redirect_url,
+        ) );
+    }
+
+    public static function webhook_paystack( WP_REST_Request $req ) {
+        $raw_body = (string) $req->get_body();
+        $sig      = (string) $req->get_header( 'x-paystack-signature' );
+        if ( '' === $sig && ! empty( $_SERVER['HTTP_X_PAYSTACK_SIGNATURE'] ) ) {
+            $sig = (string) wp_unslash( $_SERVER['HTTP_X_PAYSTACK_SIGNATURE'] );
+        }
+        if ( ! Smeazy_Lic_Gateways::verify_paystack_webhook_signature( $raw_body, $sig ) ) {
+            return new WP_Error( 'invalid_paystack_signature', 'Invalid X-Paystack-Signature HMAC-SHA512 header.', array( 'status' => 401 ) );
+        }
+
+        $payload = json_decode( $raw_body, true );
+        if ( ! is_array( $payload ) || empty( $payload['event'] ) ) {
+            return new WP_Error( 'invalid_payload', 'Malformed Paystack webhook JSON.', array( 'status' => 400 ) );
+        }
+
+        $event = (string) $payload['event'];
+        if ( 'charge.success' !== $event ) {
+            return rest_ensure_response( array( 'received' => true, 'ignored_event' => $event ) );
+        }
+
+        $data = isset( $payload['data'] ) && is_array( $payload['data'] ) ? $payload['data'] : array();
+        $ref  = sanitize_text_field( (string) ( $data['reference'] ?? '' ) );
+        if ( '' === $ref ) {
+            return new WP_Error( 'missing_reference', 'Paystack charge.success missing reference.', array( 'status' => 400 ) );
+        }
+
+        global $wpdb;
+        $order = $wpdb->get_row(
+            $wpdb->prepare(
+                'SELECT * FROM ' . Smeazy_Lic_DB::table( 'orders' ) . ' WHERE payment_ref = %s OR external_tracking_id = %s LIMIT 1',
+                $ref,
+                $ref
+            ),
+            ARRAY_A
+        );
+        if ( ! $order ) {
+            return rest_ensure_response( array( 'received' => true, 'matched' => false ) );
+        }
+
+        // Cross-check paid amount & currency before fulfillment (plus live server verify as defense-in-depth)
+        $paid_minor     = (int) ( $data['amount'] ?? 0 );
+        $expected_minor = (int) round( (float) $order['amount_kes'] * 100 );
+        $paid_currency  = strtoupper( (string) ( $data['currency'] ?? '' ) );
+        if ( $paid_minor < $expected_minor || strtoupper( (string) $order['currency'] ) !== $paid_currency ) {
+            return new WP_Error( 'amount_mismatch', 'Paystack paid amount or currency does not match order.', array( 'status' => 422 ) );
+        }
+
+        $verified = Smeazy_Lic_Gateways::verify_paystack_transaction( $ref, (float) $order['amount_kes'], (string) $order['currency'] );
+        if ( ! is_wp_error( $verified ) && ! empty( $verified['verified'] ) ) {
+            $note = sprintf( 'PaystackWebhook:%s (%s/%s)', $verified['reference'], $verified['channel'], $verified['domain'] );
+            Smeazy_Lic_Licenses::fulfill_verified_order( $order['id'], null, $note );
+        }
+
+        return rest_ensure_response( array(
+            'received'  => true,
+            'matched'   => true,
+            'order_id'  => $order['id'],
+            'reference' => $ref,
         ) );
     }
 

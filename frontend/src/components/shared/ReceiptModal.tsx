@@ -24,6 +24,7 @@ export interface ReceiptPaymentRow {
 }
 
 export interface ReceiptModalData {
+  order_id?: string
   order_number?: string
   opened_at?: string
   closed_at?: string | null
@@ -74,8 +75,16 @@ export function ReceiptModal({
     }).catch(() => {})
   }, [])
 
+  // Ghost-discount fix: sum ONLY explicit item discounts + explicit order discount.
+  // Only compute grossList - total_amount when a Director's Rate override is explicitly active.
   const grossList = data.items.reduce((s, it) => s + it.unit_price * it.quantity, 0)
-  const totalDiscount = Math.max(0, grossList - data.total_amount)
+  const explicitItemDiscounts = data.items.reduce((s, it) => s + Math.max(0, it.discount || 0), 0)
+  const explicitOrderDiscount = Math.max(0, data.discount || 0)
+  const isDirectorRate = data.discount_type === 'directors_promo' || data.discount_type === 'directors_discount'
+  const totalDiscount = isDirectorRate
+    ? Math.max(0, grossList - data.total_amount)
+    : Math.round((explicitItemDiscounts + explicitOrderDiscount) * 100) / 100
+  const logoWidthPx = Math.min(240, Math.max(24, Number(receiptTemplate?.logo_width_px) || 64))
 
   const banner = data.bannerText ?? (data.isCopy ? 'COPY / DUPLICATE RECEIPT' : null)
 
@@ -121,7 +130,12 @@ export function ReceiptModal({
 
         <div className="p-6 text-center border-b border-dashed border-slate-300">
           {(receiptTemplate?.show_logo ?? true) && business?.logo_url && (
-            <img src={business.logo_url} alt="" className="w-16 h-16 object-contain mx-auto mb-2" />
+            <img
+              src={business.logo_url}
+              alt=""
+              className="object-contain mx-auto mb-2"
+              style={{ width: `${logoWidthPx}px`, maxWidth: '100%', height: 'auto' }}
+            />
           )}
           <h2 className="font-black text-lg">{business?.name ?? 'SMEazy POS'}</h2>
           {receiptTemplate?.header_text && (

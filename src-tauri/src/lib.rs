@@ -5,6 +5,10 @@
 // On Android/iOS: exports the mobile JNI entry point and launches the POS webview.
 
 use tauri::Manager;
+#[cfg(mobile)]
+use std::sync::Arc;
+#[cfg(mobile)]
+use tokio::sync::OnceCell;
 #[cfg(desktop)]
 mod pn532_serial;
 #[cfg(desktop)]
@@ -31,6 +35,47 @@ struct SidecarHandle {
 
 #[cfg(desktop)]
 struct SidecarState(Mutex<Option<SidecarHandle>>);
+
+#[cfg(mobile)]
+struct MobileRouterHolder {
+    router: axum::Router,
+    #[allow(dead_code)]
+    state: smeazy_api::AppState,
+}
+
+#[cfg(mobile)]
+struct MobileApiState {
+    cell: Arc<OnceCell<Result<MobileRouterHolder, String>>>,
+}
+
+#[derive(serde::Deserialize)]
+struct LocalApiRequestPayload {
+    method: String,
+    path: String,
+    query: Option<String>,
+    #[serde(default)]
+    headers: std::collections::HashMap<String, String>,
+    body: Option<String>,
+    #[serde(default)]
+    body_is_base64: bool,
+}
+
+#[derive(serde::Serialize)]
+struct LocalApiResponsePayload {
+    status: u16,
+    headers: std::collections::HashMap<String, String>,
+    body: String,
+    is_base64: bool,
+}
+
+#[derive(serde::Serialize)]
+struct DeviceRuntimeInfo {
+    platform: String,
+    default_mode: String,
+    app_version: String,
+    supports_zero_port_ipc: bool,
+    supports_lan_host: bool,
+}
 
 #[derive(serde::Serialize, Clone)]
 struct UpdateInfo {
@@ -621,6 +666,103 @@ async fn pn532_cancel_operation() -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn get_device_runtime_info(app: tauri::AppHandle) -> Result<DeviceRuntimeInfo, String> {
+    let app_version = app.package_info().version.to_string();
+    #[cfg(mobile)]
+    {
+        Ok(DeviceRuntimeInfo {
+            platform: "mobile".to_string(),
+            default_mode: "STANDALONE_MOBILE".to_string(),
+            app_version,
+            supports_zero_port_ipc: true,
+            supports_lan_host: false,
+        })
+    }
+    #[cfg(desktop)]
+    {
+        Ok(DeviceRuntimeInfo {
+            platform: "desktop".to_string(),
+            default_mode: "HOST_SERVER".to_string(),
+            app_version,
+            supports_zero_port_ipc: false,
+            supports_lan_host: true,
+        })
+    }
+}
+
+/// Zero-Port In-Process Tauri IPC Bridge for `STANDALONE_MOBILE` (Android/iOS).
+/// Invokes the embedded Axum Router + SQLx SQLite state via `tower::ServiceExt::oneshot()`
+/// without spawning a sidecar or binding port 8000.
+#[tauri::command]
+async fn local_api_request(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+    #[allow(unused_variables)] req: LocalApiRequestPayload,
+) -> Result<LocalApiResponsePayload, String> {
+    #[cfg(mobile)]
+    {
+        let api_state = app
+            .try_state::<MobileApiState>()
+            .ok_or_else(|| "Mobile API state not initialized".to_string())?;
+        let app_clone = app.clone();
+        let holder_res = api_state
+            .cell
+            .get_or_init(|| async move {
+                let data_dir = app_clone
+                    .path()
+                    .app_data_dir()
+                    .map_err(|e| format!("Could not resolve Android app data directory: {}", e))?;
+                std::fs::create_dir_all(&data_dir)
+                    .map_err(|e| format!("Could not create app data directory: {}", e))?;
+                let db_path = data_dir.join("smeazy.db");
+                let cfg = smeazy_api::ServerConfig {
+                    db_path: db_path.to_string_lossy().to_string(),
+                    port: "0".to_string(),
+                    bind_addr: "127.0.0.1".to_string(),
+                    runtime_mode: "STANDALONE_MOBILE".to_string(),
+                    enable_background_workers: true,
+                };
+                let state = smeazy_api::init_app_state(cfg)
+                    .await
+                    .map_err(|e| format!("Failed initializing local SQLite POS engine: {}", e))?;
+                smeazy_api::spawn_background_workers(&state);
+                let router = smeazy_api::build_router(&state, None);
+                Ok(MobileRouterHolder { router, state })
+            })
+            .await;
+
+        let holder = match holder_res {
+            Ok(h) => h,
+            Err(err_msg) => return Err(err_msg.clone()),
+        };
+
+        let resp = smeazy_api::dispatch_in_memory(
+            &holder.router,
+            smeazy_api::InMemoryHttpRequest {
+                method: req.method,
+                path: req.path,
+                query: req.query,
+                headers: req.headers,
+                body: req.body,
+                body_is_base64: req.body_is_base64,
+            },
+        )
+        .await?;
+
+        Ok(LocalApiResponsePayload {
+            status: resp.status,
+            headers: resp.headers,
+            body: resp.body,
+            is_base64: resp.is_base64,
+        })
+    }
+
+    #[cfg(desktop)]
+    {
+        Err("local_api_request IPC bridge is mobile-only; desktop uses HOST_SERVER on 127.0.0.1:8000 or LAN_CLIENT.".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -634,8 +776,15 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(SidecarState(Mutex::new(None)));
 
+    #[cfg(mobile)]
+    let builder = builder.manage(MobileApiState {
+        cell: Arc::new(OnceCell::new()),
+    });
+
     let app = builder
         .invoke_handler(tauri::generate_handler![
+            get_device_runtime_info,
+            local_api_request,
             check_for_update,
             install_update,
             save_remote_exec_json,
@@ -662,14 +811,22 @@ pub fn run() {
                     uuid::Uuid::new_v4().simple()
                 );
 
-                let sidecar = app
+                let mut sidecar = app
                     .shell()
                     .sidecar("smeazy-api")
                     .expect("smeazy-api sidecar not found — did you copy it into src-tauri/binaries?")
                     .env("DATABASE_PATH", db_path.to_string_lossy().to_string())
                     .env("PORT", "8000")
-                    .env("JWT_SECRET", "smeazy-pos-embedded-2a8f4c1e9b7d3f6a5c2e8b4d7f1a3c6e")
+                    .env("SMEAZY_RUNTIME_MODE", "HOST_SERVER")
                     .env("INTERNAL_SHUTDOWN_TOKEN", &shutdown_token);
+
+                // Support optional env override for JWT_SECRET; otherwise let smeazy-api generate/load
+                // its own cryptographically strong per-install `jwt.secret` next to `smeazy.db`.
+                if let Ok(env_jwt) = std::env::var("JWT_SECRET") {
+                    if env_jwt.trim().len() >= 32 {
+                        sidecar = sidecar.env("JWT_SECRET", env_jwt.trim());
+                    }
+                }
 
                 let (mut rx, child) = sidecar.spawn().expect("failed to start backend");
                 let pid = child.pid();

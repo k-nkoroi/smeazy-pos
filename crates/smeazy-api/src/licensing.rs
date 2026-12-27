@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smeazy_common::{
     licensing::{
-        derive_company_hash, evaluate_license_state, is_dev_license_bypass_enabled,
+        derive_company_hash, evaluate_license_state_ext, is_dev_license_bypass_enabled,
         is_valid_license_key_format, mask_license_key, normalize_license_key, parse_utc_timestamp,
-        verify_certificate, LicenseLifecycleStatus, DEFAULT_GRACE_HOURS, DEFAULT_LICENSE_API_URL,
-        LICENSE_PORTAL_URL, LICENSE_SUPPORT_EMAIL,
+        resolve_cycle_info, verify_certificate, LicenseLifecycleStatus, DEFAULT_GRACE_HOURS,
+        DEFAULT_LICENSE_API_URL, LICENSE_PORTAL_URL, LICENSE_SUPPORT_EMAIL,
     },
     middleware::{extract_verified_business_id, require_auth, AuthState},
     ApiError, ApiResponse,
@@ -73,6 +73,9 @@ struct CompanyLicenseRow {
     pub anon_company_id: String,
     pub company_hash: String,
     pub plan_code: String,
+    pub cycle_code: String,
+    pub renewal_cycle_months: Option<i64>,
+    pub is_lifetime: i64,
     pub activation_date: String,
     pub renewal_date: String,
     pub grace_deadline_at: String,
@@ -91,6 +94,9 @@ pub struct LicenseStatusResponse {
     pub license_number: Option<String>,
     pub anon_company_id: Option<String>,
     pub plan_code: Option<String>,
+    pub cycle_code: Option<String>,
+    pub renewal_cycle_months: Option<i64>,
+    pub is_lifetime: bool,
     pub activation_date: Option<String>,
     pub renewal_date: Option<String>,
     pub grace_deadline_at: Option<String>,
@@ -249,6 +255,9 @@ async fn evaluate_and_sync_company_license(
                 license_number: None,
                 anon_company_id: None,
                 plan_code: None,
+                cycle_code: None,
+                renewal_cycle_months: None,
+                is_lifetime: false,
                 activation_date: None,
                 renewal_date: None,
                 grace_deadline_at: None,
@@ -266,18 +275,34 @@ async fn evaluate_and_sync_company_license(
         ));
     };
 
-    let renewal_dt = parse_utc_timestamp(&lic.renewal_date)
-        .map_err(|e| ApiError::internal(format!("Corrupt renewal_date in company_licenses: {}", e)))?;
+    let is_lifetime = lic.is_lifetime != 0 || lic.cycle_code.eq_ignore_ascii_case("lifetime");
+    let renewal_dt = if is_lifetime {
+        None
+    } else {
+        Some(
+            parse_utc_timestamp(&lic.renewal_date).map_err(|e| {
+                ApiError::internal(format!("Corrupt renewal_date in company_licenses: {}", e))
+            })?,
+        )
+    };
     let max_known = compute_max_known_utc(db, company_id, &lic.last_seen_utc).await;
-    let eval = evaluate_license_state(&lic.status, renewal_dt, lic.grace_hours, now_utc, max_known);
+    let eval = evaluate_license_state_ext(
+        &lic.status,
+        is_lifetime,
+        renewal_dt,
+        lic.grace_hours,
+        now_utc,
+        max_known,
+    );
 
     let next_last_seen = eval
         .updated_last_seen_utc
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let next_status_str = eval.status.as_str();
-    let grace_deadline_iso = eval
+    let grace_deadline_opt = eval
         .grace_deadline_at
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let grace_deadline_db = grace_deadline_opt.clone().unwrap_or_default();
 
     // Persist monotonic watermark and any lifecycle transition (ACTIVE -> EXPIRED_GRACE -> DISCONNECTED)
     if next_status_str != lic.status || next_last_seen != lic.last_seen_utc {
@@ -285,7 +310,7 @@ async fn evaluate_and_sync_company_license(
             "UPDATE company_licenses SET status = ?, grace_deadline_at = ?, last_seen_utc = ?, updated_at = datetime('now') WHERE company_id = ?",
         )
         .bind(next_status_str)
-        .bind(&grace_deadline_iso)
+        .bind(&grace_deadline_db)
         .bind(&next_last_seen)
         .bind(company_id)
         .execute(db)
@@ -308,9 +333,22 @@ async fn evaluate_and_sync_company_license(
         },
         anon_company_id: Some(lic.anon_company_id),
         plan_code: Some(lic.plan_code),
+        cycle_code: Some(if is_lifetime {
+            "lifetime".to_string()
+        } else if lic.cycle_code.trim().is_empty() {
+            "annual".to_string()
+        } else {
+            lic.cycle_code
+        }),
+        renewal_cycle_months: if is_lifetime { None } else { lic.renewal_cycle_months.or(Some(12)) },
+        is_lifetime,
         activation_date: Some(lic.activation_date),
-        renewal_date: Some(lic.renewal_date),
-        grace_deadline_at: Some(grace_deadline_iso),
+        renewal_date: if is_lifetime || lic.renewal_date.trim().is_empty() {
+            None
+        } else {
+            Some(lic.renewal_date)
+        },
+        grace_deadline_at: grace_deadline_opt,
         grace_hours: lic.grace_hours,
         seconds_until_disconnect: eval.seconds_until_disconnect,
         days_until_renewal: eval.days_until_renewal,
@@ -396,8 +434,20 @@ async fn call_remote_activate(
         ))
     })?;
 
-    let renewal_dt = parse_utc_timestamp(&verified.renewal_at)
-        .map_err(|e| ApiError::internal(format!("Invalid renewal_at in signed cert: {}", e)))?;
+    let (cycle_code, renewal_cycle_months, is_lifetime) = resolve_cycle_info(&verified);
+    let renewal_dt = if is_lifetime {
+        None
+    } else {
+        let ren_str = verified
+            .renewal_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::internal("Non-lifetime signed cert missing renewal_at"))?;
+        Some(
+            parse_utc_timestamp(ren_str)
+                .map_err(|e| ApiError::internal(format!("Invalid renewal_at in signed cert: {}", e)))?,
+        )
+    };
     let grace_hours = if verified.grace_hours > 0 {
         verified.grace_hours
     } else {
@@ -405,10 +455,18 @@ async fn call_remote_activate(
     };
     let now_utc = Utc::now();
     // Evaluate true effective status immediately (crucial for backdated beta licenses!)
-    let eval = evaluate_license_state(&verified.status, renewal_dt, grace_hours, now_utc, now_utc);
+    let eval = evaluate_license_state_ext(
+        &verified.status,
+        is_lifetime,
+        renewal_dt,
+        grace_hours,
+        now_utc,
+        now_utc,
+    );
     let grace_deadline = eval
         .grace_deadline_at
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
     let now_iso = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     Ok(ActivatedLicenseInput {
@@ -422,8 +480,15 @@ async fn call_remote_activate(
         anon_company_id: verified.anon_company_id,
         company_hash: company_hash.to_string(),
         plan_code: verified.plan_code,
+        cycle_code,
+        renewal_cycle_months,
+        is_lifetime,
         activation_date: verified.activated_at,
-        renewal_date: verified.renewal_at,
+        renewal_date: if is_lifetime {
+            String::new()
+        } else {
+            verified.renewal_at.unwrap_or_default()
+        },
         grace_deadline_at: grace_deadline,
         grace_hours,
         status: eval.status.as_str().to_string(),
@@ -543,31 +608,46 @@ async fn persist_verified_certificate_update(
     verified: &smeazy_common::licensing::SignedLicensePayload,
     from_online_refresh: bool,
 ) -> Result<(), ApiError> {
-    let renewal_dt = parse_utc_timestamp(&verified.renewal_at)
-        .map_err(|e| ApiError::bad_request(format!("Invalid renewal_at: {}", e)))?;
+    let (cycle_code, renewal_cycle_months, is_lifetime) = resolve_cycle_info(verified);
     let grace_hours = if verified.grace_hours > 0 {
         verified.grace_hours
     } else {
         DEFAULT_GRACE_HOURS
     };
-    let grace_deadline_iso = (renewal_dt + Duration::hours(grace_hours))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (renewal_db, renewal_biz_opt, grace_deadline_db) = if is_lifetime {
+        (String::new(), None::<String>, String::new())
+    } else {
+        let ren_str = verified
+            .renewal_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::bad_request("Non-lifetime certificate missing renewal_at"))?;
+        let renewal_dt = parse_utc_timestamp(ren_str)
+            .map_err(|e| ApiError::bad_request(format!("Invalid renewal_at: {}", e)))?;
+        let grace_iso = (renewal_dt + Duration::hours(grace_hours))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        (ren_str.to_string(), Some(ren_str.to_string()), grace_iso)
+    };
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let mut tx = db.begin().await.map_err(ApiError::from)?;
     if from_online_refresh {
         sqlx::query(
             "UPDATE company_licenses
-             SET status = ?, activation_date = ?, renewal_date = ?, grace_deadline_at = ?,
+             SET status = ?, cycle_code = ?, renewal_cycle_months = ?, is_lifetime = ?,
+                 activation_date = ?, renewal_date = ?, grace_deadline_at = ?,
                  grace_hours = ?, cert_version = ?, signed_certificate = ?,
                  last_verified_at = ?, last_seen_utc = CASE WHEN last_seen_utc < ? THEN ? ELSE last_seen_utc END,
                  updated_at = datetime('now')
              WHERE company_id = ?",
         )
         .bind(&verified.status)
+        .bind(&cycle_code)
+        .bind(renewal_cycle_months)
+        .bind(if is_lifetime { 1i64 } else { 0i64 })
         .bind(&verified.activated_at)
-        .bind(&verified.renewal_at)
-        .bind(&grace_deadline_iso)
+        .bind(&renewal_db)
+        .bind(&grace_deadline_db)
         .bind(grace_hours)
         .bind(verified.cert_version)
         .bind(cert_str)
@@ -581,16 +661,20 @@ async fn persist_verified_certificate_update(
     } else {
         sqlx::query(
             "UPDATE company_licenses
-             SET status = ?, activation_date = ?, renewal_date = ?, grace_deadline_at = ?,
+             SET status = ?, cycle_code = ?, renewal_cycle_months = ?, is_lifetime = ?,
+                 activation_date = ?, renewal_date = ?, grace_deadline_at = ?,
                  grace_hours = ?, cert_version = ?, signed_certificate = ?,
                  last_seen_utc = CASE WHEN last_seen_utc < ? THEN ? ELSE last_seen_utc END,
                  updated_at = datetime('now')
              WHERE company_id = ?",
         )
         .bind(&verified.status)
+        .bind(&cycle_code)
+        .bind(renewal_cycle_months)
+        .bind(if is_lifetime { 1i64 } else { 0i64 })
         .bind(&verified.activated_at)
-        .bind(&verified.renewal_at)
-        .bind(&grace_deadline_iso)
+        .bind(&renewal_db)
+        .bind(&grace_deadline_db)
         .bind(grace_hours)
         .bind(verified.cert_version)
         .bind(cert_str)
@@ -607,7 +691,7 @@ async fn persist_verified_certificate_update(
     )
     .bind(&verified.status)
     .bind(&verified.activated_at)
-    .bind(&verified.renewal_at)
+    .bind(&renewal_biz_opt)
     .bind(company_id)
     .execute(&mut *tx)
     .await
@@ -677,8 +761,11 @@ async fn refresh_company_license_online(
         ));
     }
 
+    let (_, _, new_is_lifetime) = resolve_cycle_info(&verified);
+    let new_ren_str = verified.renewal_at.as_deref().unwrap_or("");
     let changed = verified.cert_version > lic.cert_version
-        || verified.renewal_at != lic.renewal_date
+        || new_ren_str != lic.renewal_date
+        || new_is_lifetime != (lic.is_lifetime != 0)
         || verified.status != lic.status;
 
     if verified.cert_version >= lic.cert_version {
@@ -764,19 +851,37 @@ pub async fn apply_offline_token(
         ));
     }
 
-    let current_ren = parse_utc_timestamp(&lic.renewal_date).unwrap_or_else(|_| Utc::now());
-    let new_ren = parse_utc_timestamp(&verified.renewal_at)
-        .map_err(|e| ApiError::bad_request(format!("Invalid renewal_at in token: {}", e)))?;
+    let (_, _, new_is_lifetime) = resolve_cycle_info(&verified);
+    if !new_is_lifetime {
+        let current_ren = parse_utc_timestamp(&lic.renewal_date).unwrap_or_else(|_| Utc::now());
+        let new_ren_str = verified
+            .renewal_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::bad_request("Renewal certificate missing renewal_at"))?;
+        let new_ren = parse_utc_timestamp(new_ren_str)
+            .map_err(|e| ApiError::bad_request(format!("Invalid renewal_at in token: {}", e)))?;
 
-    if verified.cert_version <= lic.cert_version && new_ren <= current_ren {
+        if verified.cert_version <= lic.cert_version && new_ren <= current_ren {
+            return Err(ApiError::bad_request(
+                "This renewal certificate is not newer than the license already installed.",
+            ));
+        }
+    } else if verified.cert_version <= lic.cert_version && lic.is_lifetime != 0 {
         return Err(ApiError::bad_request(
-            "This renewal certificate is not newer than the license already installed.",
+            "This lifetime certificate is not newer than the license already installed.",
         ));
     }
 
     persist_verified_certificate_update(&state.db, &bid, token_clean, &verified, false).await?;
 
     let (_st, resp) = evaluate_and_sync_company_license(&state.db, &bid, true).await?;
+
+    let ren_display = if new_is_lifetime {
+        "Never (Lifetime)".to_string()
+    } else {
+        verified.renewal_at.clone().unwrap_or_default()
+    };
 
     smeazy_common::audit::audit(
         &state.db,
@@ -786,13 +891,14 @@ pub async fn apply_offline_token(
             "license",
             format!(
                 "Applied offline renewal certificate v{} (new renewal date: {})",
-                verified.cert_version, verified.renewal_at
+                verified.cert_version, ren_display
             ),
         )
         .actor(ctx.user_id.to_string())
         .meta(&json!({
             "cert_version": verified.cert_version,
             "renewal_date": verified.renewal_at,
+            "is_lifetime": new_is_lifetime,
         })),
     )
     .await;
@@ -824,10 +930,10 @@ pub async fn activate_existing_company(
     sqlx::query(
         "INSERT OR REPLACE INTO company_licenses (
             company_id, license_id, license_number_masked, license_number_stored,
-            anon_company_id, company_hash, plan_code, activation_date, renewal_date,
-            grace_deadline_at, grace_hours, status, cert_version, signed_certificate,
-            last_seen_utc, last_verified_at, updated_at
-         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+            anon_company_id, company_hash, plan_code, cycle_code, renewal_cycle_months, is_lifetime,
+            activation_date, renewal_date, grace_deadline_at, grace_hours, status, cert_version,
+            signed_certificate, last_seen_utc, last_verified_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
     )
     .bind(&bid)
     .bind(&activated.license_id)
@@ -836,6 +942,9 @@ pub async fn activate_existing_company(
     .bind(&activated.anon_company_id)
     .bind(&activated.company_hash)
     .bind(&activated.plan_code)
+    .bind(&activated.cycle_code)
+    .bind(activated.renewal_cycle_months)
+    .bind(if activated.is_lifetime { 1i64 } else { 0i64 })
     .bind(&activated.activation_date)
     .bind(&activated.renewal_date)
     .bind(&activated.grace_deadline_at)
@@ -849,13 +958,18 @@ pub async fn activate_existing_company(
     .await
     .map_err(ApiError::from)?;
 
+    let biz_renewal_opt = if activated.is_lifetime || activated.renewal_date.trim().is_empty() {
+        None::<String>
+    } else {
+        Some(activated.renewal_date.clone())
+    };
     sqlx::query(
         "UPDATE businesses SET license_number_masked = ?, license_status = ?, license_activation_date = ?, license_renewal_date = ? WHERE id = ?",
     )
     .bind(&activated.license_number_masked)
     .bind(&activated.status)
     .bind(&activated.activation_date)
-    .bind(&activated.renewal_date)
+    .bind(&biz_renewal_opt)
     .bind(&bid)
     .execute(&mut *tx)
     .await
@@ -892,6 +1006,7 @@ fn is_whitelisted_during_disconnect(method: &Method, path: &str) -> bool {
             | "/discovery"
             | "/auth/login"
             | "/auth/pin-login"
+            | "/auth/rfid-shift-tap"
             | "/auth/logout"
             | "/auth/register"
             | "/auth/onboard/business"
@@ -1042,14 +1157,16 @@ mod tests {
             activated_at: activated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             anon_company_id: "cmp_testcompany1".into(),
             cert_version: 1,
+            cycle_code: Some("annual".into()),
             grace_hours: 48,
+            is_lifetime: false,
             iss: "smeazy.structellect.co.ke".into(),
             issued_at: activated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             license_id: Uuid::new_v4().to_string(),
             license_key_masked: "SMZ-7K4M-••••-••••-V5TN".into(),
             plan_code: "SMEAZY_POS_STANDARD".into(),
             product_slug: Some("smeazy-pos".into()),
-            renewal_at: renewal_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            renewal_at: Some(renewal_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             status: stored_status.into(),
         };
         let cert = sign_test_cert(signing_key, &payload);
@@ -1057,10 +1174,10 @@ mod tests {
         sqlx::query(
             "INSERT OR REPLACE INTO company_licenses (
                 company_id, license_id, license_number_masked, license_number_stored,
-                anon_company_id, company_hash, plan_code, activation_date, renewal_date,
-                grace_deadline_at, grace_hours, status, cert_version, signed_certificate,
-                last_seen_utc, last_verified_at
-             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                anon_company_id, company_hash, plan_code, cycle_code, renewal_cycle_months, is_lifetime,
+                activation_date, renewal_date, grace_deadline_at, grace_hours, status, cert_version,
+                signed_certificate, last_seen_utc, last_verified_at
+             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(company_id)
         .bind(&payload.license_id)
@@ -1069,8 +1186,11 @@ mod tests {
         .bind(&payload.anon_company_id)
         .bind("a".repeat(64))
         .bind(&payload.plan_code)
+        .bind("annual")
+        .bind(12_i64)
+        .bind(0_i64)
         .bind(&payload.activated_at)
-        .bind(&payload.renewal_at)
+        .bind(payload.renewal_at.as_deref().unwrap_or(""))
         .bind(grace_deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .bind(48_i64)
         .bind(stored_status)
@@ -1178,14 +1298,16 @@ mod tests {
             activated_at: (now - Duration::days(365)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             anon_company_id: "cmp_testcompany1".into(),
             cert_version: 2,
+            cycle_code: Some("annual".into()),
             grace_hours: 48,
+            is_lifetime: false,
             iss: "smeazy.structellect.co.ke".into(),
             issued_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             license_id: Uuid::new_v4().to_string(),
             license_key_masked: "SMZ-7K4M-••••-••••-V5TN".into(),
             plan_code: "SMEAZY_POS_STANDARD".into(),
             product_slug: Some("smeazy-pos".into()),
-            renewal_at: new_renewal.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            renewal_at: Some(new_renewal.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             status: "ACTIVE".into(),
         };
         let offline_cert = sign_test_cert(&signing_key, &renew_payload);
@@ -1262,5 +1384,94 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::PAYMENT_REQUIRED);
         assert_eq!(res.headers().get("X-SMEazy-License-Status").unwrap(), "DISCONNECTED");
+    }
+
+    #[tokio::test]
+    async fn lifetime_license_never_returns_402_even_ten_years_after_activation() {
+        let fx = test_support::TestFixture::new().await;
+        let owner_id = fx.user_id.to_string();
+        let tenant_id = fx.tenant_id.to_string();
+        let business_id = fx.business_id.to_string();
+        let jwt_secret = "test-jwt-secret-must-be-at-least-32-chars!!".to_string();
+        let iam = Arc::new(IamService::new(fx.db.clone(), jwt_secret.clone()));
+        let auth = AuthState { jwt_secret: Arc::new(jwt_secret.clone()) };
+        let token = iam
+            .issue_jwt(&owner_id, &tenant_id, Some(&business_id), "entrepreneur")
+            .unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        std::env::set_var(
+            "SMEAZY_LICENSE_PUBKEY_B64",
+            B64_STD.encode(signing_key.verifying_key().to_bytes()),
+        );
+
+        let now = Utc::now();
+        let activated = now - Duration::days(3650);
+        let payload = SignedLicensePayload {
+            activated_at: activated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            anon_company_id: "cmp_lifetime_biz".into(),
+            cert_version: 1,
+            cycle_code: Some("lifetime".into()),
+            grace_hours: 48,
+            is_lifetime: true,
+            iss: "smeazy.structellect.co.ke".into(),
+            issued_at: activated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            license_id: Uuid::new_v4().to_string(),
+            license_key_masked: "SMZ-LIFE-••••-••••-TIME".into(),
+            plan_code: "SMEAZY_POS_LIFETIME".into(),
+            product_slug: Some("smeazy-pos".into()),
+            renewal_at: None,
+            status: "ACTIVE".into(),
+        };
+        let cert = sign_test_cert(&signing_key, &payload);
+        sqlx::query(
+            "INSERT OR REPLACE INTO company_licenses (
+                company_id, license_id, license_number_masked, license_number_stored,
+                anon_company_id, company_hash, plan_code, cycle_code, renewal_cycle_months, is_lifetime,
+                activation_date, renewal_date, grace_deadline_at, grace_hours, status, cert_version,
+                signed_certificate, last_seen_utc, last_verified_at
+             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(&business_id)
+        .bind(&payload.license_id)
+        .bind(&payload.license_key_masked)
+        .bind("SMZ-LIFE-TIME-9P2W-8X3Q")
+        .bind(&payload.anon_company_id)
+        .bind("b".repeat(64))
+        .bind(&payload.plan_code)
+        .bind("lifetime")
+        .bind(None::<i64>)
+        .bind(1_i64)
+        .bind(&payload.activated_at)
+        .bind("")
+        .bind("")
+        .bind(48_i64)
+        .bind("ACTIVE")
+        .bind(1_i64)
+        .bind(&cert)
+        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .execute(&fx.db)
+        .await
+        .unwrap();
+
+        let lic_state = LicenseApiState::new(fx.db.clone(), iam.clone(), auth.clone());
+        let app = Router::new()
+            .route("/pos/orders", get(|| async { (StatusCode::OK, "orders-ok") }))
+            .merge(licensing_routes(lic_state.clone()))
+            .layer(middleware::from_fn_with_state(lic_state.clone(), enforce_company_license));
+
+        let res = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/pos/orders")
+                    .header("Authorization", format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("X-SMEazy-License-Status").unwrap(), "ACTIVE");
     }
 }

@@ -1,6 +1,6 @@
-# SMEazy POS — Tauri 2 Desktop (Windows) & Android Build Guide (v4.0.0)
+# SMEazy POS — Tauri 2 Desktop (Windows), Android & Linux LAN Host Build Guide (v4.3.0)
 
-SMEazy POS ships as native **Windows** (`.exe` / NSIS installer with license-gated signed auto-updater and WAL-checkpointed graceful sidecar shutdown) and **Android** (`.apk` with native NFC and pull-only Remote Executive Portal) apps via **Tauri 2**, plus a standalone zero-network web **Live Demo** build (`frontend/dist-demo/`).
+SMEazy POS ships as native **Windows** (`.exe` + `.sig` NSIS installer with license-gated signed auto-updater and WAL-checkpointed graceful sidecar shutdown), **Android** (signed Release `.apk` with **Zero-Port in-process Tauri IPC**, LAN Client Wi-Fi pairing, native NFC, and Executive Remote Portal), optional **Headless Linux Mini PC / Raspberry Pi LAN Host** (`deploy/lan-host/`), plus a standalone zero-network web **Live Demo** (`frontend/dist-demo/`).
 
 ---
 
@@ -19,8 +19,8 @@ SMEazy POS ships as native **Windows** (`.exe` / NSIS installer with license-gat
 
 ## 2. Database & Local API Architecture
 
-- **Windows Desktop:** `src-tauri/src/lib.rs` spawns the bundled `smeazy-api` sidecar (`127.0.0.1:8000`) with `DATABASE_PATH` pointing to `%APPDATA%\ke.co.cotr.smeazypos\smeazy.db` and an ephemeral per-launch `INTERNAL_SHUTDOWN_TOKEN`. All SQLite migrations (`migrations/001` through `1004`) run automatically on startup and survive app updates. On app exit or before installing an update, Tauri calls loopback `POST /internal/shutdown` to run `PRAGMA wal_checkpoint(TRUNCATE);` and exit cleanly before NSIS overwrites binaries.
-- **Android Terminals:** Android devices do **not** spawn the local sidecar. They connect either via **LAN Network Pairing** to a Windows POS PC, or via **Remote Executive Portal** (pull-only read from Supabase Project 1 saved into local `remote_exec_data.json` with native Rust Argon2 password verification).
+- **Windows Desktop (`HOST_SERVER`):** `src-tauri/src/lib.rs` spawns the bundled `smeazy-api` sidecar (`0.0.0.0:8000`) with `DATABASE_PATH` pointing to `%APPDATA%\ke.co.cotr.smeazypos\smeazy.db` and an ephemeral per-launch `INTERNAL_SHUTDOWN_TOKEN`. All SQLite migrations (`migrations/001` through `1007`) run automatically on startup and survive app updates. On app exit or before installing an update, Tauri calls loopback `POST /internal/shutdown` to run `PRAGMA wal_checkpoint(TRUNCATE);` and exit cleanly before NSIS overwrites binaries.
+- **Android Terminals (`STANDALONE_MOBILE` & `LAN_CLIENT`):** Android **never** bundles a sidecar (`tauri.android.conf.json` keeps `externalBin: []`) and **never** binds TCP port `8000`. In **Standalone Mobile** mode, `src-tauri/src/lib.rs` embeds `smeazy-api` directly in-process over Tauri IPC (`local_api_request` -> `axum::Router::oneshot()`) using private internal SQLite storage (`app_data_dir()/smeazy.db`) + Supabase transactional outbox sync. In **LAN Client** mode, tablets connect over Wi-Fi (`http://<HOST_IP>:8000`) to a Windows Counter PC or Headless Linux Mini PC / Raspberry Pi Host (`deploy/lan-host/`).
 - **Web Dev Mode:** You can still run backend + frontend without Tauri:
   ```powershell
   # Terminal 1 (API on http://0.0.0.0:8000)
@@ -67,7 +67,7 @@ cargo tauri build
 
 Outputs:
 - **Standalone executable:** `src-tauri\target\release\smeazy-pos-app.exe`
-- **NSIS installer:** `src-tauri\target\release\bundle\nsis\SMEazy POS_4.0.0_x64-setup.exe` (plus `.sig` minisign signature when `TAURI_SIGNING_PRIVATE_KEY` is set)
+- **Signed NSIS installer + updater signature:** `src-tauri\target\release\bundle\nsis\SMEazy POS_4.3.0_x64-setup.exe` and `SMEazy POS_4.3.0_x64-setup.exe.sig` (set `$env:TAURI_SIGNING_PRIVATE_KEY` to the key file contents before running `cargo tauri build`)
 
 ### Desktop USB-Serial PN532 Driver Notes
 

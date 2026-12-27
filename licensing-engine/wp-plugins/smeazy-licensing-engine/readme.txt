@@ -4,7 +4,7 @@ Tags: licensing, ed25519, software-licensing, updater, mpesa, pesapal, cloudflar
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.1.0
+Stable tag: 1.1.1
 License: GPLv2 or later
 
 Production WordPress licensing engine and license-gated software updater for SMEazy Digital Solutions (Structellect Industries) featuring an encrypted secrets vault, clickwrap v2.0 checkout, PesaPal/Daraja/Manual payments, My Purchases dashboard, admin beta backdated provisioning, Ed25519 SMZCERT1 signing, HMAC-tokenized update manifests/downloads, and Cloudflare D1/R2 backup sync.

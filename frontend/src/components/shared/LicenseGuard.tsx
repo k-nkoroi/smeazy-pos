@@ -73,6 +73,9 @@ export function LicenseGuard({ children, standalone = false }: LicenseGuardProps
   if (isRemoteExec || !info) {
     return <>{children}</>
   }
+  if (info.is_lifetime && info.status !== 'SUSPENDED') {
+    return <>{children}</>
+  }
 
   const locked = isLicenseLocked(info)
   const shouldGreyOutChildren = locked && !isOnSettings

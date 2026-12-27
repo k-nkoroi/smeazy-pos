@@ -2,8 +2,8 @@
 /**
  * Plugin Name: SMEazy Digital Catalog
  * Plugin URI:  https://smeazy.structellect.co.ke
- * Description: Digital product catalog, chunked multi-platform installer release manager, hardened static Demo ZIP runner (/{product-slug}/demo/), latest-to-oldest version sorter, and license-gated protected downloads for SMEazy Digital Solutions.
- * Version:     1.1.0
+ * Description: Digital product catalog, multi-cycle licensing & time-limited discount offers, chunked multi-platform installer release manager, hardened static Demo ZIP runner (/{product-slug}/demo/), latest-to-oldest version sorter, and license-gated protected downloads for SMEazy Digital Solutions.
+ * Version:     1.2.0
  * Requires at least: 6.0
  * Requires PHP: 8.1
  * Author:      Structellect Industries — SMEazy Digital Solutions
@@ -16,11 +16,12 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'SMEAZY_CAT_VERSION', '1.1.0' );
+define( 'SMEAZY_CAT_VERSION', '1.2.0' );
 define( 'SMEAZY_CAT_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SMEAZY_CAT_URL', plugin_dir_url( __FILE__ ) );
 
 require_once SMEAZY_CAT_DIR . 'includes/class-smeazy-catalog-db.php';
+require_once SMEAZY_CAT_DIR . 'includes/class-smeazy-catalog-pricing.php';
 require_once SMEAZY_CAT_DIR . 'includes/class-smeazy-catalog-cpt.php';
 require_once SMEAZY_CAT_DIR . 'includes/class-smeazy-demo-runner.php';
 require_once SMEAZY_CAT_DIR . 'includes/class-smeazy-releases.php';

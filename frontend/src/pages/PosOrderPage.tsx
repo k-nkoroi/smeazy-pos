@@ -61,6 +61,7 @@ export default function PosOrderPage() {
   const [partialMode, setPartialMode] = useState(false)
   const [receipt, setReceipt] = useState<any | null>(null)   // checkout result for printable receipt
   const [qtyBusy, setQtyBusy] = useState<string | null>(null)
+  const [removingItemId, setRemovingItemId] = useState<string | null>(null)
   const [editingQtyId, setEditingQtyId] = useState<string | null>(null)
   const [editingQtyValue, setEditingQtyValue] = useState('')
   const [directorRate, setDirectorRate] = useState<null | 'directors_promo' | 'directors_discount'>(null)
@@ -110,6 +111,26 @@ export default function PosOrderPage() {
     loadSpaceAvailability()
   }, [orderId, loadSpaceAvailability])
 
+  // Ghost-discount root-cause fix: strictly reset ALL ephemeral per-order UI state whenever
+  // navigating to a different orderId so stale cartDiscount / directorRate / item-discount modal
+  // values from a previous table can NEVER bleed into a newly opened order.
+  useEffect(() => {
+    setCartDiscount('')
+    setDirectorRate(null)
+    setDiscountItem(null)
+    setDiscountMode('amount')
+    setDiscountValue('')
+    setPaymentLines([{ method: 'cash', amount: '', confirmed: false, reference: '' }])
+    setPartialMode(false)
+    setTab('order')
+    setReceipt(null)
+    setShowOrderNote(false)
+    setStkPhoneInput('')
+    setEditingQtyId(null)
+    setEditingQtyValue('')
+    setRemovingItemId(null)
+  }, [orderId])
+
   useEffect(() => {
     reload().then(() => setLoading(false))
     inventoryApi.listCategories().then(r => setCategories([{ id: 'All', name: 'All' }, ...(r.data.data ?? [])]))
@@ -142,14 +163,14 @@ export default function PosOrderPage() {
 
     if (action === 'print_bill') {
       if (items.length > 0) {
-        const grossList = items.reduce((s, it) => s + it.unit_price * it.quantity, 0)
+        const explicitDisc = Math.round((items.reduce((s, it) => s + Math.max(0, it.discount || 0), 0) + Math.max(0, order.discount || 0)) * 100) / 100
         setReceipt({
           preview: true,
           items: [...items],
           total, net_amount: total * (1 - vatRate), vat_amount: total * vatRate,
           table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name,
           payments: [], change_due: 0, balance_due: 0, status: 'unpaid',
-          total_discount: Math.max(0, grossList - total),
+          total_discount: explicitDisc,
           paid_at: getPosNow(),
         })
       }
@@ -193,7 +214,16 @@ export default function PosOrderPage() {
       loadSpaceAvailability()
     }
   }
-  async function removeItem(itemId: string) { await posApi.removeItem(orderId!, itemId).catch(() => null); reload() }
+  async function removeItem(itemId: string) {
+    if (!orderId || removingItemId === itemId) return
+    setRemovingItemId(itemId)
+    try {
+      await posApi.removeItem(orderId, itemId).catch(() => null)
+    } finally {
+      setRemovingItemId(null)
+      reload()
+    }
+  }
   async function changeQuantity(itemId: string, newQty: number) {
     if (newQty < 0) return
     setQtyBusy(itemId)
@@ -295,9 +325,14 @@ export default function PosOrderPage() {
         authorized_by: directorRate ? user?.id : undefined,
         allow_partial: canOpenTab ? true : undefined,
       })
+      const explicitItemDiscounts = items.reduce((s, it) => s + Math.max(0, it.discount || 0), 0)
+      const explicitOrderDiscount = Math.max(0, order?.discount || 0) + Math.max(0, disc)
+      const explicitTotalDiscount = directorRate
+        ? Math.max(0, items.reduce((s, it) => s + it.unit_price * it.quantity, 0) - (res.data.data.total ?? 0))
+        : Math.round((explicitItemDiscounts + explicitOrderDiscount) * 100) / 100
       setReceipt({
         ...res.data.data, items: [...items], table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name, paid_at: getPosNow(), directorRate,
-        total_discount: Math.max(0, items.reduce((s, it) => s + it.unit_price * it.quantity, 0) - (res.data.data.total ?? 0))
+        total_discount: explicitTotalDiscount,
       })
     } catch (err: any) { toast.error(err.response?.data?.error?.message ?? 'Payment failed') }
     finally { setProcessingPayment(false) }
@@ -329,7 +364,7 @@ export default function PosOrderPage() {
   // and the order completed. Reuses the receipt modal in preview mode. ───────
   function openBill() {
     if (!order || items.length === 0) return toast.error('Add items to the order first')
-    const grossList = items.reduce((s, it) => s + it.unit_price * it.quantity, 0)
+    const explicitDisc = Math.round((items.reduce((s, it) => s + Math.max(0, it.discount || 0), 0) + Math.max(0, order.discount || 0)) * 100) / 100
     const t = total // order.total_amount - order.discount (already net of item discounts)
     setReceipt({
       preview: true,
@@ -337,7 +372,7 @@ export default function PosOrderPage() {
       total: t, net_amount: t * (1 - vatRate), vat_amount: t * vatRate,
       table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name,
       payments: [], change_due: 0, balance_due: 0, status: 'unpaid',
-      total_discount: Math.max(0, grossList - t),
+      total_discount: explicitDisc,
       paid_at: getPosNow(),
     })
   }
@@ -540,7 +575,7 @@ export default function PosOrderPage() {
                       {item.status === 'dispatched' ? <CheckCircle className="w-4 h-4 text-emerald-400" /> : (
                         <button onClick={() => updateItemStatus(item.id, 'dispatched')} className="text-slate-500 hover:text-emerald-400" title="Mark dispatched"><Truck className="w-4 h-4" /></button>
                       )}
-                      <button onClick={() => removeItem(item.id)} className="text-slate-500 hover:text-red-400"><Trash2 className="w-3.5 h-3.5" /></button>
+                      <button onClick={() => removeItem(item.id)} disabled={removingItemId === item.id} className="text-slate-500 hover:text-red-400 disabled:opacity-40"><Trash2 className="w-3.5 h-3.5" /></button>
                     </div>
                   </div>
                 ))}
@@ -575,7 +610,8 @@ export default function PosOrderPage() {
                 <div className="flex justify-between items-center mb-1"><span className="text-slate-400">Subtotal</span><span className="text-white font-semibold">KES {order.total_amount.toLocaleString()}</span></div>
                 <div className="flex justify-between items-center mb-1">
                   <span className="text-slate-400">Cart discount</span>
-                  <input type="number" value={cartDiscount} onChange={e => setCartDiscount(e.target.value)}
+                  <input type="number" autoComplete="off" value={cartDiscount} onChange={e => setCartDiscount(e.target.value)}
+                    onWheel={e => e.currentTarget.blur()}
                     className="w-24 bg-slate-700 border border-slate-600 rounded-lg px-2 py-1 text-white text-sm text-right focus:outline-none focus:border-brand-500" placeholder="0" min="0" />
                 </div>
                 <div className="flex justify-between items-center pt-3 border-t border-slate-600">
@@ -790,7 +826,14 @@ export default function PosOrderPage() {
               <div className="bg-amber-100 text-amber-900 text-center text-[11px] font-bold py-1.5 tracking-wide print:bg-white">PROFORMA · NOT A RECEIPT OF PAYMENT</div>
             )}
             <div className="p-6 text-center border-b border-dashed border-slate-300">
-              {(receiptTemplate?.show_logo ?? true) && business?.logo_url && <img src={business.logo_url} alt="" className="w-16 h-16 object-contain mx-auto mb-2" />}
+              {(receiptTemplate?.show_logo ?? true) && business?.logo_url && (
+                <img
+                  src={business.logo_url}
+                  alt=""
+                  className="object-contain mx-auto mb-2"
+                  style={{ width: `${Math.min(240, Math.max(24, Number(receiptTemplate?.logo_width_px) || 64))}px`, maxWidth: '100%', height: 'auto' }}
+                />
+              )}
               <h2 className="font-black text-lg">{business?.name ?? 'SMEazy POS'}</h2>
               {receiptTemplate?.header_text && <p className="receipt-sub mt-1 whitespace-pre-wrap">{receiptTemplate.header_text}</p>}
               <p className="receipt-sub mt-1">{formatPosDateTime(receipt.paid_at)}</p>
@@ -854,7 +897,14 @@ export default function PosOrderPage() {
         <div className="fixed inset-0 bg-black bg-opacity-80 flex items-center justify-center z-50 print:bg-white print:relative print:inset-auto">
           <div className="bg-white rounded-2xl w-72 max-h-[92vh] overflow-y-auto print:rounded-none print:w-full print:max-h-none print:shadow-none" id="order-note">
             <div className={clsx('p-4 text-center border-b border-dashed border-slate-300', templateClasses(orderNoteTemplate))}>
-              {(orderNoteTemplate?.show_logo ?? false) && business?.logo_url && <img src={business.logo_url} alt="" className="w-10 h-10 object-contain mx-auto mb-1.5" />}
+              {(orderNoteTemplate?.show_logo ?? false) && business?.logo_url && (
+                <img
+                  src={business.logo_url}
+                  alt=""
+                  className="object-contain mx-auto mb-1.5"
+                  style={{ width: `${Math.min(240, Math.max(24, Number(orderNoteTemplate?.logo_width_px) || 40))}px`, maxWidth: '100%', height: 'auto' }}
+                />
+              )}
               <p className="receipt-sub uppercase tracking-wide font-sans">{orderNoteTemplate?.header_text || 'Internal — Not a Receipt'}</p>
               <h2 className="font-black">Order #{(order.id ?? '').slice(-6).toUpperCase()}</h2>
               <p className="receipt-sub mt-0.5">{order.table_name ?? 'Takeaway'}{order.waitstaff_name ? ` · ${order.waitstaff_name}` : ''}</p>
@@ -902,7 +952,7 @@ export default function PosOrderPage() {
             <div className="flex gap-2">
               <button onClick={() => saveItemDiscount()} disabled={savingDiscount} className="btn-primary flex-1">{savingDiscount ? <Spinner size="sm" /> : 'Apply'}</button>
               {discountItem.discount > 0 && <button onClick={() => saveItemDiscount(0)} disabled={savingDiscount} className="btn-secondary">Clear</button>}
-              <button onClick={() => setDiscountItem(null)} className="btn-secondary">Cancel</button>
+              <button onClick={() => { setDiscountItem(null); setDiscountValue(''); setDiscountMode('amount') }} className="btn-secondary">Cancel</button>
             </div>
           </div>
         </div>

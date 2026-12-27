@@ -119,7 +119,7 @@ class Smeazy_Lic_Admin {
                         'provision_type'             => sanitize_text_field( (string) wp_unslash( $_POST['provision_type'] ?? 'BETA_MIGRATION' ) ),
                         'payment_ref'                => sanitize_text_field( (string) wp_unslash( $_POST['payment_ref'] ?? '' ) ),
                         'amount_kes'                 => (float) ( $_POST['amount_kes'] ?? 0 ),
-                        'renewal_cycle_months'       => (int) ( $_POST['renewal_cycle_months'] ?? 12 ),
+                        'cycle_code'                 => sanitize_key( (string) wp_unslash( $_POST['cycle_code'] ?? 'annual' ) ),
                         'use_custom_activation_date' => ! empty( $_POST['use_custom_activation_date'] ),
                         'custom_activation_date'     => sanitize_text_field( (string) wp_unslash( $_POST['custom_activation_date'] ?? '' ) ),
                         'notes'                      => sanitize_textarea_field( (string) wp_unslash( $_POST['notes'] ?? '' ) ),
@@ -255,6 +255,9 @@ class Smeazy_Lic_Admin {
             ) );
         } elseif ( 'gateways' === $tab ) {
             Smeazy_Lic_Vault::update( array(
+                'paystack_enabled'    => ! empty( $_POST['paystack_enabled'] ) ? 1 : 0,
+                'paystack_env'        => 'live' === ( $_POST['paystack_env'] ?? '' ) ? 'live' : 'sandbox',
+                'paystack_channels'   => sanitize_text_field( (string) wp_unslash( $_POST['paystack_channels'] ?? 'card,mobile_money,bank' ) ),
                 'pesapal_enabled'     => ! empty( $_POST['pesapal_enabled'] ) ? 1 : 0,
                 'pesapal_env'         => 'live' === ( $_POST['pesapal_env'] ?? '' ) ? 'live' : 'sandbox',
                 'pesapal_ipn_id'      => sanitize_text_field( (string) wp_unslash( $_POST['pesapal_ipn_id'] ?? '' ) ),
@@ -265,7 +268,17 @@ class Smeazy_Lic_Admin {
                 'manual_enabled'      => ! empty( $_POST['manual_enabled'] ) ? 1 : 0,
                 'manual_instructions' => sanitize_textarea_field( (string) wp_unslash( $_POST['manual_instructions'] ?? '' ) ),
             ) );
-            foreach ( array( 'pesapal_key', 'pesapal_secret', 'daraja_key', 'daraja_secret', 'daraja_passkey' ) as $sk ) {
+            foreach ( array(
+                'paystack_test_public_key',
+                'paystack_test_secret_key',
+                'paystack_live_public_key',
+                'paystack_live_secret_key',
+                'pesapal_key',
+                'pesapal_secret',
+                'daraja_key',
+                'daraja_secret',
+                'daraja_passkey',
+            ) as $sk ) {
                 if ( ! empty( $_POST[ $sk ] ) ) {
                     Smeazy_Lic_Vault::set_secret( $sk, trim( (string) wp_unslash( $_POST[ $sk ] ) ) );
                 }
@@ -353,12 +366,13 @@ class Smeazy_Lic_Admin {
                                 </td>
                                 <td>
                                     <strong><?php echo esc_html( $lc['portal_status'] ); ?></strong>
+                                    <br><small><?php echo esc_html( strtoupper( (string) $lc['cycle_code'] ) ); ?></small>
                                     <?php if ( $lc['activation_locked'] ) : ?><br><small>Activation Locked</small><?php endif; ?>
                                     <?php if ( $lc['awaiting_bind'] && ! empty( $lc['activated_at'] ) ) : ?><br><small>Awaiting First Bind</small><?php endif; ?>
                                 </td>
                                 <td>
                                     Act: <?php echo esc_html( $lc['activated_at'] ? $lc['activated_at'] : 'Pending' ); ?><br>
-                                    Ren: <?php echo esc_html( $lc['renewal_at'] ? $lc['renewal_at'] : '—' ); ?>
+                                    Ren: <?php echo ! empty( $lc['is_lifetime'] ) ? '<strong>Never Expires (Lifetime)</strong>' : esc_html( $lc['renewal_at'] ? $lc['renewal_at'] : '—' ); ?>
                                 </td>
                                 <td>
                                     <?php echo ! empty( $r['anon_company_id'] ) ? '<code>' . esc_html( $r['anon_company_id'] ) . '</code>' : '<em>Unbound</em>'; ?>
@@ -487,7 +501,17 @@ class Smeazy_Lic_Admin {
                             <tr><th><label for="sp_plan">Plan Code</label></th><td><input id="sp_plan" name="plan_code" type="text" value="SMEAZY_POS_STANDARD" class="regular-text" /></td></tr>
                             <tr><th><label for="sp_ref">Receipt Ref (optional)</label></th><td><input id="sp_ref" name="payment_ref" type="text" class="regular-text" placeholder="Auto-generated if blank" /></td></tr>
                             <tr><th><label for="sp_amt">Amount (KES)</label></th><td><input id="sp_amt" name="amount_kes" type="number" step="1" min="0" value="0" class="small-text" /></td></tr>
-                            <tr><th><label for="sp_cycle">Renewal Cycle (Months)</label></th><td><input id="sp_cycle" name="renewal_cycle_months" type="number" min="1" max="60" value="12" class="small-text" /></td></tr>
+                            <tr>
+                                <th><label for="sp_cycle_code">License Cycle</label></th>
+                                <td>
+                                    <select id="sp_cycle_code" name="cycle_code">
+                                        <option value="monthly">Monthly (1 Month)</option>
+                                        <option value="semiannual">6-Month (6 Months)</option>
+                                        <option value="annual" selected>Annual (12 Months)</option>
+                                        <option value="lifetime">Lifetime (Never Expires)</option>
+                                    </select>
+                                </td>
+                            </tr>
                             <tr>
                                 <th>Custom Activation Date</th>
                                 <td>
@@ -511,9 +535,10 @@ class Smeazy_Lic_Admin {
             var cb = document.getElementById('sp_use_custom');
             var wrap = document.getElementById('sp_custom_wrap');
             var dt = document.getElementById('sp_custom_date');
-            var cyc = document.getElementById('sp_cycle');
+            var cyc = document.getElementById('sp_cycle_code');
             var banner = document.getElementById('sp_preview_banner');
             var graceHours = <?php echo (int) $grace_hours; ?>;
+            var cycleMonthsMap = { monthly: 1, semiannual: 6, annual: 12, lifetime: 0 };
             function addCalendarMonths(d, m) {
                 var y = d.getUTCFullYear();
                 var mo = d.getUTCMonth() + m;
@@ -527,7 +552,14 @@ class Smeazy_Lic_Admin {
                 if (!cb.checked || !dt.value) { banner.textContent = 'Select a date to preview activation, renewal, and current status.'; return; }
                 var act = new Date(dt.value + 'Z');
                 if (isNaN(act.getTime())) { return; }
-                var months = Math.max(1, parseInt(cyc.value || '12', 10));
+                var code = cyc ? cyc.value : 'annual';
+                if (code === 'lifetime') {
+                    banner.style.background = '#ecfdf5';
+                    banner.style.borderColor = '#6ee7b7';
+                    banner.textContent = 'Preview: Activated ' + act.toISOString().slice(0,10) + ' -> Lifetime License (Never Expires · ACTIVE forever)';
+                    return;
+                }
+                var months = cycleMonthsMap[code] || 12;
                 var ren = addCalendarMonths(act, months);
                 var grace = new Date(ren.getTime() + graceHours * 3600 * 1000);
                 var now = new Date();
@@ -540,7 +572,7 @@ class Smeazy_Lic_Admin {
             }
             cb.addEventListener('change', function(){ wrap.style.display = cb.checked ? 'block' : 'none'; renderPreview(); });
             dt.addEventListener('input', renderPreview);
-            cyc.addEventListener('input', renderPreview);
+            if (cyc) cyc.addEventListener('change', renderPreview);
         })();
         </script>
         <?php
@@ -576,7 +608,7 @@ class Smeazy_Lic_Admin {
                             <tr>
                                 <td><code><?php echo esc_html( $o['payment_ref'] ); ?></code><br><small><?php echo esc_html( $o['notes'] ); ?></small></td>
                                 <td><?php echo $u ? esc_html( $u->display_name . ' (' . $u->user_email . ')' ) : 'User #' . (int) $o['user_id']; ?></td>
-                                <td><?php echo esc_html( $o['order_type'] . ' / ' . $o['payment_provider'] ); ?></td>
+                                <td><?php echo esc_html( $o['order_type'] . ' / ' . $o['payment_provider'] ); ?><br><small><?php echo esc_html( strtoupper( (string) ( $o['cycle_code'] ?? 'annual' ) ) ); ?><?php if ( (float) ( $o['discount_kes'] ?? 0 ) > 0 ) : ?> &middot; Discount KES <?php echo esc_html( number_format( (float) $o['discount_kes'], 0 ) ); ?><?php endif; ?></small></td>
                                 <td><?php echo esc_html( $o['currency'] . ' ' . number_format( (float) $o['amount_kes'], 0 ) ); ?></td>
                                 <td><strong><?php echo esc_html( $o['status'] ); ?></strong></td>
                                 <td><?php echo esc_html( $o['created_at'] ); ?></td>
@@ -774,11 +806,60 @@ class Smeazy_Lic_Admin {
     }
 
     private static function render_tab_gateways( array $s ) {
+        $ps_env       = 'live' === ( $s['paystack_env'] ?? 'sandbox' ) ? 'live' : 'sandbox';
+        $ps_has_test  = Smeazy_Lic_Vault::has_secret( 'paystack_test_secret_key' );
+        $ps_has_live  = Smeazy_Lic_Vault::has_secret( 'paystack_live_secret_key' );
+        $ps_ready     = 'live' === $ps_env ? $ps_has_live : $ps_has_test;
         ?>
         <form method="post">
             <?php wp_nonce_field( 'smeazy_lic_save_settings' ); ?>
             <input type="hidden" name="smeazy_lic_action" value="save_settings" />
             <input type="hidden" name="settings_tab" value="gateways" />
+
+            <h3>Paystack (Cards, M-Pesa &amp; Bank — Sandbox &amp; Live)</h3>
+            <table class="form-table">
+                <tr>
+                    <th>Enable Paystack</th>
+                    <td>
+                        <label><input type="checkbox" name="paystack_enabled" value="1" <?php checked( 1, (int) $s['paystack_enabled'] ); ?> /> Show Paystack on checkout</label>
+                        &nbsp;
+                        <span style="font-weight:600;color:<?php echo $ps_ready ? '#059669' : '#b45309'; ?>;">
+                            <?php echo $ps_ready
+                                ? ( 'live' === $ps_env ? 'Live Secret Key Ready' : 'Sandbox (Test) Secret Key Ready' )
+                                : ( 'live' === $ps_env ? 'Missing Live Secret Key (sk_live_...)' : 'Missing Sandbox Secret Key (sk_test_...)' ); ?>
+                        </span>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Mode (Environment)</th>
+                    <td>
+                        <select name="paystack_env">
+                            <option value="sandbox" <?php selected( 'sandbox', $ps_env ); ?>>Sandbox (Test Keys — pk_test_ / sk_test_)</option>
+                            <option value="live" <?php selected( 'live', $ps_env ); ?>>Live (Production Keys — pk_live_ / sk_live_)</option>
+                        </select>
+                        <p class="description">Sandbox and Live keys are stored separately and encrypted in the vault so you can test safely and switch to Live with one dropdown change.</p>
+                    </td>
+                </tr>
+                <?php self::render_secret_input( 'paystack_test_public_key', 'Sandbox Public Key (pk_test_...)' ); ?>
+                <?php self::render_secret_input( 'paystack_test_secret_key', 'Sandbox Secret Key (sk_test_...)' ); ?>
+                <?php self::render_secret_input( 'paystack_live_public_key', 'Live Public Key (pk_live_...)' ); ?>
+                <?php self::render_secret_input( 'paystack_live_secret_key', 'Live Secret Key (sk_live_...)' ); ?>
+                <tr>
+                    <th>Allowed Payment Channels</th>
+                    <td>
+                        <input name="paystack_channels" type="text" class="regular-text" value="<?php echo esc_attr( (string) $s['paystack_channels'] ); ?>" placeholder="card,mobile_money,bank" />
+                        <p class="description">Comma-separated Paystack channels. In Kenya, <code>card,mobile_money,bank</code> enables Visa/Mastercard and M-Pesa.</p>
+                    </td>
+                </tr>
+                <tr>
+                    <th>Webhook URL (Paste in Paystack Dashboard)</th>
+                    <td>
+                        <code style="word-break:break-all;"><?php echo esc_html( Smeazy_Lic_Gateways::get_paystack_webhook_url() ); ?></code>
+                        <p class="description">Verified automatically using HMAC-SHA512 (<code>X-Paystack-Signature</code>) with your active Sandbox or Live Secret Key. Configure under Paystack Dashboard &rarr; Settings &rarr; API Keys &amp; Webhooks.</p>
+                    </td>
+                </tr>
+            </table>
+            <hr />
             <h3>PesaPal API 3.0</h3>
             <table class="form-table">
                 <tr><th>Enable PesaPal</th><td><label><input type="checkbox" name="pesapal_enabled" value="1" <?php checked( 1, (int) $s['pesapal_enabled'] ); ?> /> Show PesaPal on checkout</label></td></tr>

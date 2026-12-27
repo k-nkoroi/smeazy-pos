@@ -39,7 +39,11 @@ pub struct SignedLicensePayload {
     pub activated_at: String,
     pub anon_company_id: String,
     pub cert_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_code: Option<String>,
     pub grace_hours: i64,
+    #[serde(default)]
+    pub is_lifetime: bool,
     pub iss: String,
     pub issued_at: String,
     pub license_id: String,
@@ -47,7 +51,8 @@ pub struct SignedLicensePayload {
     pub plan_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product_slug: Option<String>,
-    pub renewal_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_at: Option<String>,
     pub status: String,
 }
 
@@ -81,9 +86,10 @@ impl LicenseLifecycleStatus {
 pub struct EvaluatedLicense {
     pub status: LicenseLifecycleStatus,
     pub effective_now_utc: DateTime<Utc>,
-    pub grace_deadline_at: DateTime<Utc>,
+    pub grace_deadline_at: Option<DateTime<Utc>>,
     pub seconds_until_disconnect: i64,
     pub days_until_renewal: i64,
+    pub is_lifetime: bool,
     pub clock_rollback_warning: bool,
     pub updated_last_seen_utc: DateTime<Utc>,
 }
@@ -179,18 +185,44 @@ pub fn derive_company_hash(business_name: &str, registration_no: Option<&str>, s
     hex::encode(hasher.finalize())
 }
 
-/// Add exactly 12 calendar months in UTC, clamping Feb 29 -> Feb 28 in non-leap years.
-pub fn add_twelve_calendar_months(dt: DateTime<Utc>) -> DateTime<Utc> {
-    let target_year = dt.year() + 1;
-    let month = dt.month();
-    let max_day = days_in_month(target_year, month);
+/// Add N calendar months in UTC, clamping day-of-month (e.g. Jan 31 + 1m -> Feb 28/29, Feb 29 + 12m -> Feb 28).
+pub fn add_calendar_months(dt: DateTime<Utc>, months: u32) -> DateTime<Utc> {
+    let total_months = (dt.year() as i64) * 12 + (dt.month() as i64 - 1) + (months as i64);
+    let target_year = total_months.div_euclid(12) as i32;
+    let target_month = (total_months.rem_euclid(12) + 1) as u32;
+    let max_day = days_in_month(target_year, target_month);
     let clamped_day = dt.day().min(max_day);
-    let date = NaiveDate::from_ymd_opt(target_year, month, clamped_day)
+    let date = NaiveDate::from_ymd_opt(target_year, target_month, clamped_day)
         .expect("clamped calendar date must be valid");
     let naive_dt = date
         .and_hms_opt(dt.hour(), dt.minute(), dt.second())
         .expect("valid time components");
     Utc.from_utc_datetime(&naive_dt)
+}
+
+/// Add exactly 12 calendar months in UTC, clamping Feb 29 -> Feb 28 in non-leap years.
+pub fn add_twelve_calendar_months(dt: DateTime<Utc>) -> DateTime<Utc> {
+    add_calendar_months(dt, 12)
+}
+
+/// Resolve canonical cycle_code and renewal_cycle_months from a signed license payload.
+pub fn resolve_cycle_info(payload: &SignedLicensePayload) -> (String, Option<i64>, bool) {
+    let raw_code = payload
+        .cycle_code
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let is_lifetime = payload.is_lifetime || matches!(raw_code.as_deref(), Some("lifetime"));
+    if is_lifetime {
+        return ("lifetime".to_string(), None, true);
+    }
+    match raw_code.as_deref() {
+        Some("monthly") => ("monthly".to_string(), Some(1), false),
+        Some("semiannual") | Some("semi_annual") | Some("6-month") | Some("6_month") => {
+            ("semiannual".to_string(), Some(6), false)
+        }
+        _ => ("annual".to_string(), Some(12), false),
+    }
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
@@ -267,7 +299,20 @@ pub fn verify_certificate_with_pubkey(
 
     // Validate critical timestamps inside signed payload
     parse_utc_timestamp(&payload.activated_at)?;
-    parse_utc_timestamp(&payload.renewal_at)?;
+    let (_, _, is_lifetime) = resolve_cycle_info(&payload);
+    if !is_lifetime {
+        let ren = payload
+            .renewal_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Non-lifetime certificate payload missing renewal_at".to_string())?;
+        parse_utc_timestamp(ren)?;
+    } else if let Some(ref ren) = payload.renewal_at {
+        if !ren.trim().is_empty() {
+            parse_utc_timestamp(ren)?;
+        }
+    }
     if payload.anon_company_id.trim().is_empty() || payload.license_id.trim().is_empty() {
         return Err("Certificate payload missing license_id or anon_company_id".into());
     }
@@ -279,16 +324,12 @@ pub fn verify_certificate(cert_str: &str) -> Result<SignedLicensePayload, String
     verify_certificate_with_pubkey(cert_str, &active_ed25519_public_key_b64())
 }
 
-/// Evaluate the effective offline license lifecycle state with monotonic clock-rollback protection.
-///
-/// - If `now_utc < max_known_utc - 2h`: flags `clock_rollback_warning = true` and evaluates
-///   expiry using `effective_now = max_known_utc` so winding the PC clock backwards cannot bypass expiry.
-/// - `ACTIVE`: `effective_now < renewal_at`
-/// - `EXPIRED_GRACE`: `renewal_at <= effective_now < renewal_at + grace_hours (48h)`
-/// - `DISCONNECTED`: `effective_now >= renewal_at + grace_hours`
-pub fn evaluate_license_state(
+/// Evaluate the effective offline license lifecycle state with monotonic clock-rollback protection
+/// and full support for `lifetime` (non-expiring) as well as variable cycles (`monthly`, `semiannual`, `annual`).
+pub fn evaluate_license_state_ext(
     stored_status: &str,
-    renewal_at: DateTime<Utc>,
+    is_lifetime: bool,
+    renewal_at: Option<DateTime<Utc>>,
     grace_hours: i64,
     now_utc: DateTime<Utc>,
     max_known_utc: DateTime<Utc>,
@@ -306,19 +347,56 @@ pub fn evaluate_license_state(
         max_known_utc
     };
 
-    let grace_deadline_at = renewal_at + Duration::hours(grace_hours.max(0));
-    let status = if stored_status.eq_ignore_ascii_case("SUSPENDED") {
-        LicenseLifecycleStatus::Suspended
-    } else if effective_now_utc >= grace_deadline_at {
+    if stored_status.eq_ignore_ascii_case("SUSPENDED") {
+        return EvaluatedLicense {
+            status: LicenseLifecycleStatus::Suspended,
+            effective_now_utc,
+            grace_deadline_at: renewal_at.map(|r| r + Duration::hours(grace_hours.max(0))),
+            seconds_until_disconnect: 0,
+            days_until_renewal: 0,
+            is_lifetime,
+            clock_rollback_warning,
+            updated_last_seen_utc,
+        };
+    }
+
+    if is_lifetime {
+        return EvaluatedLicense {
+            status: LicenseLifecycleStatus::Active,
+            effective_now_utc,
+            grace_deadline_at: None,
+            seconds_until_disconnect: 0,
+            days_until_renewal: 0,
+            is_lifetime: true,
+            clock_rollback_warning: false,
+            updated_last_seen_utc,
+        };
+    }
+
+    let Some(ren) = renewal_at else {
+        return EvaluatedLicense {
+            status: LicenseLifecycleStatus::Disconnected,
+            effective_now_utc,
+            grace_deadline_at: None,
+            seconds_until_disconnect: 0,
+            days_until_renewal: 0,
+            is_lifetime: false,
+            clock_rollback_warning,
+            updated_last_seen_utc,
+        };
+    };
+
+    let grace_deadline_at = ren + Duration::hours(grace_hours.max(0));
+    let status = if effective_now_utc >= grace_deadline_at {
         LicenseLifecycleStatus::Disconnected
-    } else if effective_now_utc >= renewal_at {
+    } else if effective_now_utc >= ren {
         LicenseLifecycleStatus::ExpiredGrace
     } else {
         LicenseLifecycleStatus::Active
     };
 
     let seconds_until_disconnect = (grace_deadline_at - effective_now_utc).num_seconds().max(0);
-    let secs_to_renewal = (renewal_at - effective_now_utc).num_seconds();
+    let secs_to_renewal = (ren - effective_now_utc).num_seconds();
     let days_until_renewal = if secs_to_renewal >= 0 {
         (secs_to_renewal + 86_399) / 86_400
     } else {
@@ -328,12 +406,31 @@ pub fn evaluate_license_state(
     EvaluatedLicense {
         status,
         effective_now_utc,
-        grace_deadline_at,
+        grace_deadline_at: Some(grace_deadline_at),
         seconds_until_disconnect,
         days_until_renewal,
+        is_lifetime: false,
         clock_rollback_warning,
         updated_last_seen_utc,
     }
+}
+
+/// Evaluate a standard renewable (non-lifetime) license lifecycle state.
+pub fn evaluate_license_state(
+    stored_status: &str,
+    renewal_at: DateTime<Utc>,
+    grace_hours: i64,
+    now_utc: DateTime<Utc>,
+    max_known_utc: DateTime<Utc>,
+) -> EvaluatedLicense {
+    evaluate_license_state_ext(
+        stored_status,
+        false,
+        Some(renewal_at),
+        grace_hours,
+        now_utc,
+        max_known_utc,
+    )
 }
 
 #[cfg(test)]
@@ -370,14 +467,16 @@ mod tests {
             activated_at: "2026-12-20T15:00:00Z".into(),
             anon_company_id: "cmp_9f8a2c4b1e7d".into(),
             cert_version: 1,
+            cycle_code: Some("annual".into()),
             grace_hours: 48,
+            is_lifetime: false,
             iss: "smeazy.structellect.co.ke".into(),
             issued_at: "2026-12-20T15:00:00Z".into(),
             license_id: "11111111-2222-3333-4444-555555555555".into(),
             license_key_masked: "SMZ-7K4M-••••-••••-V5TN".into(),
             plan_code: "SMEAZY_POS_STANDARD".into(),
             product_slug: Some("smeazy-pos".into()),
-            renewal_at: "2027-12-20T15:00:00Z".into(),
+            renewal_at: Some("2027-12-20T15:00:00Z".into()),
             status: "ACTIVE".into(),
         };
 
@@ -388,10 +487,54 @@ mod tests {
         // Tamper renewal_at while keeping original signature -> MUST FAIL
         let parts: Vec<&str> = cert.split('.').collect();
         let mut tampered = payload.clone();
-        tampered.renewal_at = "2099-12-31T23:59:59Z".into();
+        tampered.renewal_at = Some("2099-12-31T23:59:59Z".into());
         let tampered_b64 = B64_URL.encode(serde_json::to_string(&tampered).unwrap().as_bytes());
         let tampered_cert = format!("{}.{}.{}", parts[0], tampered_b64, parts[2]);
         assert!(verify_certificate_with_pubkey(&tampered_cert, &pub_b64).is_err());
+    }
+
+    #[test]
+    fn variable_cycles_and_lifetime_never_expire() {
+        let jan31 = parse_utc_timestamp("2026-01-31T10:00:00Z").unwrap();
+        assert_eq!(
+            add_calendar_months(jan31, 1).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-02-28T10:00:00Z"
+        );
+        assert_eq!(
+            add_calendar_months(jan31, 6).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-07-31T10:00:00Z"
+        );
+
+        // Lifetime certificate verifies with renewal_at = None and never expires 10 years later
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = B64_STD.encode(signing_key.verifying_key().to_bytes());
+        let life_payload = SignedLicensePayload {
+            activated_at: "2026-01-01T00:00:00Z".into(),
+            anon_company_id: "cmp_lifetime1".into(),
+            cert_version: 1,
+            cycle_code: Some("lifetime".into()),
+            grace_hours: 48,
+            is_lifetime: true,
+            iss: "smeazy.structellect.co.ke".into(),
+            issued_at: "2026-01-01T00:00:00Z".into(),
+            license_id: "22222222-3333-4444-5555-666666666666".into(),
+            license_key_masked: "SMZ-LIFE-••••-••••-TIME".into(),
+            plan_code: "SMEAZY_POS_LIFETIME".into(),
+            product_slug: Some("smeazy-pos".into()),
+            renewal_at: None,
+            status: "ACTIVE".into(),
+        };
+        let cert = make_signed_cert(&signing_key, &life_payload);
+        let verified = verify_certificate_with_pubkey(&cert, &pub_b64).expect("lifetime cert verifies");
+        assert!(verified.is_lifetime);
+        assert!(verified.renewal_at.is_none());
+
+        let ten_years_later = parse_utc_timestamp("2036-01-01T00:00:00Z").unwrap();
+        let eval = evaluate_license_state_ext("ACTIVE", true, None, 48, ten_years_later, ten_years_later);
+        assert_eq!(eval.status, LicenseLifecycleStatus::Active);
+        assert!(!eval.status.is_locked());
+        assert!(eval.is_lifetime);
+        assert!(eval.grace_deadline_at.is_none());
     }
 
     #[test]

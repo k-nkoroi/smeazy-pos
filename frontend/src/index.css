@@ -69,4 +69,8 @@
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
+  #receipt img, #order-note img {
+    max-width: 100% !important;
+    height: auto !important;
+  }
 }

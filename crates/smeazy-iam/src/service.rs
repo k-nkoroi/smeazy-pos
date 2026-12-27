@@ -126,17 +126,17 @@ impl IamService {
             .bind(license.as_ref().map(|l| l.license_number_masked.as_str()))
             .bind(license.as_ref().map(|l| l.status.as_str()))
             .bind(license.as_ref().map(|l| l.activation_date.as_str()))
-            .bind(license.as_ref().map(|l| l.renewal_date.as_str()))
+            .bind(license.as_ref().and_then(|l| if l.is_lifetime || l.renewal_date.is_empty() { None } else { Some(l.renewal_date.as_str()) }))
             .execute(&mut *tx).await.map_err(ApiError::from)?;
 
         if let Some(ref lic) = license {
             sqlx::query(
                 "INSERT INTO company_licenses (
                     company_id, license_id, license_number_masked, license_number_stored,
-                    anon_company_id, company_hash, plan_code, activation_date, renewal_date,
-                    grace_deadline_at, grace_hours, status, cert_version, signed_certificate,
-                    last_seen_utc, last_verified_at, updated_at
-                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))"
+                    anon_company_id, company_hash, plan_code, cycle_code, renewal_cycle_months, is_lifetime,
+                    activation_date, renewal_date, grace_deadline_at, grace_hours, status, cert_version,
+                    signed_certificate, last_seen_utc, last_verified_at, updated_at
+                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))"
             )
             .bind(&biz_id)
             .bind(&lic.license_id)
@@ -145,6 +145,9 @@ impl IamService {
             .bind(&lic.anon_company_id)
             .bind(&lic.company_hash)
             .bind(&lic.plan_code)
+            .bind(&lic.cycle_code)
+            .bind(lic.renewal_cycle_months)
+            .bind(if lic.is_lifetime { 1i64 } else { 0i64 })
             .bind(&lic.activation_date)
             .bind(&lic.renewal_date)
             .bind(&lic.grace_deadline_at)
@@ -364,6 +367,8 @@ impl IamService {
             user_id, username: req.username, email: req.email,
             full_name: req.full_name, phone: req.phone, roles: roles.clone(), role_type: primary,
             department: req.department, pos_pin: pin, is_active: true, hire_date: today,
+            rfid_tag_id: None, rfid_uid: None, rfid_chip_type: None,
+            on_shift: false, active_shift_since: None,
         })
     }
 
@@ -374,15 +379,49 @@ impl IamService {
              FROM staff_records sr JOIN users u ON u.id = sr.user_id
              WHERE sr.business_id=? ORDER BY sr.role_type, u.username")
             .bind(business_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
+
+        let active_tags: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT user_id, id, card_uid, chip_type FROM staff_rfid_tags WHERE business_id=? AND status='ACTIVE'",
+        )
+        .bind(business_id)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+        let mut tag_by_user: std::collections::HashMap<String, (String, String, String)> =
+            std::collections::HashMap::new();
+        for (uid, tid, cuid, ctype) in active_tags {
+            tag_by_user.insert(uid, (tid, cuid, ctype));
+        }
+
+        let open_shifts: Vec<(String, String)> = sqlx::query_as(
+            "SELECT user_id, clock_in_at FROM staff_shifts WHERE business_id=? AND status='open'",
+        )
+        .bind(business_id)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+        let mut shift_by_user: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (uid, cin) in open_shifts {
+            shift_by_user.insert(uid, cin);
+        }
+
         let mut out = Vec::new();
         for r in rows {
             let mut roles = self.roles_for(&r.user_id, business_id).await?;
             if roles.is_empty() { roles.push(r.role_type.clone()); }
             let primary = roles.first().cloned().unwrap_or(r.role_type.clone());
+            let tag = tag_by_user.get(&r.user_id);
+            let active_since = shift_by_user.get(&r.user_id).cloned();
             out.push(StaffMemberPublic {
                 user_id: r.user_id, username: r.username, email: r.email,
                 full_name: r.full_name, phone: r.phone, roles, role_type: primary,
                 department: r.department, pos_pin: r.pos_pin, is_active: r.is_active != 0, hire_date: r.hire_date,
+                rfid_tag_id: tag.map(|t| t.0.clone()),
+                rfid_uid: tag.map(|t| t.1.clone()),
+                rfid_chip_type: tag.map(|t| t.2.clone()),
+                on_shift: active_since.is_some(),
+                active_shift_since: active_since,
             });
         }
         Ok(out)
@@ -694,20 +733,35 @@ impl IamService {
     /// Seeded once at signup so a fresh business always has a working default
     /// of each type — matches the receipt's previous hardcoded look exactly,
     /// so existing behaviour is unchanged until someone edits a template.
+    pub const MIN_LOGO_WIDTH_PX: i64 = 24;
+    pub const MAX_LOGO_WIDTH_PX: i64 = 240;
+
+    pub fn normalize_logo_width_px(raw: Option<i64>, template_type: &str) -> i64 {
+        let default_px = if template_type == "order_note" { 40 } else { 64 };
+        raw.unwrap_or(default_px)
+            .clamp(Self::MIN_LOGO_WIDTH_PX, Self::MAX_LOGO_WIDTH_PX)
+    }
+
     async fn seed_default_receipt_templates(&self, business_id: &str) {
         let receipt_id = Uuid::new_v4().to_string();
-        let _ = sqlx::query("INSERT INTO receipt_templates (id,business_id,name,template_type,is_default,font_family,font_weight,font_size,footer_text,show_logo,show_vat_note) VALUES (?,?,?,'receipt',1,?,?,?,?,1,1)")
+        let _ = sqlx::query("INSERT INTO receipt_templates (id,business_id,name,template_type,is_default,font_family,font_weight,font_size,footer_text,show_logo,logo_width_px,show_vat_note) VALUES (?,?,?,'receipt',1,?,?,?,?,1,64,1)")
             .bind(&receipt_id).bind(business_id).bind("Default Receipt")
             .bind("mono").bind("normal").bind("sm")
             .bind("Thank you! Powered by SMEazy POS")
             .execute(&self.db).await;
         let note_id = Uuid::new_v4().to_string();
-        let _ = sqlx::query("INSERT INTO receipt_templates (id,business_id,name,template_type,is_default,font_family,font_weight,font_size,header_text,footer_text,show_logo,show_vat_note) VALUES (?,?,?,'order_note',1,?,?,?,?,?,0,0)")
+        let _ = sqlx::query("INSERT INTO receipt_templates (id,business_id,name,template_type,is_default,font_family,font_weight,font_size,header_text,footer_text,show_logo,logo_width_px,show_vat_note) VALUES (?,?,?,'order_note',1,?,?,?,?,?,0,40,0)")
             .bind(&note_id).bind(business_id).bind("Order Note")
             .bind("mono").bind("bold").bind("xs")
             .bind("INTERNAL — NOT A RECEIPT")
             .bind("Kitchen / floor control copy")
             .execute(&self.db).await;
+    }
+
+    pub async fn get_receipt_template(&self, id: &str, business_id: &str) -> Result<ReceiptTemplate, ApiError> {
+        sqlx::query_as::<_, ReceiptTemplate>("SELECT * FROM receipt_templates WHERE id=? AND business_id=?")
+            .bind(id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Template not found"))
     }
 
     pub async fn list_receipt_templates(&self, business_id: &str, template_type: Option<&str>) -> Result<Vec<ReceiptTemplate>, ApiError> {
@@ -734,13 +788,14 @@ impl IamService {
             _ => return Err(ApiError::bad_request("template_type must be 'receipt' or 'order_note'")),
         };
         let id = Uuid::new_v4().to_string();
+        let logo_width_px = Self::normalize_logo_width_px(req.logo_width_px, template_type);
 
         // The first template of a type is always its default, whatever was asked.
         let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM receipt_templates WHERE business_id=? AND template_type=?")
             .bind(business_id).bind(template_type).fetch_one(&self.db).await.map_err(ApiError::from)?;
         let make_default = existing_count == 0 || req.is_default.unwrap_or(false);
 
-        sqlx::query("INSERT INTO receipt_templates (id,business_id,name,template_type,is_default,font_family,font_weight,font_size,header_text,footer_text,show_logo,show_vat_note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO receipt_templates (id,business_id,name,template_type,is_default,font_family,font_weight,font_size,header_text,footer_text,show_logo,logo_width_px,show_vat_note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&id).bind(business_id).bind(req.name.trim()).bind(template_type)
             .bind(if make_default { 1i64 } else { 0i64 })
             .bind(req.font_family.as_deref().unwrap_or("mono"))
@@ -748,6 +803,7 @@ impl IamService {
             .bind(req.font_size.as_deref().unwrap_or("sm"))
             .bind(&req.header_text).bind(&req.footer_text)
             .bind(if req.show_logo.unwrap_or(true) { 1i64 } else { 0i64 })
+            .bind(logo_width_px)
             .bind(if req.show_vat_note.unwrap_or(true) { 1i64 } else { 0i64 })
             .execute(&self.db).await.map_err(ApiError::from)?;
         if make_default { self.unset_other_default_templates(business_id, template_type, &id).await?; }
@@ -761,10 +817,15 @@ impl IamService {
             .bind(id).bind(business_id).fetch_optional(&self.db).await.map_err(ApiError::from)?
             .ok_or_else(|| ApiError::not_found("Template not found"))?;
 
-        sqlx::query("UPDATE receipt_templates SET name=COALESCE(?,name), font_family=COALESCE(?,font_family), font_weight=COALESCE(?,font_weight), font_size=COALESCE(?,font_size), header_text=COALESCE(?,header_text), footer_text=COALESCE(?,footer_text), show_logo=COALESCE(?,show_logo), show_vat_note=COALESCE(?,show_vat_note), updated_at=datetime('now') WHERE id=? AND business_id=?")
+        let clamped_logo = req
+            .logo_width_px
+            .map(|v| v.clamp(Self::MIN_LOGO_WIDTH_PX, Self::MAX_LOGO_WIDTH_PX));
+
+        sqlx::query("UPDATE receipt_templates SET name=COALESCE(?,name), font_family=COALESCE(?,font_family), font_weight=COALESCE(?,font_weight), font_size=COALESCE(?,font_size), header_text=COALESCE(?,header_text), footer_text=COALESCE(?,footer_text), show_logo=COALESCE(?,show_logo), logo_width_px=COALESCE(?,logo_width_px), show_vat_note=COALESCE(?,show_vat_note), updated_at=datetime('now') WHERE id=? AND business_id=?")
             .bind(&req.name).bind(&req.font_family).bind(&req.font_weight).bind(&req.font_size)
             .bind(&req.header_text).bind(&req.footer_text)
             .bind(req.show_logo.map(|b| if b { 1i64 } else { 0i64 }))
+            .bind(clamped_logo)
             .bind(req.show_vat_note.map(|b| if b { 1i64 } else { 0i64 }))
             .bind(id).bind(business_id)
             .execute(&self.db).await.map_err(ApiError::from)?;
@@ -808,5 +869,60 @@ impl IamService {
         }
 
         Ok(existing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smeazy_common::test_support::TestFixture;
+
+    #[tokio::test]
+    async fn receipt_template_logo_width_defaults_persistence_and_bounds_clamping() {
+        let fx = TestFixture::new().await;
+        let iam = IamService::new(fx.db.clone(), "test-secret-must-be-32-chars-minimum!!".into());
+        let bid = fx.business_id.to_string();
+
+        // Default logo_width_px = 64 for receipt, 40 for order_note
+        let t_default = iam.create_receipt_template(&bid, CreateReceiptTemplateReq {
+            name: "Standard Thermal".into(),
+            template_type: "receipt".into(),
+            font_family: None, font_weight: None, font_size: None,
+            header_text: None, footer_text: None,
+            show_logo: Some(true), logo_width_px: None, show_vat_note: Some(true), is_default: Some(true),
+        }).await.unwrap();
+        assert_eq!(t_default.logo_width_px, 64);
+
+        let t_note = iam.create_receipt_template(&bid, CreateReceiptTemplateReq {
+            name: "Kitchen Note".into(),
+            template_type: "order_note".into(),
+            font_family: None, font_weight: None, font_size: None,
+            header_text: None, footer_text: None,
+            show_logo: Some(true), logo_width_px: None, show_vat_note: Some(false), is_default: Some(true),
+        }).await.unwrap();
+        assert_eq!(t_note.logo_width_px, 40);
+
+        // Bounds clamping on create & update: < 24 -> 24, > 240 -> 240
+        let t_low = iam.update_receipt_template(&t_default.id, &bid, UpdateReceiptTemplateReq {
+            name: None, font_family: None, font_weight: None, font_size: None,
+            header_text: None, footer_text: None, show_logo: None,
+            logo_width_px: Some(5), show_vat_note: None, is_default: None,
+        }).await.unwrap();
+        assert_eq!(t_low.logo_width_px, 24);
+
+        let t_high = iam.update_receipt_template(&t_default.id, &bid, UpdateReceiptTemplateReq {
+            name: None, font_family: None, font_weight: None, font_size: None,
+            header_text: None, footer_text: None, show_logo: None,
+            logo_width_px: Some(999), show_vat_note: None, is_default: None,
+        }).await.unwrap();
+        assert_eq!(t_high.logo_width_px, 240);
+
+        // Normal value persists cleanly
+        let t_mid = iam.update_receipt_template(&t_default.id, &bid, UpdateReceiptTemplateReq {
+            name: None, font_family: None, font_weight: None, font_size: None,
+            header_text: None, footer_text: None, show_logo: None,
+            logo_width_px: Some(112), show_vat_note: None, is_default: None,
+        }).await.unwrap();
+        assert_eq!(t_mid.logo_width_px, 112);
     }
 }

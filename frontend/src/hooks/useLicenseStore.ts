@@ -14,6 +14,9 @@ export interface LicenseStatusInfo {
   license_number: string | null
   anon_company_id: string | null
   plan_code: string | null
+  cycle_code?: string | null
+  renewal_cycle_months?: number | null
+  is_lifetime?: boolean
   activation_date: string | null
   renewal_date: string | null
   grace_deadline_at: string | null
@@ -176,5 +179,15 @@ export function formatGraceCountdown(totalSeconds: number, compact = false): str
 }
 
 export function isLicenseLocked(info: LicenseStatusInfo | null): boolean {
+  if (info?.is_lifetime && info.status !== 'SUSPENDED') return false
   return info?.status === 'DISCONNECTED' || info?.status === 'SUSPENDED'
+}
+
+export function formatLicenseCycleLabel(cycle?: string | null, isLifetime?: boolean): string {
+  if (isLifetime || cycle === 'lifetime') return 'Lifetime License'
+  switch ((cycle ?? 'annual').toLowerCase()) {
+    case 'monthly': return 'Monthly (1 Month)'
+    case 'semiannual': return '6-Month (Semi-Annual)'
+    default: return 'Annual (12 Months)'
+  }
 }

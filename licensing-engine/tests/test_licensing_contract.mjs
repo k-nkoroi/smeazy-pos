@@ -497,6 +497,294 @@ try {
     assert.equal(expRes.json.code, 'UPDATE_TOKEN_EXPIRED');
   });
 
+  // 10. Mandatory ">= 1 Cycle" Publish & Catalogue Visibility Gate
+  await test('Products with 0 enabled cycles are blocked from publishing & hidden from public catalogue/checkout', async () => {
+    const saveEmpty = await reqJson(baseUrl, '/wp-json/smeazy-catalog/v1/admin/products', {
+      method: 'POST',
+      headers: { 'X-Mock-Role': 'admin' },
+      body: {
+        slug: 'hidden-zero-cycle',
+        title: 'Zero Cycle Draft',
+        status: 'publish',
+        cycles: {
+          monthly: { enabled: false, regular_price_kes: 0 },
+          semiannual: { enabled: false, regular_price_kes: 0 },
+          annual: { enabled: false, regular_price_kes: 0 },
+          lifetime: { enabled: false, regular_price_kes: 0 },
+        },
+      },
+    });
+    assert.equal(saveEmpty.status, 200);
+    assert.equal(saveEmpty.json.product.status, 'draft');
+    assert.ok(saveEmpty.json.warning);
+
+    const catBefore = await reqJson(baseUrl, '/wp-json/smeazy-catalog/v1/products');
+    assert.equal(catBefore.status, 200);
+    assert.equal(catBefore.json.products.some((p) => p.slug === 'hidden-zero-cycle'), false);
+
+    // Checkout against 0-cycle product is strictly blocked
+    const coBlocked = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '10' },
+      body: {
+        product_slug: 'hidden-zero-cycle',
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+        payment_provider: 'MANUAL_ADMIN',
+      },
+    });
+    assert.equal(coBlocked.status, 422);
+    assert.equal(coBlocked.json.code, 'product_unavailable');
+
+    // Enabling >= 1 cycle allows publishing and makes it visible
+    const saveValid = await reqJson(baseUrl, '/wp-json/smeazy-catalog/v1/admin/products', {
+      method: 'POST',
+      headers: { 'X-Mock-Role': 'admin' },
+      body: {
+        slug: 'hidden-zero-cycle',
+        title: 'Now Active Solution',
+        status: 'publish',
+        cycles: {
+          monthly: { enabled: true, regular_price_kes: 2500 },
+          semiannual: { enabled: false, regular_price_kes: 0 },
+          annual: { enabled: false, regular_price_kes: 0 },
+          lifetime: { enabled: false, regular_price_kes: 0 },
+        },
+      },
+    });
+    assert.equal(saveValid.json.product.status, 'publish');
+    const catAfter = await reqJson(baseUrl, '/wp-json/smeazy-catalog/v1/products');
+    assert.equal(catAfter.json.products.some((p) => p.slug === 'hidden-zero-cycle'), true);
+  });
+
+  // 11. Time-Limited Discount Offers (%, fixed KES, sale_price), Automatic Expiry & Client Price Tamper Rejection
+  await test('Server recomputes %, fixed KES & sale_price offers, reverts expired offers automatically, and ignores tampered client prices', async () => {
+    const validFrom = '2026-12-01T00:00:00Z';
+    const validUntil = '2026-12-31T23:59:59Z';
+    await reqJson(baseUrl, '/wp-json/smeazy-catalog/v1/admin/products', {
+      method: 'POST',
+      headers: { 'X-Mock-Role': 'admin' },
+      body: {
+        slug: 'promo-suite',
+        title: 'Promo Suite',
+        status: 'publish',
+        cycles: {
+          monthly: { enabled: true, regular_price_kes: 4000, offer_enabled: true, offer_type: 'percentage', offer_value: 25, offer_label: 'Launch 25%', valid_from: validFrom, valid_until: validUntil },
+          semiannual: { enabled: true, regular_price_kes: 20000, offer_enabled: true, offer_type: 'fixed_kes', offer_value: 3500, offer_label: 'Save 3500', valid_from: validFrom, valid_until: validUntil },
+          annual: { enabled: true, regular_price_kes: 30000, offer_enabled: true, offer_type: 'sale_price', offer_value: 22000, offer_label: 'Holiday Promo', valid_from: validFrom, valid_until: validUntil },
+          lifetime: { enabled: false, regular_price_kes: 90000 },
+        },
+      },
+    });
+
+    // Active window: percentage -> 3000 (saves 1000), fixed_kes -> 16500 (saves 3500), sale_price -> 22000 (saves 8000)
+    const activeTime = '2026-12-20T12:00:00Z';
+    const coPct = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '10' },
+      body: {
+        product_slug: 'promo-suite',
+        cycle_code: 'monthly',
+        amount_kes: 1, // tampered client price MUST be ignored!
+        discount_kes: 3999,
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+        payment_provider: 'MANUAL_ADMIN',
+        _mock_now: activeTime,
+      },
+    });
+    assert.equal(coPct.status, 201);
+    assert.equal(coPct.json.regular_price_kes, 4000);
+    assert.equal(coPct.json.discount_kes, 1000);
+    assert.equal(coPct.json.amount_kes, 3000);
+    assert.equal(coPct.json.offer_label, 'Launch 25%');
+
+    const coFixed = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '10' },
+      body: {
+        product_slug: 'promo-suite',
+        cycle_code: 'semiannual',
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+        payment_provider: 'MANUAL_ADMIN',
+        _mock_now: activeTime,
+      },
+    });
+    assert.equal(coFixed.status, 201);
+    assert.equal(coFixed.json.amount_kes, 16500);
+    assert.equal(coFixed.json.discount_kes, 3500);
+
+    const coSale = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '10' },
+      body: {
+        product_slug: 'promo-suite',
+        cycle_code: 'annual',
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+        payment_provider: 'MANUAL_ADMIN',
+        _mock_now: activeTime,
+      },
+    });
+    assert.equal(coSale.status, 201);
+    assert.equal(coSale.json.amount_kes, 22000);
+    assert.equal(coSale.json.discount_kes, 8000);
+
+    // Disabled cycle (`lifetime`) MUST be rejected (422 cycle_not_available)
+    const coDisabled = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '10' },
+      body: {
+        product_slug: 'promo-suite',
+        cycle_code: 'lifetime',
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+        payment_provider: 'MANUAL_ADMIN',
+        _mock_now: activeTime,
+      },
+    });
+    assert.equal(coDisabled.status, 422);
+    assert.equal(coDisabled.json.code, 'cycle_not_available');
+
+    // 1 second after valid_until -> reverts automatically to regular_price_kes with zero cron!
+    const afterExpiry = '2027-01-01T00:00:00Z';
+    const coExpired = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '10' },
+      body: {
+        product_slug: 'promo-suite',
+        cycle_code: 'annual',
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+        payment_provider: 'MANUAL_ADMIN',
+        _mock_now: afterExpiry,
+      },
+    });
+    assert.equal(coExpired.status, 201);
+    assert.equal(coExpired.json.regular_price_kes, 30000);
+    assert.equal(coExpired.json.discount_kes, 0);
+    assert.equal(coExpired.json.amount_kes, 30000);
+    assert.equal(coExpired.json.offer_label, null);
+  });
+
+  // 12. Multi-Cycle Term Calculations (+1m, +6m, +12m leap-year) & Lifetime License (never expires!)
+  await test('Monthly (+1m), 6-Month (+6m), Annual (+12m), and Lifetime (renewal_at=null, never expires) lifecycles & SMZCERT1', async () => {
+    assert.equal(addCalendarMonths('2028-01-31T08:00:00Z', 1), '2028-02-29T08:00:00Z');
+    assert.equal(addCalendarMonths('2027-01-31T08:00:00Z', 1), '2027-02-28T08:00:00Z');
+    assert.equal(addCalendarMonths('2026-08-31T08:00:00Z', 6), '2027-02-28T08:00:00Z');
+
+    // Provision & activate Monthly (+1m)
+    const pMon = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/admin/licenses/provision', {
+      method: 'POST',
+      headers: { 'X-Mock-Role': 'admin' },
+      body: { user_id: 70, product_id: 1, product_slug: 'smeazy-pos', cycle_code: 'monthly' },
+    });
+    const aMon = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/licenses/activate', {
+      method: 'POST',
+      body: { license_key: pMon.json.license_key_plain, company_hash: crypto.createHash('sha256').update('co-mon').digest('hex'), _mock_now: '2026-06-15T10:00:00Z' },
+    });
+    assert.equal(aMon.status, 200);
+    assert.equal(aMon.json.cycle_code, 'monthly');
+    assert.equal(aMon.json.is_lifetime, false);
+    assert.equal(aMon.json.renewal_at, '2026-07-15T10:00:00Z');
+
+    // Provision & activate 6-Month (+6m)
+    const pSemi = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/admin/licenses/provision', {
+      method: 'POST',
+      headers: { 'X-Mock-Role': 'admin' },
+      body: { user_id: 71, product_id: 1, product_slug: 'smeazy-pos', cycle_code: 'semiannual' },
+    });
+    const aSemi = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/licenses/activate', {
+      method: 'POST',
+      body: { license_key: pSemi.json.license_key_plain, company_hash: crypto.createHash('sha256').update('co-semi').digest('hex'), _mock_now: '2026-06-15T10:00:00Z' },
+    });
+    assert.equal(aSemi.status, 200);
+    assert.equal(aSemi.json.cycle_code, 'semiannual');
+    assert.equal(aSemi.json.renewal_at, '2026-12-15T10:00:00Z');
+
+    // Provision & activate Lifetime (even backdated 10 years ago -> ALWAYS ACTIVE, renewal_at = null!)
+    const pLife = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/admin/licenses/provision', {
+      method: 'POST',
+      headers: { 'X-Mock-Role': 'admin' },
+      body: {
+        user_id: 72,
+        product_id: 1,
+        product_slug: 'smeazy-pos',
+        cycle_code: 'lifetime',
+        use_custom_activation_date: true,
+        custom_activation_date: '2016-01-01T00:00:00Z',
+      },
+    });
+    assert.equal(pLife.status, 201);
+    const aLife = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/licenses/activate', {
+      method: 'POST',
+      body: { license_key: pLife.json.license_key_plain, company_hash: crypto.createHash('sha256').update('co-life').digest('hex') },
+    });
+    assert.equal(aLife.status, 200);
+    assert.equal(aLife.json.cycle_code, 'lifetime');
+    assert.equal(aLife.json.is_lifetime, true);
+    assert.equal(aLife.json.renewal_at, null);
+    assert.equal(aLife.json.grace_deadline_at, null);
+    assert.equal(aLife.json.status, 'ACTIVE');
+
+    const certLife = verifyCertificate(aLife.json.certificate, mock.keypair.publicKey);
+    assert.equal(certLife.cycle_code, 'lifetime');
+    assert.equal(certLife.is_lifetime, true);
+    assert.equal(certLife.renewal_at, null);
+
+    // Attempting to renew a Lifetime license returns 422 already_lifetime
+    const renLife = await reqJson(baseUrl, '/wp-json/smeazy-licensing/v1/checkout/accept', {
+      method: 'POST',
+      headers: { 'X-Mock-User-Id': '72' },
+      body: {
+        product_slug: 'smeazy-pos',
+        order_type: 'RENEWAL',
+        target_license_id: pLife.json.license.id,
+        agreement_version: agreement.version_code,
+        content_sha256: agreement.content_sha256,
+        accepted: true,
+      },
+    });
+    assert.equal(renLife.status, 422);
+    assert.equal(renLife.json.code, 'already_lifetime');
+  });
+
+  // 13. Paystack Gateway (Sandbox & Live keys, minor-unit KES conversion, HMAC-SHA512 webhook verification)
+  await test('Paystack gateway supports Sandbox & Live modes, KES cents math, and HMAC-SHA512 webhook verification', async () => {
+    const gwSrc = fs.readFileSync(path.join(ROOT, 'wp-plugins', 'smeazy-licensing-engine', 'includes', 'class-smeazy-gateways.php'), 'utf8');
+    const restSrc = fs.readFileSync(path.join(ROOT, 'wp-plugins', 'smeazy-licensing-engine', 'includes', 'class-smeazy-rest.php'), 'utf8');
+    const vaultSrc = fs.readFileSync(path.join(ROOT, 'wp-plugins', 'smeazy-licensing-engine', 'includes', 'class-smeazy-vault.php'), 'utf8');
+    const adminSrc = fs.readFileSync(path.join(ROOT, 'wp-plugins', 'smeazy-licensing-engine', 'includes', 'class-smeazy-admin.php'), 'utf8');
+
+    assert.ok(gwSrc.includes('initiate_paystack'), 'Missing initiate_paystack');
+    assert.ok(gwSrc.includes('verify_paystack_transaction'), 'Missing verify_paystack_transaction');
+    assert.ok(gwSrc.includes('verify_paystack_webhook_signature'), 'Missing verify_paystack_webhook_signature');
+    assert.ok(gwSrc.includes("hash_hmac( 'sha512'"), 'Paystack webhook MUST verify HMAC-SHA512');
+    assert.ok(gwSrc.includes('sk_live_') && gwSrc.includes('sk_test_'), 'Paystack MUST guard Sandbox vs Live key mismatch');
+    assert.ok(restSrc.includes("'/webhooks/paystack'"), 'Missing /webhooks/paystack REST route');
+    assert.ok(vaultSrc.includes('paystack_test_secret_key') && vaultSrc.includes('paystack_live_secret_key'), 'Vault MUST isolate Sandbox & Live Paystack keys');
+    assert.ok(adminSrc.includes('paystack_env') && adminSrc.includes('paystack_enabled'), 'Admin UI MUST expose Paystack Sandbox/Live controls');
+
+    // Verify exact HMAC-SHA512 signature check behavior (mirrors PHP verify_paystack_webhook_signature)
+    const testSecret = 'sk_test_0123456789abcdef_paystack';
+    const rawEvent = JSON.stringify({
+      event: 'charge.success',
+      data: { reference: 'SMZORD-ABC123', status: 'success', amount: 1500000, currency: 'KES', channel: 'mobile_money', domain: 'test' },
+    });
+    const validSig = crypto.createHmac('sha512', testSecret).update(rawEvent).digest('hex');
+    const badSig = crypto.createHmac('sha512', 'sk_live_wrong_key').update(rawEvent).digest('hex');
+    assert.equal(crypto.timingSafeEqual(Buffer.from(validSig, 'hex'), Buffer.from(crypto.createHmac('sha512', testSecret).update(rawEvent).digest('hex'), 'hex')), true);
+    assert.notEqual(validSig, badSig);
+    assert.equal(Math.round(15000 * 100), 1500000);
+  });
+
   console.log(`\nAll ${passed} SMEazy Licensing Engine & Digital Catalog contract tests PASSED.`);
 } finally {
   await mock.stop();

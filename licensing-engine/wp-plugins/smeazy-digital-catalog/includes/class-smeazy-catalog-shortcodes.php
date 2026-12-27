@@ -51,17 +51,31 @@ class Smeazy_Cat_Shortcodes {
         return ! empty( $first ) ? $first[0] : null;
     }
 
-    public static function checkout_url_for( $slug ) {
+    public static function checkout_url_for( $slug, $cycle = '' ) {
         $base = class_exists( 'Smeazy_Lic_Vault' )
             ? Smeazy_Lic_Vault::get_page_url( 'checkout_page_id', '/checkout/' )
             : home_url( '/checkout/' );
-        return add_query_arg( 'product', $slug, $base );
+        $args = array( 'product' => $slug );
+        if ( '' !== trim( (string) $cycle ) ) {
+            $args['cycle'] = sanitize_key( (string) $cycle );
+        }
+        return add_query_arg( $args, $base );
     }
 
     public static function render_buy_button( $atts = array() ) {
         self::enqueue();
-        $atts = shortcode_atts( array( 'product' => 'smeazy-pos', 'label' => 'Purchase License & Download' ), $atts );
-        $url  = self::checkout_url_for( sanitize_title( (string) $atts['product'] ) );
+        $atts = shortcode_atts( array( 'product' => 'smeazy-pos', 'cycle' => '', 'label' => 'Purchase License & Download' ), $atts );
+        $prod = self::resolve_product( $atts['product'] );
+        if ( ! $prod ) {
+            return '';
+        }
+        $summary = Smeazy_Cat_Pricing::get_public_summary( $prod->ID );
+        if ( empty( $summary['visible'] ) ) {
+            return '';
+        }
+        $req_cycle = Smeazy_Cat_Pricing::normalize_cycle_code( (string) $atts['cycle'] );
+        $use_cycle = ( $req_cycle && isset( $summary['cycles'][ $req_cycle ] ) ) ? $req_cycle : (string) $summary['default_cycle'];
+        $url       = self::checkout_url_for( $prod->post_name, $use_cycle );
         return '<a class="smz-cat-btn smz-cat-btn-primary" href="' . esc_url( $url ) . '">' . esc_html( $atts['label'] ) . '</a>';
     }
 
@@ -73,22 +87,29 @@ class Smeazy_Cat_Shortcodes {
             return '<div class="smz-cat-wrap"><p>Product not found.</p></div>';
         }
 
-        $pid      = $prod->ID;
-        $slug     = $prod->post_name;
-        $tagline  = (string) get_post_meta( $pid, '_smeazy_tagline', true );
-        $price    = (float) get_post_meta( $pid, '_smeazy_price_kes', true );
-        $renewal  = (float) get_post_meta( $pid, '_smeazy_renewal_price_kes', true );
-        $cycle    = (int) get_post_meta( $pid, '_smeazy_renewal_cycle_months', true );
-        $scope    = (string) get_post_meta( $pid, '_smeazy_license_scope', true ) ?: '1 Company · Unlimited Devices';
-        $reqs     = (string) get_post_meta( $pid, '_smeazy_requirements', true );
-        $features = array_filter( array_map( 'trim', explode( "\n", (string) get_post_meta( $pid, '_smeazy_features', true ) ) ) );
-        $faq_raw  = array_filter( array_map( 'trim', explode( "\n", (string) get_post_meta( $pid, '_smeazy_faqs', true ) ) ) );
-        $demo_url = Smeazy_Cat_Demo_Runner::get_demo_url_for_product( $pid );
-        $buy_url  = self::checkout_url_for( $slug );
+        $pid     = $prod->ID;
+        $summary = Smeazy_Cat_Pricing::get_public_summary( $pid );
+        if ( empty( $summary['visible'] ) ) {
+            return '<div class="smz-cat-wrap"><div class="smz-cat-box"><h2>Product Currently Unavailable</h2><p>This digital solution does not have an active licensing option available at the moment.</p></div></div>';
+        }
+
+        $slug      = $prod->post_name;
+        $tagline   = (string) get_post_meta( $pid, '_smeazy_tagline', true );
+        $scope     = (string) get_post_meta( $pid, '_smeazy_license_scope', true ) ?: '1 Company · Unlimited Devices';
+        $reqs      = (string) get_post_meta( $pid, '_smeazy_requirements', true );
+        $features  = array_filter( array_map( 'trim', explode( "\n", (string) get_post_meta( $pid, '_smeazy_features', true ) ) ) );
+        $faq_raw   = array_filter( array_map( 'trim', explode( "\n", (string) get_post_meta( $pid, '_smeazy_faqs', true ) ) ) );
+        $demo_url  = Smeazy_Cat_Demo_Runner::get_demo_url_for_product( $pid );
+
+        $cycles    = $summary['cycles'];
+        $req_cycle = isset( $_GET['cycle'] ) ? Smeazy_Cat_Pricing::normalize_cycle_code( (string) wp_unslash( $_GET['cycle'] ) ) : null; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        $active_k  = ( $req_cycle && isset( $cycles[ $req_cycle ] ) ) ? $req_cycle : (string) $summary['default_cycle'];
+        $active_c  = $cycles[ $active_k ];
+        $buy_url   = self::checkout_url_for( $slug, $active_k );
 
         ob_start();
         ?>
-        <section class="smz-cat-wrap">
+        <section class="smz-cat-wrap" data-smz-product-page>
             <div class="smz-cat-hero">
                 <span class="smz-cat-kicker">SMEazy Digital Solutions &middot; <?php echo esc_html( $scope ); ?></span>
                 <h1 class="smz-cat-h1"><?php echo esc_html( $prod->post_title ); ?></h1>
@@ -96,14 +117,77 @@ class Smeazy_Cat_Shortcodes {
                     <p class="smz-cat-lead"><?php echo esc_html( $tagline ); ?></p>
                 <?php endif; ?>
 
+                <div class="smz-cat-cycle-picker" role="radiogroup" aria-label="Select Licensing Cycle">
+                    <?php foreach ( $cycles as $code => $c ) :
+                        $is_sel       = ( $code === $active_k );
+                        $c_buy_url    = self::checkout_url_for( $slug, $code );
+                        $until_pretty = ! empty( $c['valid_until'] ) ? Smeazy_Cat_Pricing::format_display_datetime( $c['valid_until'] ) : '';
+                        ?>
+                        <button
+                            type="button"
+                            class="smz-cat-cycle-card <?php echo $is_sel ? 'is-selected' : ''; ?>"
+                            role="radio"
+                            aria-checked="<?php echo $is_sel ? 'true' : 'false'; ?>"
+                            data-smz-cycle-btn
+                            data-cycle-code="<?php echo esc_attr( $code ); ?>"
+                            data-cycle-label="<?php echo esc_attr( $c['label'] ); ?>"
+                            data-period-text="<?php echo esc_attr( $c['period_text'] ); ?>"
+                            data-regular-price="<?php echo esc_attr( (string) $c['regular_price_kes'] ); ?>"
+                            data-final-price="<?php echo esc_attr( (string) $c['final_price_kes'] ); ?>"
+                            data-discount-kes="<?php echo esc_attr( (string) $c['discount_kes'] ); ?>"
+                            data-savings-pct="<?php echo esc_attr( (string) $c['savings_pct'] ); ?>"
+                            data-offer-active="<?php echo ! empty( $c['offer_active'] ) ? '1' : '0'; ?>"
+                            data-offer-label="<?php echo esc_attr( (string) $c['offer_label'] ); ?>"
+                            data-valid-until="<?php echo esc_attr( (string) ( $c['valid_until'] ?? '' ) ); ?>"
+                            data-valid-until-display="<?php echo esc_attr( $until_pretty ); ?>"
+                            data-is-lifetime="<?php echo ! empty( $c['is_lifetime'] ) ? '1' : '0'; ?>"
+                            data-buy-url="<?php echo esc_url( $c_buy_url ); ?>"
+                        >
+                            <span class="smz-cat-cycle-top">
+                                <strong><?php echo esc_html( $c['short_label'] ); ?></strong>
+                                <?php if ( ! empty( $c['offer_active'] ) ) : ?>
+                                    <span class="smz-cat-offer-pill">Save <?php echo esc_html( rtrim( rtrim( number_format( (float) $c['savings_pct'], 1 ), '0' ), '.' ) ); ?>%</span>
+                                <?php elseif ( ! empty( $c['is_lifetime'] ) ) : ?>
+                                    <span class="smz-cat-life-pill">One-Time</span>
+                                <?php endif; ?>
+                            </span>
+                            <span class="smz-cat-cycle-price-wrap">
+                                <?php if ( ! empty( $c['offer_active'] ) ) : ?>
+                                    <del class="smz-cat-strike">KES <?php echo esc_html( number_format( (float) $c['regular_price_kes'], 0 ) ); ?></del>
+                                <?php endif; ?>
+                                <strong class="smz-cat-cycle-price">KES <?php echo esc_html( number_format( (float) $c['final_price_kes'], 0 ) ); ?></strong>
+                            </span>
+                            <span class="smz-cat-cycle-sub"><?php echo esc_html( $c['period_text'] ); ?></span>
+                        </button>
+                    <?php endforeach; ?>
+                </div>
+
                 <div class="smz-cat-price-row">
                     <div>
-                        <span class="smz-cat-meta-lbl">License Fee</span>
-                        <strong class="smz-cat-price">KES <?php echo esc_html( number_format( $price > 0 ? $price : 25000, 0 ) ); ?></strong>
+                        <span class="smz-cat-meta-lbl" data-smz-active-cycle-label><?php echo esc_html( $active_c['label'] ); ?></span>
+                        <div class="smz-cat-hero-price-line">
+                            <del class="smz-cat-hero-strike <?php echo empty( $active_c['offer_active'] ) ? 'smz-cat-hidden' : ''; ?>" data-smz-hero-strike>
+                                KES <?php echo esc_html( number_format( (float) $active_c['regular_price_kes'], 0 ) ); ?>
+                            </del>
+                            <strong class="smz-cat-price" data-smz-hero-price>
+                                KES <?php echo esc_html( number_format( (float) $active_c['final_price_kes'], 0 ) ); ?>
+                            </strong>
+                        </div>
+                        <div class="smz-cat-offer-banner <?php echo empty( $active_c['offer_active'] ) ? 'smz-cat-hidden' : ''; ?>" data-smz-hero-offer>
+                            <span class="smz-cat-offer-tag" data-smz-hero-offer-label><?php echo esc_html( (string) $active_c['offer_label'] ); ?></span>
+                            <span data-smz-hero-savings>
+                                Save KES <?php echo esc_html( number_format( (float) $active_c['discount_kes'], 0 ) ); ?> (<?php echo esc_html( rtrim( rtrim( number_format( (float) $active_c['savings_pct'], 1 ), '0' ), '.' ) ); ?>%)
+                            </span>
+                            <span class="smz-cat-offer-until" data-smz-hero-countdown data-until="<?php echo esc_attr( (string) ( $active_c['valid_until'] ?? '' ) ); ?>">
+                                <?php if ( ! empty( $active_c['valid_until'] ) ) : ?>
+                                    &middot; Offer valid until <?php echo esc_html( Smeazy_Cat_Pricing::format_display_datetime( $active_c['valid_until'] ) ); ?>
+                                <?php endif; ?>
+                            </span>
+                        </div>
                     </div>
                     <div>
-                        <span class="smz-cat-meta-lbl">Renewal Term</span>
-                        <strong><?php echo $cycle > 0 ? esc_html( $cycle . ' Months (KES ' . number_format( $renewal > 0 ? $renewal : 15000, 0 ) . ')' ) : 'One-time'; ?></strong>
+                        <span class="smz-cat-meta-lbl">Billing Term</span>
+                        <strong data-smz-hero-term><?php echo esc_html( ucfirst( (string) $active_c['period_text'] ) ); ?></strong>
                     </div>
                     <div>
                         <span class="smz-cat-meta-lbl">Offline Ready</span>
@@ -115,7 +199,7 @@ class Smeazy_Cat_Shortcodes {
                     <?php if ( '' !== $demo_url ) : ?>
                         <a class="smz-cat-btn smz-cat-btn-outline" href="<?php echo esc_url( $demo_url ); ?>">Try Live Demo</a>
                     <?php endif; ?>
-                    <a class="smz-cat-btn smz-cat-btn-primary" href="<?php echo esc_url( $buy_url ); ?>">Purchase License &amp; Download</a>
+                    <a class="smz-cat-btn smz-cat-btn-primary" data-smz-hero-buy href="<?php echo esc_url( $buy_url ); ?>">Purchase License &amp; Download</a>
                 </div>
             </div>
 
@@ -177,10 +261,14 @@ class Smeazy_Cat_Shortcodes {
 
         $pid        = $prod->ID;
         $authorized = Smeazy_Cat_Releases::user_can_download_product( $pid );
+        $dl_denied  = isset( $_GET['dl_denied'] ) && '1' === (string) $_GET['dl_denied']; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
         $buy_url    = self::checkout_url_for( $prod->post_name );
+        $dl_page    = class_exists( 'Smeazy_Lic_Vault' )
+            ? add_query_arg( 'product', $prod->post_name, Smeazy_Lic_Vault::get_page_url( 'downloads_page_id', '/downloads/' ) )
+            : home_url( '/downloads/?product=' . rawurlencode( $prod->post_name ) );
         $auth_url   = class_exists( 'Smeazy_Lic_Vault' )
-            ? add_query_arg( 'redirect_to', rawurlencode( home_url( '/' . $prod->post_name . '/downloads/' ) ), Smeazy_Lic_Vault::get_page_url( 'auth_page_id', '/account/' ) )
-            : wp_login_url();
+            ? add_query_arg( 'redirect_to', rawurlencode( $dl_page ), Smeazy_Lic_Vault::get_page_url( 'auth_page_id', '/account/' ) )
+            : wp_login_url( $dl_page );
 
         ob_start();
         ?>
@@ -192,6 +280,12 @@ class Smeazy_Cat_Shortcodes {
                 </div>
                 <a class="smz-cat-btn smz-cat-btn-outline" href="<?php echo esc_url( class_exists( 'Smeazy_Lic_Vault' ) ? Smeazy_Lic_Vault::get_page_url( 'my_purchases_page_id', '/my-purchases/' ) : home_url( '/my-purchases/' ) ); ?>">Back to My Purchases</a>
             </div>
+
+            <?php if ( $dl_denied && ! $authorized ) : ?>
+                <div class="smz-cat-box" style="margin-bottom:18px;border-color:#fca5a5;">
+                    <p style="margin:0;"><strong>Download requires a verified license:</strong> Sign in with the account that owns <strong><?php echo esc_html( $prod->post_title ); ?></strong>, or purchase a license below to unlock official installers.</p>
+                </div>
+            <?php endif; ?>
 
             <?php if ( ! $authorized ) : ?>
                 <div class="smz-cat-gate-card">
@@ -226,7 +320,7 @@ class Smeazy_Cat_Shortcodes {
 
                         <div class="smz-cat-plat-grid">
                             <?php foreach ( (array) $latest['files'] as $f ) :
-                                $dl_url = rest_url( 'smeazy-catalog/v1/download/' . (int) $f['id'] );
+                                $dl_url = Smeazy_Cat_Releases::get_browser_download_url( (int) $f['id'] );
                                 ?>
                                 <div class="smz-cat-plat-card">
                                     <span class="smz-cat-plat-tag"><?php echo esc_html( strtoupper( $f['platform'] ) ); ?></span>
@@ -262,7 +356,7 @@ class Smeazy_Cat_Shortcodes {
                                     <?php endif; ?>
                                     <div class="smz-cat-prev-files">
                                         <?php foreach ( (array) $rel['files'] as $f ) :
-                                            $dl_url = rest_url( 'smeazy-catalog/v1/download/' . (int) $f['id'] );
+                                            $dl_url = Smeazy_Cat_Releases::get_browser_download_url( (int) $f['id'] );
                                             ?>
                                             <div class="smz-cat-prev-file-row">
                                                 <div>
@@ -289,11 +383,12 @@ class Smeazy_Cat_Shortcodes {
 
     public static function render_products_grid( $atts = array() ) {
         self::enqueue();
-        $atts = shortcode_atts( array( 'category' => '', 'limit' => 6 ), $atts );
-        $args = array(
+        $atts  = shortcode_atts( array( 'category' => '', 'limit' => 6 ), $atts );
+        $limit = max( 1, (int) $atts['limit'] );
+        $args  = array(
             'post_type'      => 'smeazy_product',
             'post_status'    => 'publish',
-            'posts_per_page' => max( 1, (int) $atts['limit'] ),
+            'posts_per_page' => max( 24, $limit * 3 ),
         );
         if ( '' !== trim( (string) $atts['category'] ) ) {
             $args['tax_query'] = array(
@@ -305,24 +400,71 @@ class Smeazy_Cat_Shortcodes {
             );
         }
         $posts = get_posts( $args );
-        if ( empty( $posts ) ) {
+
+        // Mandatory Catalogue Query Gate: display ONLY products with >= 1 enabled licensing cycle
+        $visible_items = array();
+        foreach ( $posts as $p ) {
+            $summary = Smeazy_Cat_Pricing::get_public_summary( $p->ID );
+            if ( empty( $summary['visible'] ) ) {
+                continue;
+            }
+            $visible_items[] = array( 'post' => $p, 'summary' => $summary );
+            if ( count( $visible_items ) >= $limit ) {
+                break;
+            }
+        }
+
+        if ( empty( $visible_items ) ) {
             return '<div class="smz-cat-wrap"><p>Solutions catalog coming soon.</p></div>';
         }
 
         ob_start();
         ?>
         <div class="smz-cat-grid">
-            <?php foreach ( $posts as $p ) :
-                $price    = (float) get_post_meta( $p->ID, '_smeazy_price_kes', true );
+            <?php foreach ( $visible_items as $entry ) :
+                $p        = $entry['post'];
+                $summary  = $entry['summary'];
                 $tagline  = (string) get_post_meta( $p->ID, '_smeazy_tagline', true );
                 $demo_url = Smeazy_Cat_Demo_Runner::get_demo_url_for_product( $p->ID );
-                $buy_url  = self::checkout_url_for( $p->post_name );
+                $buy_url  = self::checkout_url_for( $p->post_name, (string) $summary['default_cycle'] );
+                $multi    = (int) $summary['enabled_count'] > 1;
+                $low_p    = (float) $summary['lowest_price_kes'];
+                $low_reg  = (float) $summary['lowest_regular_price_kes'];
                 ?>
                 <article class="smz-cat-card">
-                    <span class="smz-cat-kicker">Digital Solution</span>
+                    <div class="smz-cat-card-top">
+                        <span class="smz-cat-kicker">Digital Solution</span>
+                        <?php if ( ! empty( $summary['has_active_offer'] ) ) : ?>
+                            <span class="smz-cat-promo-badge">
+                                <?php echo esc_html( '' !== $summary['best_offer_label'] ? $summary['best_offer_label'] : 'Limited Offer' ); ?>
+                                <?php if ( (float) $summary['best_savings_pct'] > 0 ) : ?>
+                                    &middot; Up to <?php echo esc_html( rtrim( rtrim( number_format( (float) $summary['best_savings_pct'], 1 ), '0' ), '.' ) ); ?>% off
+                                <?php endif; ?>
+                            </span>
+                        <?php endif; ?>
+                    </div>
                     <h3><a href="<?php echo esc_url( get_permalink( $p->ID ) ); ?>"><?php echo esc_html( $p->post_title ); ?></a></h3>
                     <p class="smz-cat-card-desc"><?php echo esc_html( $tagline ? $tagline : wp_trim_words( $p->post_excerpt ?: $p->post_content, 20 ) ); ?></p>
-                    <div class="smz-cat-card-price">KES <?php echo esc_html( number_format( $price > 0 ? $price : 25000, 0 ) ); ?> <span>/ 12 months &middot; Unlimited Devices</span></div>
+
+                    <div class="smz-cat-cycle-pills">
+                        <?php foreach ( (array) $summary['cycle_short_labels'] as $lbl ) : ?>
+                            <span class="smz-cat-cycle-pill"><?php echo esc_html( (string) $lbl ); ?></span>
+                        <?php endforeach; ?>
+                    </div>
+
+                    <div class="smz-cat-card-price">
+                        <?php if ( $multi ) : ?><span class="smz-cat-from">From </span><?php endif; ?>
+                        <?php if ( $low_reg > $low_p ) : ?>
+                            <del class="smz-cat-card-strike">KES <?php echo esc_html( number_format( $low_reg, 0 ) ); ?></del>
+                        <?php endif; ?>
+                        KES <?php echo esc_html( number_format( $low_p, 0 ) ); ?>
+                        <span>&middot; Unlimited Devices</span>
+                    </div>
+
+                    <?php if ( ! empty( $summary['has_active_offer'] ) && ! empty( $summary['soonest_offer_until'] ) ) : ?>
+                        <div class="smz-cat-card-expiry">Offer ends <?php echo esc_html( Smeazy_Cat_Pricing::format_display_datetime( $summary['soonest_offer_until'] ) ); ?></div>
+                    <?php endif; ?>
+
                     <div class="smz-cat-cta-row">
                         <?php if ( '' !== $demo_url ) : ?>
                             <a class="smz-cat-btn smz-cat-btn-outline smz-cat-btn-sm" href="<?php echo esc_url( $demo_url ); ?>">Try Live Demo</a>

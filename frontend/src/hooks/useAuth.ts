@@ -11,12 +11,14 @@ interface AuthState {
   user: UserPublic | null
   tenant: TenantPublic | null
   onboarding_complete: boolean
-  // True when signed in via Remote Executive Portal (pull-only Supabase JSON mode — no local backend)
+  // True when signed in via Remote Executive Portal in Cloud Snapshot Mode (pull-only Supabase JSON)
   isRemoteExec: boolean
+  // 'none' (local/LAN terminal) | 'snapshot' (read-only Supabase JSON) | 'live' (remote exec live venue connection)
+  remoteMode: 'none' | 'snapshot' | 'live'
   // POS lock state
   posLocked: boolean
 
-  setAuth: (data: { token: string; user: UserPublic; business?: BusinessPublic | null; tenant?: TenantPublic; onboarding_complete?: boolean; isRemoteExec?: boolean }) => void
+  setAuth: (data: { token: string; user: UserPublic; business?: BusinessPublic | null; tenant?: TenantPublic; onboarding_complete?: boolean; isRemoteExec?: boolean; remoteMode?: 'none' | 'snapshot' | 'live' }) => void
   setUser: (u: UserPublic) => void
   logout: () => void
   lockPos: () => void
@@ -41,19 +43,22 @@ interface DeviceState {
  * registration lives in a separate persisted store below.
  */
 export const useAuthStore = create<AuthState>()((set) => ({
-  token: null, user: null, tenant: null, onboarding_complete: false, isRemoteExec: false, posLocked: false,
+  token: null, user: null, tenant: null, onboarding_complete: false, isRemoteExec: false, remoteMode: 'none', posLocked: false,
   setAuth: (data) => {
     // Persist the business into the device store so onboarding is skipped next launch.
     if (data.business) useDeviceStore.getState().setBusiness(data.business)
+    const isSnap = data.isRemoteExec ?? false
+    const mode = data.remoteMode ?? (isSnap ? 'snapshot' : 'none')
     set({
       token: data.token, user: data.user, tenant: data.tenant ?? null,
       onboarding_complete: data.onboarding_complete ?? true,
-      isRemoteExec: data.isRemoteExec ?? false,
+      isRemoteExec: isSnap,
+      remoteMode: mode,
       posLocked: false,
     })
   },
   setUser: (u) => set({ user: u }),
-  logout: () => set({ token: null, user: null, tenant: null, onboarding_complete: false, isRemoteExec: false, posLocked: false }),
+  logout: () => set({ token: null, user: null, tenant: null, onboarding_complete: false, isRemoteExec: false, remoteMode: 'none', posLocked: false }),
   lockPos: () => set({ posLocked: true }),
   unlockPos: () => set({ posLocked: false }),
 }))

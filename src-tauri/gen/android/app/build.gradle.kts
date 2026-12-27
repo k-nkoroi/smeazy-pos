@@ -13,16 +13,47 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val releaseKeystorePath = System.getenv("SMEAZY_ANDROID_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("SMEAZY_ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("SMEAZY_ANDROID_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("SMEAZY_ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank()
+    && !releaseKeystorePassword.isNullOrBlank()
+    && !releaseKeyAlias.isNullOrBlank()
+    && !releaseKeyPassword.isNullOrBlank()
+    && file(releaseKeystorePath).exists()
+
 android {
     compileSdk = 36
     namespace = "ke.co.cotr.smeazypos"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
+        // Enabled in both debug & release so LAN_CLIENT tablets can reach local venue hosts
+        // over private Wi-Fi (http://192.168.x.x:8000); standalone mobile uses zero-port Tauri IPC.
+        manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "ke.co.cotr.smeazypos"
         minSdk = 24
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+    packaging {
+        jniLibs {
+            // Compress .so inside APK and extract cleanly on install (compatible with 4KB & 16KB page-size Android 15/16 devices)
+            useLegacyPackaging = true
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -30,14 +61,20 @@ android {
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false
-            packaging {                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
+            packaging {
+                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
                 jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
                 jniLibs.keepDebugSymbols.add("*/x86/*.so")
                 jniLibs.keepDebugSymbols.add("*/x86_64/*.so")
             }
         }
         getByName("release") {
-            isMinifyEnabled = true
+            manifestPlaceholders["usesCleartextTraffic"] = "true"
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // Keep R8 minification off so Tauri IPC & SmeazyNfcBridge @JavascriptInterface methods are never stripped
+            isMinifyEnabled = false
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))

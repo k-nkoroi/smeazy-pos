@@ -1,11 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Bell, Code2, Copy, ExternalLink, RotateCcw, ShieldCheck, Users, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
+import { useLicenseStore } from '../hooks/useLicenseStore'
 import { useTableAlertsStore } from '../hooks/useTableAlertsStore'
 import { defaultHomeForRoles } from '../lib/permissions'
-import { getDemoStateSync, resetDemoState, setActiveDemoStaffId } from './demoStore'
+import { getDemoStateSync, resetDemoState, saveDemoState, setActiveDemoStaffId } from './demoStore'
 
 const DEMO_ROLES = [
   { id: 'usr_owner',   label: 'Owner / Director (PIN 1111)', role: 'entrepreneur' },
@@ -19,13 +20,23 @@ const DEMO_ROLES = [
 export function DemoRibbon() {
   const navigate = useNavigate()
   const user = useAuthStore((s) => s.user)
+  const remoteMode = useAuthStore((s) => s.remoteMode)
   const setAuth = useAuthStore((s) => s.setAuth)
   const setBusiness = useDeviceStore((s) => s.setBusiness)
   const simulateLocalAlert = useTableAlertsStore((s) => s.simulateLocalAlert)
+  const [demoCycle, setDemoCycle] = useState<'annual' | 'monthly' | 'semiannual' | 'lifetime'>('annual')
 
   const [inspectOpen, setInspectOpen] = useState(false)
   const [jsonPreview, setJsonPreview] = useState('')
   const [resetting, setResetting] = useState(false)
+
+  // Push fixed sidebar, headers, and full-viewport POS screens cleanly below the 34px Live Demo ribbon
+  useEffect(() => {
+    document.documentElement.classList.add('smeazy-demo-ribbon-active')
+    return () => {
+      document.documentElement.classList.remove('smeazy-demo-ribbon-active')
+    }
+  }, [])
 
   function handleRoleChange(staffId: string) {
     try {
@@ -53,6 +64,56 @@ export function DemoRibbon() {
     } catch {
       toast.error('Demo state is still loading')
     }
+  }
+
+  function handleCyclePreview(nextCycle: 'annual' | 'monthly' | 'semiannual' | 'lifetime') {
+    setDemoCycle(nextCycle)
+    try {
+      const state = getDemoStateSync()
+      const isLifetime = nextCycle === 'lifetime'
+      const months = nextCycle === 'monthly' ? 1 : nextCycle === 'semiannual' ? 6 : nextCycle === 'annual' ? 12 : null
+      const renewDate = isLifetime
+        ? null
+        : new Date(Date.now() + (months! * 30) * 86400_000).toISOString()
+      state.license = {
+        ...state.license,
+        cycle_code: nextCycle,
+        renewal_cycle_months: months,
+        is_lifetime: isLifetime,
+        renewal_date: renewDate,
+        grace_deadline_at: isLifetime ? null : state.license.grace_deadline_at,
+        days_until_renewal: isLifetime ? 0 : (months! * 30),
+        status: 'ACTIVE',
+      }
+      saveDemoState(state)
+      useLicenseStore.getState().fetchStatus().catch(() => {})
+      toast.success(`Demo license preview switched to ${isLifetime ? 'Lifetime (Never Expires)' : nextCycle}`)
+    } catch { /* ignore */ }
+  }
+
+  function handleToggleRemotePortalDemo() {
+    try {
+      const state = getDemoStateSync()
+      const cur = state.staff.find((s) => s.id === (user?.id ?? 'usr_owner')) ?? state.staff[0]
+      const nextMode = remoteMode === 'live' ? 'none' : 'live'
+      setAuth({
+        token: `demo-jwt-${cur.id}`,
+        user: {
+          id: cur.id,
+          username: cur.username,
+          email: cur.email,
+          role: cur.role,
+          roles: cur.roles,
+          display_name: cur.display_name,
+        },
+        business: state.business,
+        tenant: state.tenant,
+        onboarding_complete: true,
+        isRemoteExec: false,
+        remoteMode: nextMode,
+      })
+      toast.success(nextMode === 'live' ? 'Previewing Full Executive Remote Portal (Live Mode)' : 'Returned to standard Local POS view')
+    } catch { /* ignore */ }
   }
 
   async function handleSimulateQrCall() {
@@ -107,6 +168,28 @@ export function DemoRibbon() {
 
   return (
     <>
+      <style>{`
+        html.smeazy-demo-ribbon-active {
+          --smeazy-demo-ribbon-h: 34px;
+        }
+        html.smeazy-demo-ribbon-active body {
+          padding-top: var(--smeazy-demo-ribbon-h);
+        }
+        html.smeazy-demo-ribbon-active aside.fixed.top-0 {
+          top: var(--smeazy-demo-ribbon-h) !important;
+          height: calc(100vh - var(--smeazy-demo-ribbon-h)) !important;
+        }
+        html.smeazy-demo-ribbon-active .h-screen:not(aside) {
+          height: calc(100vh - var(--smeazy-demo-ribbon-h)) !important;
+        }
+        html.smeazy-demo-ribbon-active .min-h-screen {
+          min-height: calc(100vh - var(--smeazy-demo-ribbon-h)) !important;
+        }
+        html.smeazy-demo-ribbon-active header.sticky.top-0,
+        html.smeazy-demo-ribbon-active div.sticky.top-0 {
+          top: var(--smeazy-demo-ribbon-h) !important;
+        }
+      `}</style>
       <div
         className="fixed top-0 inset-x-0 z-[9999] h-[34px] px-2.5 sm:px-4 flex items-center justify-between gap-2 text-[11px] text-white border-b border-white/10 select-none"
         style={{ backgroundColor: '#192650' }}
@@ -116,7 +199,7 @@ export function DemoRibbon() {
             <ShieldCheck className="w-3 h-3" /> LIVE DEMO
           </span>
           <span className="font-semibold truncate hidden md:inline">
-            SMEazy POS v4.0.0 · Savannah Breeze Resort (In-Browser Sample Data)
+            SMEazy POS v4.3.0 · Savannah Breeze Resort (In-Browser Sample Data)
           </span>
         </div>
 
@@ -136,6 +219,28 @@ export function DemoRibbon() {
               ))}
             </select>
           </label>
+
+          <select
+            aria-label="Preview license cycle"
+            title="Preview multi-cycle or lifetime license in Settings"
+            className="hidden xl:inline-block bg-white/10 text-white text-[11px] font-medium rounded px-1.5 py-0.5 focus:outline-none cursor-pointer"
+            value={demoCycle}
+            onChange={(e) => handleCyclePreview(e.target.value as any)}
+          >
+            <option value="monthly" className="text-slate-900 bg-white">Cycle: Monthly</option>
+            <option value="semiannual" className="text-slate-900 bg-white">Cycle: 6-Month</option>
+            <option value="annual" className="text-slate-900 bg-white">Cycle: Annual</option>
+            <option value="lifetime" className="text-slate-900 bg-white">Cycle: Lifetime</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={handleToggleRemotePortalDemo}
+            className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 font-semibold transition-colors"
+            title="Toggle Executive Remote Portal preview banner"
+          >
+            {remoteMode === 'live' ? 'Remote: Live' : 'Remote Portal'}
+          </button>
 
           <button
             type="button"

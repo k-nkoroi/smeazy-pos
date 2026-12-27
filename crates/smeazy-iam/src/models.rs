@@ -48,6 +48,9 @@ pub struct ActivatedLicenseInput {
     pub anon_company_id: String,
     pub company_hash: String,
     pub plan_code: String,
+    pub cycle_code: String,
+    pub renewal_cycle_months: Option<i64>,
+    pub is_lifetime: bool,
     pub activation_date: String,
     pub renewal_date: String,
     pub grace_deadline_at: String,
@@ -110,6 +113,13 @@ pub struct StaffMemberPublic {
     pub department: Option<String>,
     pub pos_pin: Option<String>,
     pub is_active: bool, pub hire_date: String,
+    /// Active RFID badge details (if provisioned)
+    pub rfid_tag_id: Option<String>,
+    pub rfid_uid: Option<String>,
+    pub rfid_chip_type: Option<String>,
+    /// Live shift attendance status
+    pub on_shift: bool,
+    pub active_shift_since: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -201,6 +211,7 @@ pub struct ReceiptTemplate {
     pub header_text: Option<String>,
     pub footer_text: Option<String>,
     pub show_logo: i64,
+    pub logo_width_px: i64,
     pub show_vat_note: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -216,6 +227,7 @@ pub struct CreateReceiptTemplateReq {
     pub header_text: Option<String>,
     pub footer_text: Option<String>,
     pub show_logo: Option<bool>,
+    pub logo_width_px: Option<i64>,
     pub show_vat_note: Option<bool>,
     pub is_default: Option<bool>,
 }
@@ -229,6 +241,7 @@ pub struct UpdateReceiptTemplateReq {
     pub header_text: Option<String>,
     pub footer_text: Option<String>,
     pub show_logo: Option<bool>,
+    pub logo_width_px: Option<i64>,
     pub show_vat_note: Option<bool>,
     pub is_default: Option<bool>,
 }

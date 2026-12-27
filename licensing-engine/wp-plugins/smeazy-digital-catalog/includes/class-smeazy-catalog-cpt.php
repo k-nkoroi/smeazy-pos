@@ -14,6 +14,71 @@ class Smeazy_Cat_CPT {
         add_action( 'add_meta_boxes', array( __CLASS__, 'register_meta_boxes' ) );
         add_action( 'save_post_smeazy_product', array( __CLASS__, 'save_product_meta' ), 10, 2 );
         add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_admin_assets' ) );
+        add_action( 'admin_notices', array( __CLASS__, 'render_admin_validation_notices' ) );
+        add_action( 'pre_get_posts', array( __CLASS__, 'filter_public_catalog_queries' ) );
+    }
+
+    /**
+     * Enforce mandatory ">= 1 enabled licensing cycle" visibility gate on public product archives & search.
+     *
+     * @param WP_Query $query
+     */
+    public static function filter_public_catalog_queries( $query ) {
+        if ( is_admin() || ! $query instanceof WP_Query ) {
+            return;
+        }
+        $pt = $query->get( 'post_type' );
+        $is_prod = ( 'smeazy_product' === $pt )
+            || ( is_array( $pt ) && in_array( 'smeazy_product', $pt, true ) )
+            || $query->is_post_type_archive( 'smeazy_product' )
+            || $query->is_tax( 'smeazy_industry' );
+        if ( ! $is_prod ) {
+            return;
+        }
+        $existing = $query->get( 'meta_query' );
+        if ( ! is_array( $existing ) ) {
+            $existing = array();
+        }
+        $existing[] = array(
+            'relation' => 'OR',
+            array(
+                'key'     => '_smeazy_enabled_cycle_count',
+                'value'   => 1,
+                'type'    => 'NUMERIC',
+                'compare' => '>=',
+            ),
+            array(
+                'relation' => 'AND',
+                array(
+                    'key'     => '_smeazy_enabled_cycle_count',
+                    'compare' => 'NOT EXISTS',
+                ),
+                array(
+                    'key'     => '_smeazy_price_kes',
+                    'value'   => '',
+                    'compare' => '!=',
+                ),
+            ),
+        );
+        $query->set( 'meta_query', $existing );
+    }
+
+    public static function render_admin_validation_notices() {
+        $uid = get_current_user_id();
+        if ( $uid <= 0 ) {
+            return;
+        }
+        $key = 'smeazy_prod_val_err_' . $uid;
+        $msgs = get_transient( $key );
+        if ( empty( $msgs ) || ! is_array( $msgs ) ) {
+            return;
+        }
+        delete_transient( $key );
+        echo '<div class="notice notice-error is-dismissible"><p><strong>SMEazy Digital Catalog Validation:</strong></p><ul style="margin:4px 0 8px 18px;list-style:disc;">';
+        foreach ( $msgs as $m ) {
+            echo '<li>' . esc_html( (string) $m ) . '</li>';
+        }
+        echo '</ul></div>';
     }
 
     public static function register_types() {
@@ -95,14 +160,91 @@ class Smeazy_Cat_CPT {
             $v = get_post_meta( $post->ID, $k, true );
             return '' !== $v ? $v : $def;
         };
+        $cycles = Smeazy_Cat_Pricing::get_raw_cycles( $post->ID );
+        $defs   = Smeazy_Cat_Pricing::cycle_definitions();
+        $tz_lbl = function_exists( 'wp_timezone_string' ) ? wp_timezone_string() : 'UTC';
         ?>
         <table class="form-table">
             <tr><th>Tagline</th><td><input name="_smeazy_tagline" type="text" class="large-text" value="<?php echo esc_attr( $g( '_smeazy_tagline' ) ); ?>" placeholder="Offline-first hospitality point-of-sale for bars, kitchens & hotels." /></td></tr>
-            <tr><th>Initial Price (KES)</th><td><input name="_smeazy_price_kes" type="number" step="1" min="0" value="<?php echo esc_attr( $g( '_smeazy_price_kes', '25000' ) ); ?>" class="small-text" /> &nbsp; Optional USD display: <input name="_smeazy_price_usd" type="text" value="<?php echo esc_attr( $g( '_smeazy_price_usd' ) ); ?>" class="small-text" placeholder="195" /></td></tr>
-            <tr><th>Renewal Price (KES)</th><td><input name="_smeazy_renewal_price_kes" type="number" step="1" min="0" value="<?php echo esc_attr( $g( '_smeazy_renewal_price_kes', '15000' ) ); ?>" class="small-text" /></td></tr>
             <tr>
-                <th>Renewal Cycle (Months)</th>
-                <td><input name="_smeazy_renewal_cycle_months" type="number" min="0" max="60" value="<?php echo esc_attr( $g( '_smeazy_renewal_cycle_months', '12' ) ); ?>" class="small-text" /> <span class="description">Use 12 for annual, 6/1 for shorter cycles, 0 for one-time free.</span></td>
+                <th>Licensing Cycles &amp; Pricing<br><span class="description" style="font-weight:400;">Enable at least 1 cycle to publish and show this product in the public catalogue.</span></th>
+                <td>
+                    <div id="smz-cycles-matrix" style="display:flex;flex-direction:column;gap:12px;">
+                        <?php foreach ( $defs as $code => $def ) :
+                            $c          = $cycles[ $code ];
+                            $eval       = Smeazy_Cat_Pricing::evaluate_cycle( $code, $c );
+                            $from_local = Smeazy_Cat_Pricing::utc_iso_to_local_input( $c['valid_from'] );
+                            $to_local   = Smeazy_Cat_Pricing::utc_iso_to_local_input( $c['valid_until'] );
+                            ?>
+                            <div class="smz-cycle-admin-card" data-cycle-code="<?php echo esc_attr( $code ); ?>" style="border:1px solid #cbd5e1;border-radius:8px;padding:12px 14px;background:#f8fafc;">
+                                <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;">
+                                    <label style="font-weight:700;font-size:14px;color:#0f172a;min-width:170px;">
+                                        <input type="checkbox" class="smz-cyc-enabled" name="smz_cycles[<?php echo esc_attr( $code ); ?>][enabled]" value="1" <?php checked( true, ! empty( $c['enabled'] ) ); ?> />
+                                        <?php echo esc_html( $def['label'] ); ?>
+                                        <span style="display:block;font-weight:400;font-size:11px;color:#64748b;margin-left:22px;"><?php echo esc_html( $def['period_text'] ); ?></span>
+                                    </label>
+                                    <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;">
+                                        <label style="font-size:12px;">Regular Price (KES):
+                                            <input type="number" class="smz-cyc-regular small-text" style="width:110px;" step="1" min="0" name="smz_cycles[<?php echo esc_attr( $code ); ?>][regular_price_kes]" value="<?php echo esc_attr( (string) $c['regular_price_kes'] ); ?>" />
+                                        </label>
+                                        <label style="font-size:12px;">Optional USD:
+                                            <input type="text" class="small-text" style="width:78px;" name="smz_cycles[<?php echo esc_attr( $code ); ?>][price_usd]" value="<?php echo esc_attr( (string) $c['price_usd'] ); ?>" placeholder="195" />
+                                        </label>
+                                        <label style="font-size:12px;font-weight:600;color:#1d4ed8;">
+                                            <input type="checkbox" class="smz-cyc-offer-toggle" name="smz_cycles[<?php echo esc_attr( $code ); ?>][offer_enabled]" value="1" <?php checked( true, ! empty( $c['offer_enabled'] ) ); ?> />
+                                            Discount Offer
+                                        </label>
+                                    </div>
+                                </div>
+
+                                <div class="smz-cyc-offer-panel" style="margin-top:12px;padding-top:12px;border-top:1px dashed #cbd5e1;<?php echo empty( $c['offer_enabled'] ) ? 'display:none;' : ''; ?>">
+                                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;align-items:end;">
+                                        <label style="font-size:12px;display:block;">Offer Type:<br>
+                                            <select class="smz-cyc-offer-type" name="smz_cycles[<?php echo esc_attr( $code ); ?>][offer_type]" style="width:100%;">
+                                                <option value="percentage" <?php selected( 'percentage', $c['offer_type'] ); ?>>Percentage (% off)</option>
+                                                <option value="fixed_kes" <?php selected( 'fixed_kes', $c['offer_type'] ); ?>>Fixed Discount (KES off)</option>
+                                                <option value="sale_price" <?php selected( 'sale_price', $c['offer_type'] ); ?>>Direct Sale Price (KES)</option>
+                                            </select>
+                                        </label>
+                                        <label style="font-size:12px;display:block;">Offer Value:<br>
+                                            <input type="number" class="smz-cyc-offer-value" step="0.01" min="0" name="smz_cycles[<?php echo esc_attr( $code ); ?>][offer_value]" value="<?php echo esc_attr( (string) $c['offer_value'] ); ?>" style="width:100%;" />
+                                        </label>
+                                        <label style="font-size:12px;display:block;">Offer Label (badge):<br>
+                                            <input type="text" name="smz_cycles[<?php echo esc_attr( $code ); ?>][offer_label]" value="<?php echo esc_attr( (string) $c['offer_label'] ); ?>" placeholder="Launch Offer" style="width:100%;" />
+                                        </label>
+                                    </div>
+
+                                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px;align-items:end;">
+                                        <label style="font-size:12px;display:block;">Valid From (optional, <?php echo esc_html( $tz_lbl ); ?> — blank = starts immediately):<br>
+                                            <input type="datetime-local" class="smz-cyc-valid-from" name="smz_cycles[<?php echo esc_attr( $code ); ?>][valid_from]" value="<?php echo esc_attr( $from_local ); ?>" style="width:100%;" />
+                                        </label>
+                                        <label style="font-size:12px;display:block;">Valid Until (required, <?php echo esc_html( $tz_lbl ); ?> — stored UTC):<br>
+                                            <input type="datetime-local" class="smz-cyc-valid-until" name="smz_cycles[<?php echo esc_attr( $code ); ?>][valid_until]" value="<?php echo esc_attr( $to_local ); ?>" style="width:100%;" />
+                                        </label>
+                                    </div>
+
+                                    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;">
+                                        <span style="font-size:11px;color:#475569;font-weight:600;">Quick-fill Valid Until:</span>
+                                        <button type="button" class="button button-small smz-quick-days" data-days="7">+7 days</button>
+                                        <button type="button" class="button button-small smz-quick-days" data-days="14">+14 days</button>
+                                        <button type="button" class="button button-small smz-quick-days" data-days="30">+30 days</button>
+                                        <button type="button" class="button button-small smz-quick-days" data-days="90">+90 days</button>
+                                    </div>
+
+                                    <div class="smz-cyc-preview" style="margin-top:10px;padding:8px 12px;border-radius:6px;background:#eef2ff;border:1px solid #c7d2fe;font-size:12px;color:#1e293b;">
+                                        <?php if ( ! empty( $eval['offer_expired'] ) ) : ?>
+                                            <strong style="color:#b45309;">Offer Expired</strong> — Reverted automatically to Regular Price: <strong>KES <?php echo esc_html( number_format( (float) $eval['regular_price_kes'], 0 ) ); ?></strong>
+                                        <?php elseif ( ! empty( $eval['offer_active'] ) ) : ?>
+                                            <strong style="color:#065f46;">Active Offer Preview:</strong> Final Price <strong>KES <?php echo esc_html( number_format( (float) $eval['final_price_kes'], 0 ) ); ?></strong> &middot; Saves KES <?php echo esc_html( number_format( (float) $eval['discount_kes'], 0 ) ); ?> (<?php echo esc_html( (string) $eval['savings_pct'] ); ?>%)
+                                        <?php else : ?>
+                                            Enter offer value &amp; Valid Until date to preview Final Price and savings.
+                                        <?php endif; ?>
+                                    </div>
+                                </div>
+                            </div>
+                        <?php endforeach; ?>
+                    </div>
+                </td>
             </tr>
             <tr><th>License Scope Label</th><td><input name="_smeazy_license_scope" type="text" class="regular-text" value="<?php echo esc_attr( $g( '_smeazy_license_scope', '1 Company · Unlimited Devices' ) ); ?>" /></td></tr>
             <tr><th>Key Prefix &amp; Plan Code</th><td>Prefix: <input name="_smeazy_key_prefix" type="text" value="<?php echo esc_attr( $g( '_smeazy_key_prefix', 'SMZ' ) ); ?>" class="small-text" /> &nbsp; Plan: <input name="_smeazy_plan_code" type="text" value="<?php echo esc_attr( $g( '_smeazy_plan_code', 'SMEAZY_POS_STANDARD' ) ); ?>" class="regular-text" /></td></tr>
@@ -289,10 +431,6 @@ class Smeazy_Cat_CPT {
 
         $text_keys = array(
             '_smeazy_tagline',
-            '_smeazy_price_kes',
-            '_smeazy_price_usd',
-            '_smeazy_renewal_price_kes',
-            '_smeazy_renewal_cycle_months',
             '_smeazy_license_scope',
             '_smeazy_key_prefix',
             '_smeazy_plan_code',
@@ -310,5 +448,106 @@ class Smeazy_Cat_CPT {
             }
         }
         update_post_meta( $post_id, '_smeazy_public_downloads', ! empty( $_POST['_smeazy_public_downloads'] ) ? '1' : '0' );
+
+        // Save structured 4-cycle licensing & time-limited discount matrix
+        $defs          = Smeazy_Cat_Pricing::cycle_definitions();
+        $raw_in        = isset( $_POST['smz_cycles'] ) && is_array( $_POST['smz_cycles'] ) ? wp_unslash( $_POST['smz_cycles'] ) : array(); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+        $clean_cycles  = array();
+        $errors        = array();
+        $enabled_count = 0;
+        $first_enabled = null;
+
+        foreach ( $defs as $code => $def ) {
+            $row        = isset( $raw_in[ $code ] ) && is_array( $raw_in[ $code ] ) ? $raw_in[ $code ] : array();
+            $enabled    = ! empty( $row['enabled'] );
+            $raw_price  = isset( $row['regular_price_kes'] ) ? trim( (string) $row['regular_price_kes'] ) : '';
+            $price_num  = is_numeric( $raw_price ) ? round( (float) $raw_price, 2 ) : -1.0;
+            $price_usd  = sanitize_text_field( (string) ( $row['price_usd'] ?? '' ) );
+            $offer_on   = ! empty( $row['offer_enabled'] );
+            $offer_type = in_array( (string) ( $row['offer_type'] ?? '' ), array( 'percentage', 'fixed_kes', 'sale_price' ), true )
+                ? (string) $row['offer_type']
+                : 'percentage';
+            $offer_val  = isset( $row['offer_value'] ) && is_numeric( $row['offer_value'] ) ? round( (float) $row['offer_value'], 2 ) : 0.0;
+            $offer_lbl  = sanitize_text_field( (string) ( $row['offer_label'] ?? '' ) );
+            $valid_from = Smeazy_Cat_Pricing::parse_local_input_to_utc_iso( (string) ( $row['valid_from'] ?? '' ) );
+            $valid_to   = Smeazy_Cat_Pricing::parse_local_input_to_utc_iso( (string) ( $row['valid_until'] ?? '' ) );
+
+            if ( $enabled ) {
+                if ( '' === $raw_price || $price_num < 0 ) {
+                    $errors[] = sprintf( '%s: Regular Price (KES) must be a valid number >= 0.', $def['label'] );
+                    $enabled  = false;
+                    $price_num = 0.0;
+                }
+            } else {
+                $price_num = max( 0.0, $price_num );
+            }
+
+            if ( $offer_on ) {
+                if ( null === $valid_to ) {
+                    $errors[] = sprintf( '%s: Discount Offer requires a Valid Until date/time. Offer was disabled.', $def['label'] );
+                    $offer_on = false;
+                } elseif ( null !== $valid_from && strcmp( $valid_to, $valid_from ) <= 0 ) {
+                    $errors[] = sprintf( '%s: Discount Offer Valid Until must be later than Valid From. Offer was disabled.', $def['label'] );
+                    $offer_on = false;
+                } elseif ( 'percentage' === $offer_type && ( $offer_val < 0 || $offer_val > 100 ) ) {
+                    $errors[] = sprintf( '%s: Percentage discount must be between 0%% and 100%%. Offer was disabled.', $def['label'] );
+                    $offer_on = false;
+                } elseif ( 'fixed_kes' === $offer_type && ( $offer_val < 0 || $offer_val > $price_num ) ) {
+                    $errors[] = sprintf( '%s: Fixed KES discount cannot be negative or exceed the Regular Price. Offer was disabled.', $def['label'] );
+                    $offer_on = false;
+                } elseif ( 'sale_price' === $offer_type && ( $offer_val < 0 || $offer_val > $price_num ) ) {
+                    $errors[] = sprintf( '%s: Sale Price must be between KES 0 and the Regular Price. Offer was disabled.', $def['label'] );
+                    $offer_on = false;
+                }
+            }
+
+            $clean_cycles[ $code ] = array(
+                'code'              => $code,
+                'enabled'           => $enabled,
+                'regular_price_kes' => max( 0.0, $price_num ),
+                'price_usd'         => $price_usd,
+                'offer_enabled'     => $offer_on,
+                'offer_type'        => $offer_type,
+                'offer_value'       => max( 0.0, $offer_val ),
+                'offer_label'       => $offer_lbl,
+                'valid_from'        => $valid_from,
+                'valid_until'       => $valid_to,
+            );
+
+            if ( $enabled ) {
+                $enabled_count++;
+                if ( null === $first_enabled || 'annual' === $code ) {
+                    $first_enabled = array( 'code' => $code, 'row' => $clean_cycles[ $code ], 'def' => $def );
+                }
+            }
+        }
+
+        update_post_meta( $post_id, '_smeazy_license_cycles', wp_json_encode( $clean_cycles ) );
+        update_post_meta( $post_id, '_smeazy_enabled_cycle_count', $enabled_count );
+
+        // Keep legacy meta keys synced for backward compatibility
+        if ( null !== $first_enabled ) {
+            update_post_meta( $post_id, '_smeazy_price_kes', (string) $first_enabled['row']['regular_price_kes'] );
+            update_post_meta( $post_id, '_smeazy_renewal_price_kes', (string) $first_enabled['row']['regular_price_kes'] );
+            update_post_meta( $post_id, '_smeazy_renewal_cycle_months', (string) $first_enabled['def']['cycle_months'] );
+            if ( '' !== $first_enabled['row']['price_usd'] ) {
+                update_post_meta( $post_id, '_smeazy_price_usd', $first_enabled['row']['price_usd'] );
+            }
+        }
+
+        // Mandatory "At Least 1 Cycle" Publish Gate: revert publish -> draft if 0 cycles enabled
+        if ( 0 === $enabled_count && $post instanceof WP_Post && 'publish' === $post->post_status ) {
+            $errors[] = 'Cannot publish a digital product with zero enabled licensing cycles. Enable at least one cycle (Monthly, 6-Month, Annual, or Lifetime) with a valid price; this product has been saved as a Draft.';
+            remove_action( 'save_post_smeazy_product', array( __CLASS__, 'save_product_meta' ), 10 );
+            wp_update_post( array(
+                'ID'          => $post_id,
+                'post_status' => 'draft',
+            ) );
+            add_action( 'save_post_smeazy_product', array( __CLASS__, 'save_product_meta' ), 10, 2 );
+        }
+
+        if ( ! empty( $errors ) && get_current_user_id() > 0 ) {
+            set_transient( 'smeazy_prod_val_err_' . get_current_user_id(), $errors, 90 );
+        }
     }
 }

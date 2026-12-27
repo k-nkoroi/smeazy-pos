@@ -94,3 +94,15 @@
 .smz-link-btn { background: none; border: none; padding: 0; font-size: 13px; font-weight: 600; color: var(--smz-primary); cursor: pointer; text-decoration: underline; }
 .smz-link-warn { color: #b45309; }
 .smz-inline-feedback { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--smz-bg-alt); border: 1px solid var(--smz-border); font-size: 12px; word-break: break-all; }
+
+/* Multi-cycle selector inside Checkout */
+.smz-cycle-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
+.smz-cycle-opt { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--smz-border); border-radius: 12px; cursor: pointer; background: var(--smz-bg); transition: border-color 0.15s ease, background 0.15s ease; }
+.smz-cycle-opt input { margin-top: 3px; accent-color: var(--smz-primary); }
+.smz-cycle-opt.is-selected { border-color: var(--smz-primary); background: var(--smz-bg-alt); box-shadow: 0 0 0 2px rgba(42, 94, 232, 0.14); }
+.smz-cycle-opt-body { flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.smz-cycle-opt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 13px; color: var(--smz-heading); }
+.smz-cycle-opt-price { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 15px; color: var(--smz-heading); }
+.smz-cycle-opt-price del { font-size: 12px; color: var(--smz-fg); opacity: 0.7; }
+.smz-cycle-opt-body small { font-size: 11px; color: var(--smz-fg); }
+.smz-co-offer-note { display: block; font-size: 11px; font-weight: 600; color: #065f46; margin-top: 2px; }

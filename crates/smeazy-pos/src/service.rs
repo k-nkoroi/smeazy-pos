@@ -74,6 +74,32 @@ impl PosService {
             .bind(business_id).fetch_all(&self.db).await.map_err(ApiError::from)
     }
 
+    /// Authoritatively recompute `pos_orders.total_amount` from `pos_order_items` inside an active
+    /// SQLite transaction so concurrent adds/removes/quantity edits can NEVER cause incremental
+    /// drift (which previously triggered phantom "ghost discounts" when `total_amount < gross_list`).
+    async fn recalculate_order_total_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        order_id: &str,
+    ) -> Result<f64, ApiError> {
+        let sum: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(ROUND(SUM(MAX(0.0, (unit_price * quantity) - MIN(MAX(discount, 0.0), unit_price * quantity))), 2), 0.0)
+             FROM pos_order_items WHERE order_id=?",
+        )
+        .bind(order_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::from)?;
+        let exact_total = round_money(sum.max(0.0));
+        sqlx::query("UPDATE pos_orders SET total_amount=?, discount=MIN(MAX(discount, 0.0), ?) WHERE id=?")
+            .bind(exact_total)
+            .bind(exact_total)
+            .bind(order_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::from)?;
+        Ok(exact_total)
+    }
+
     pub async fn add_item(&self, ctx: &TenantContext, order_id: &str, req: AddItemReq) -> Result<OrderItem, ApiError> {
         // Verify order belongs to this business
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
@@ -88,17 +114,28 @@ impl PosService {
             self.accommodation.validate_space_available_for_order(&bid, iid, order_id).await?;
         }
 
+        if req.quantity <= 0 {
+            return Err(ApiError::bad_request("Item quantity must be at least 1"));
+        }
+        if !req.unit_price.is_finite() || req.unit_price < 0.0 {
+            return Err(ApiError::bad_request("Item unit_price must be a valid non-negative number"));
+        }
+
         let unit_price = round_money(req.unit_price);
         let item_id = Uuid::new_v4().to_string();
+        let line_total = round_money(unit_price * req.quantity as f64);
+
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
         sqlx::query("INSERT INTO pos_order_items (id,order_id,item_id,name,sku,quantity,unit_price,discount,status,notes) VALUES (?,?,?,?,?,?,?,0,'new',?)")
             .bind(&item_id).bind(order_id).bind(&req.item_id).bind(&req.name).bind(&req.sku)
             .bind(req.quantity).bind(unit_price).bind(&req.notes)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
 
-        // Update order total
-        let line_total = round_money(unit_price * req.quantity as f64);
-        sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
-            .bind(line_total).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+        // Authoritatively recompute total_amount from all order items (zero drift!)
+        Self::recalculate_order_total_tx(&mut tx, order_id).await?;
+        let inserted = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
+            .bind(&item_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
 
         // Autonomous check-in: if this item is an Accommodation Room or Conference Hall,
         // mark it Occupied and record/sync its walk-in entry on the Bookings Calendar.
@@ -127,27 +164,35 @@ impl PosService {
             })),
         ).await;
 
-        sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
-            .bind(&item_id).fetch_one(&self.db).await.map_err(ApiError::from)
+        Ok(inserted)
     }
 
     pub async fn remove_item(&self, ctx: &TenantContext, order_id: &str, item_id: &str) -> Result<(), ApiError> {
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
         let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
-            .bind(order_id).bind(&bid).fetch_one(&self.db).await
+            .bind(order_id).bind(&bid).fetch_one(&mut *tx).await
             .map_err(|_| ApiError::not_found("Order not found"))?;
         if order.status != "open" {
             return Err(ApiError::bad_request("Cannot remove items from a closed order"));
         }
         let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=? AND order_id=?")
-            .bind(item_id).bind(order_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
-        let line_total = round_money(item.unit_price * item.quantity as f64 - item.discount);
+            .bind(item_id).bind(order_id).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order item already removed"))?;
+
+        let line_total = round_money((item.unit_price * item.quantity as f64 - item.discount).max(0.0));
         // Detach any referencing KDS ticket item before deleting the POS line (order_item_id FK has no ON DELETE clause)
         sqlx::query("UPDATE kitchen_order_items SET order_item_id=NULL WHERE order_item_id=?")
-            .bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("DELETE FROM pos_order_items WHERE id=?").bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount - ?, 2) WHERE id=?")
-            .bind(line_total).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(item_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        let del = sqlx::query("DELETE FROM pos_order_items WHERE id=? AND order_id=?")
+            .bind(item_id).bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        if del.rows_affected() == 0 {
+            return Ok(());
+        }
+        // Recompute order total authoritatively from remaining items (eliminates double-delete ghost-discount drift!)
+        Self::recalculate_order_total_tx(&mut tx, order_id).await?;
+        tx.commit().await.map_err(ApiError::from)?;
 
         // If the removed item was an Accommodation room or Conference Hall and no other line for it remains on this order, revert it cleanly
         if let Some(ref inv_id) = item.item_id {
@@ -185,32 +230,41 @@ impl PosService {
     /// Directly set a line item's quantity (click-to-edit on the bill), instead of
     /// re-adding the product repeatedly. Setting quantity to 0 or less removes the line.
     pub async fn update_item_quantity(&self, ctx: &TenantContext, order_id: &str, item_id: &str, new_qty: i64) -> Result<Option<OrderItem>, ApiError> {
-        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-        let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=? AND order_id=?")
-            .bind(item_id).bind(order_id).fetch_one(&self.db).await
-            .map_err(|_| ApiError::not_found("Order item not found"))?;
-
-        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
-            .bind(order_id).bind(&bid).fetch_one(&self.db).await
-            .map_err(|_| ApiError::not_found("Order not found"))?;
-        if order.status != "open" {
-            return Err(ApiError::bad_request("Cannot edit items on a closed order"));
-        }
-
         if new_qty <= 0 {
             self.remove_item(ctx, order_id, item_id).await?;
             return Ok(None);
         }
 
+        let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=? AND order_id=?")
+            .bind(item_id).bind(order_id).fetch_one(&mut *tx).await
+            .map_err(|_| ApiError::not_found("Order item not found"))?;
+
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_one(&mut *tx).await
+            .map_err(|_| ApiError::not_found("Order not found"))?;
+        if order.status != "open" {
+            return Err(ApiError::bad_request("Cannot edit items on a closed order"));
+        }
+
         let old_qty = item.quantity;
-        let old_line_total = round_money(item.unit_price * old_qty as f64 - item.discount);
-        let new_line_total = round_money(item.unit_price * new_qty as f64 - item.discount);
+        let old_line_total = round_money((item.unit_price * old_qty as f64 - item.discount).max(0.0));
+        let new_line_gross = round_money(item.unit_price * new_qty as f64);
+        // Clamp any existing item discount so shrinking quantity can NEVER produce negative line totals!
+        let clamped_discount = round_money(item.discount.max(0.0).min(new_line_gross));
+        let new_line_total = round_money((new_line_gross - clamped_discount).max(0.0));
         let delta = round_money(new_line_total - old_line_total);
 
-        sqlx::query("UPDATE pos_order_items SET quantity=? WHERE id=?")
-            .bind(new_qty).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
-            .bind(delta).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+        sqlx::query("UPDATE pos_order_items SET quantity=?, discount=? WHERE id=? AND order_id=?")
+            .bind(new_qty).bind(clamped_discount).bind(item_id).bind(order_id)
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
+        Self::recalculate_order_total_tx(&mut tx, order_id).await?;
+
+        let updated = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
+            .bind(item_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
 
         // Keep linked room / conference hall booking nights & total in sync with updated quantity
         if let Some(ref iid) = item.item_id {
@@ -237,36 +291,39 @@ impl PosService {
             })),
         ).await;
 
-        let updated = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
-            .bind(item_id).fetch_one(&self.db).await.map_err(ApiError::from)?;
         Ok(Some(updated))
     }
 
     /// Set (or clear) a discount on a single order line. The discount is an
     /// absolute KES amount off that line's list total (unit_price × quantity),
-    /// clamped to [0, line total]. The order's running total_amount is kept in
-    /// step by applying the delta, so checkout maths (and every other place that
-    /// reads total_amount) stays correct. Logged so per-item discounts show in
-    /// the audit trail.
+    /// clamped to [0, line total]. The order's running total_amount is recomputed
+    /// authoritatively inside the same SQLite transaction.
     pub async fn set_item_discount(&self, ctx: &TenantContext, order_id: &str, item_id: &str, req: SetItemDiscountReq) -> Result<OrderItem, ApiError> {
+        if !req.discount.is_finite() || req.discount < 0.0 {
+            return Err(ApiError::bad_request("Discount must be a valid non-negative amount"));
+        }
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
         let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
-            .bind(order_id).bind(&bid).fetch_one(&self.db).await
+            .bind(order_id).bind(&bid).fetch_one(&mut *tx).await
             .map_err(|_| ApiError::not_found("Order not found"))?;
         if order.status != "open" { return Err(ApiError::bad_request("Cannot discount items on a closed order")); }
 
         let item = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=? AND order_id=?")
-            .bind(item_id).bind(order_id).fetch_one(&self.db).await
+            .bind(item_id).bind(order_id).fetch_one(&mut *tx).await
             .map_err(|_| ApiError::not_found("Order item not found"))?;
 
         let line_list = round_money(item.unit_price * item.quantity as f64);
         let new_discount = round_money(req.discount.max(0.0).min(line_list));
-        let delta = round_money(new_discount - item.discount); // increase in discount reduces the total
 
-        sqlx::query("UPDATE pos_order_items SET discount=? WHERE id=?")
-            .bind(new_discount).bind(item_id).execute(&self.db).await.map_err(ApiError::from)?;
-        sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount - ?, 2) WHERE id=?")
-            .bind(delta).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+        sqlx::query("UPDATE pos_order_items SET discount=? WHERE id=? AND order_id=?")
+            .bind(new_discount).bind(item_id).bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
+        Self::recalculate_order_total_tx(&mut tx, order_id).await?;
+
+        let updated = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
+            .bind(item_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
 
         smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, "sale.item_discount", "order",
             format!("Discount KES {:.2} on {} × {} ({})", new_discount, item.quantity, item.name,
@@ -275,8 +332,7 @@ impl PosService {
             .entity(order_id, order.table_name.clone().unwrap_or_else(|| order_id.to_string()))
             .meta(&serde_json::json!({ "item_id": item_id, "name": item.name, "discount": new_discount, "line_list": line_list }))).await;
 
-        sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE id=?")
-            .bind(item_id).fetch_one(&self.db).await.map_err(ApiError::from)
+        Ok(updated)
     }
 
     pub async fn update_item_status(&self, ctx: &TenantContext, item_id: &str, req: UpdateItemStatusReq) -> Result<OrderItem, ApiError> {
@@ -302,12 +358,25 @@ impl PosService {
     }
 
     pub async fn apply_discount(&self, ctx: &TenantContext, order_id: &str, req: ApplyDiscountReq) -> Result<PosOrder, ApiError> {
+        if !req.discount.is_finite() || req.discount < 0.0 {
+            return Err(ApiError::bad_request("Order discount must be a valid non-negative amount"));
+        }
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-        let disc = round_money(req.discount.max(0.0));
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+        let order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_one(&mut *tx).await
+            .map_err(|_| ApiError::not_found("Order not found"))?;
+        if order.status != "open" {
+            return Err(ApiError::bad_request("Cannot apply discount to a closed order"));
+        }
+        let items_total = Self::recalculate_order_total_tx(&mut tx, order_id).await?;
+        let disc = round_money(req.discount.max(0.0).min(items_total));
         sqlx::query("UPDATE pos_orders SET discount=? WHERE id=? AND business_id=?")
-            .bind(disc).bind(order_id).bind(&bid).execute(&self.db).await.map_err(ApiError::from)?;
-        let order = self.get_order(order_id).await?;
-        let label = order.table_name.clone().unwrap_or_else(|| "Takeaway".into());
+            .bind(disc).bind(order_id).bind(&bid).execute(&mut *tx).await.map_err(ApiError::from)?;
+        let updated = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=?")
+            .bind(order_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        tx.commit().await.map_err(ApiError::from)?;
+        let label = updated.table_name.clone().unwrap_or_else(|| "Takeaway".into());
         smeazy_common::audit::audit(
             &self.db,
             smeazy_common::audit::AuditEntry::new(
@@ -320,7 +389,7 @@ impl PosService {
             .entity(order_id, &label)
             .meta(&serde_json::json!({ "discount": disc })),
         ).await;
-        Ok(order)
+        Ok(updated)
     }
 
     pub async fn update_waitstaff(&self, ctx: &TenantContext, order_id: &str, req: UpdateWaitstaffReq) -> Result<PosOrder, ApiError> {
@@ -398,41 +467,57 @@ impl PosService {
     }
 
     /// Process checkout with split payments (manual confirmation, no external APIs).
-    /// Computes VAT-inclusive breakdown and supports director subsidised rates.
+    /// Computes VAT-inclusive breakdown, supports director subsidised rates, and atomically
+    /// enqueues an immutable Risiti Direct API outbox snapshot when BYOK fiscal sync is enabled.
     pub async fn checkout(&self, ctx: &TenantContext, order_id: &str, req: CheckoutReq) -> Result<CheckoutResult, ApiError> {
         let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-        let order = self.get_order(order_id).await?;
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        let mut order = sqlx::query_as::<_, PosOrder>("SELECT * FROM pos_orders WHERE id=? AND business_id=?")
+            .bind(order_id).bind(&bid).fetch_optional(&mut *tx).await.map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found("Order not found"))?;
 
         if order.status != "open" {
             return Err(ApiError::bad_request("Order is not open"));
         }
 
+        // Recompute authoritative gross from pos_order_items inside the checkout transaction
+        // so any legacy/stale column value can never manifest as a ghost discount!
+        let gross = Self::recalculate_order_total_tx(&mut tx, order_id).await?;
+        let items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=? ORDER BY added_at ASC")
+            .bind(order_id).fetch_all(&mut *tx).await.map_err(ApiError::from)?;
+
+        let extra_cart_disc = req.discount.unwrap_or(0.0);
+        if !extra_cart_disc.is_finite() || extra_cart_disc < 0.0 {
+            return Err(ApiError::bad_request("Cart discount must be a valid non-negative number"));
+        }
+
         // ── Director subsidised rates ──────────────────────────────────────────
         // directors_promo    → 100% discount (consumed free, still tracked)
         // directors_discount → sold at cost price (purchase price), no margin
-        let gross = round_money(order.total_amount);
         let dtype = req.discount_type.as_deref();
-        let total = round_money(match dtype {
-            Some("directors_promo") => 0.0,
+        let (total, persisted_order_discount) = match dtype {
+            Some("directors_promo") => (0.0, round_money(gross)),
             Some("directors_discount") => {
-                // Sum cost price of all order items with a linked inventory item.
-                let items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=?")
-                    .bind(order_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
                 let mut cost_total = 0.0;
                 for it in &items {
                     if let Some(ref iid) = it.item_id {
                         let cost: Option<f64> = sqlx::query_scalar("SELECT cost_price FROM inventory_items WHERE id=?")
-                            .bind(iid).fetch_optional(&self.db).await.ok().flatten();
+                            .bind(iid).fetch_optional(&mut *tx).await.ok().flatten();
                         cost_total += cost.unwrap_or(0.0) * it.quantity as f64;
                     } else {
-                        // No linked inventory (e.g. bar item without cost) — fall back to sale line.
                         cost_total += it.unit_price * it.quantity as f64;
                     }
                 }
-                cost_total
+                let final_cost = round_money(cost_total.max(0.0).min(gross));
+                (final_cost, round_money((gross - final_cost).max(0.0)))
             }
-            _ => gross - order.discount - req.discount.unwrap_or(0.0),
-        });
+            _ => {
+                let combined_disc = round_money((order.discount.max(0.0) + extra_cart_disc).min(gross));
+                (round_money((gross - combined_disc).max(0.0)), combined_disc)
+            }
+        };
+        order.discount = persisted_order_discount;
 
         let total_paid = round_money(req.payments.iter().map(|p| p.amount).sum::<f64>());
 
@@ -451,16 +536,15 @@ impl PosService {
         let order_status = if is_shortfall { "tab" } else { "paid" };
 
         // ── VAT-inclusive breakdown ────────────────────────────────────────────
-        // Displayed prices already include VAT. Per business config (default 16%),
-        // net = total * (1 - rate), vat = total * rate.
-        let vat_rate: f64 = sqlx::query_scalar::<_, Option<String>>(
+        let vat_rate_pct: f64 = sqlx::query_scalar::<_, Option<String>>(
             "SELECT value FROM business_settings WHERE business_id=? AND key='vat_rate'")
-            .bind(&bid).fetch_optional(&self.db).await.ok().flatten().flatten()
-            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0) / 100.0;
+            .bind(&bid).fetch_optional(&mut *tx).await.ok().flatten().flatten()
+            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0);
+        let vat_rate = vat_rate_pct / 100.0;
         let vat_amount = round_money(total * vat_rate);
         let net_amount = round_money((total - vat_amount).max(0.0));
 
-        // Record each payment
+        // Record each payment atomically in the checkout tx (plus immutable payment_ledger_events)
         let mut payment_records = Vec::new();
         for payment in &req.payments {
             let pid = Uuid::new_v4().to_string();
@@ -468,7 +552,20 @@ impl PosService {
             sqlx::query("INSERT INTO payment_records (id,order_id,method,amount,reference,confirmed_by) VALUES (?,?,?,?,?,?)")
                 .bind(&pid).bind(order_id).bind(&payment.method)
                 .bind(p_amount).bind(&payment.reference).bind(ctx.user_id.to_string())
-                .execute(&self.db).await.map_err(ApiError::from)?;
+                .execute(&mut *tx).await.map_err(ApiError::from)?;
+            smeazy_common::sync_outbox::record_payment_ledger_tx(
+                &mut tx,
+                &bid,
+                order_id,
+                &payment.method,
+                p_amount,
+                payment.reference.as_deref(),
+                "RECORDED",
+                Some(&ctx.user_id.to_string()),
+                format!("pay:{}:{}", order_id, pid),
+            )
+            .await
+            .map_err(ApiError::from)?;
             payment_records.push(PaymentRecord {
                 id: pid, order_id: order_id.to_string(), method: payment.method.clone(),
                 amount: p_amount, reference: payment.reference.clone(),
@@ -476,37 +573,81 @@ impl PosService {
             });
         }
 
-        // Close order with VAT breakdown + discount type. A shortfall order is
-        // served and closed for editing just like a fully paid one, but keeps
-        // status='tab' and records the outstanding balance_due against the
-        // attached customer until it's settled via pay_tab().
-        sqlx::query("UPDATE pos_orders SET status=?, closed_at=CASE WHEN ?='paid' THEN datetime('now') ELSE closed_at END, total_amount=?, net_amount=?, vat_amount=?, discount_type=?, authorized_by=?, balance_due=? WHERE id=?")
-            .bind(order_status).bind(order_status).bind(total).bind(net_amount).bind(vat_amount)
+        // Persist final discount alongside total_amount so pos_orders.discount is ALWAYS truthful!
+        sqlx::query("UPDATE pos_orders SET status=?, closed_at=CASE WHEN ?='paid' THEN datetime('now') ELSE closed_at END, total_amount=?, discount=?, net_amount=?, vat_amount=?, discount_type=?, authorized_by=?, balance_due=? WHERE id=?")
+            .bind(order_status).bind(order_status).bind(total).bind(persisted_order_discount).bind(net_amount).bind(vat_amount)
             .bind(&req.discount_type).bind(&req.authorized_by).bind(balance_due)
-            .bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
 
         sqlx::query("UPDATE pos_order_items SET status='paid', paid_quantity=CASE WHEN ?='paid' THEN quantity ELSE paid_quantity END WHERE order_id=?")
-            .bind(order_status).bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(order_status).bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
         sqlx::query("UPDATE kitchen_orders SET status='completed', completed_at=datetime('now') WHERE order_id=?")
-            .bind(order_id).execute(&self.db).await.map_err(ApiError::from)?;
+            .bind(order_id).execute(&mut *tx).await.map_err(ApiError::from)?;
 
-        // Deduct inventory stock for linked items (sale movement) — goods are
-        // served whether the balance is settled in full or carried as a tab.
-        let items = sqlx::query_as::<_, OrderItem>("SELECT * FROM pos_order_items WHERE order_id=?")
-            .bind(order_id).fetch_all(&self.db).await.map_err(ApiError::from)?;
-        for item in &items {
-            if let Some(ref iid) = item.item_id {
-                let _ = self.inventory.deduct_stock_on_sale(iid, item.quantity as f64, order_id).await;
-            }
-        }
-
-        // Revenue ledger entry (net of VAT is the business revenue; VAT is a liability)
+        // Revenue ledger entry
         let ledger_id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO wallet_ledger (id,business_id,dc,amount,description,source_ref) VALUES (?,?,'credit',?,'POS Sale',?)")
             .bind(&ledger_id).bind(&bid).bind(total).bind(order_id)
-            .execute(&self.db).await.map_err(ApiError::from)?;
+            .execute(&mut *tx).await.map_err(ApiError::from)?;
 
-        // ── Audit trail ────────────────────────────────────────────────────────
+        // Atomic cross-platform Supabase sync_outbox enqueue for order + line items
+        smeazy_common::sync_outbox::enqueue_sync_event_tx(
+            &mut tx,
+            &bid,
+            "sync_orders",
+            order_id,
+            "UPSERT",
+            serde_json::json!({
+                "id": order_id,
+                "company_id": bid,
+                "table_id": order.table_id,
+                "table_name": order.table_name,
+                "customer_id": order.customer_id,
+                "customer_name": order.customer_name,
+                "customer_phone": order.customer_phone,
+                "cashier_id": order.cashier_id,
+                "waitstaff_id": order.waitstaff_id,
+                "waitstaff_name": order.waitstaff_name,
+                "status": order_status,
+                "total_amount": total,
+                "discount": persisted_order_discount,
+                "net_amount": net_amount,
+                "vat_amount": vat_amount,
+                "discount_type": req.discount_type,
+                "balance_due": balance_due,
+                "opened_at": order.opened_at,
+                "closed_at": if order_status == "paid" { Some(chrono::Utc::now().to_rfc3339()) } else { None },
+            }),
+            format!("order:{}:checkout:{}:{}", order_id, order_status, Uuid::new_v4().simple()),
+        )
+        .await
+        .map_err(ApiError::from)?;
+        for it in &items {
+            smeazy_common::sync_outbox::enqueue_sync_event_tx(
+                &mut tx,
+                &bid,
+                "sync_order_items",
+                &it.id,
+                "UPSERT",
+                serde_json::json!({
+                    "id": it.id,
+                    "company_id": bid,
+                    "order_id": order_id,
+                    "item_id": it.item_id,
+                    "sku": it.sku,
+                    "name": it.name,
+                    "quantity": it.quantity,
+                    "unit_price": it.unit_price,
+                    "discount": it.discount,
+                    "status": "paid",
+                }),
+                format!("order_item:{}:paid", it.id),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        }
+
+        // Atomic audit trail
         let action = match dtype {
             Some("directors_promo") => "sale.directors_promo",
             Some("directors_discount") => "sale.directors_discount",
@@ -520,10 +661,21 @@ impl PosService {
                 order.customer_name.clone().unwrap_or_else(|| "customer".into()), total_paid, total, balance_due),
             _ => format!("Checkout KES {:.2} (net {:.2} + VAT {:.2})", total, net_amount, vat_amount),
         };
-        smeazy_common::audit::audit(&self.db, smeazy_common::audit::AuditEntry::new(&bid, action, "order", summary)
+        smeazy_common::audit::audit_tx(&mut tx, smeazy_common::audit::AuditEntry::new(&bid, action, "order", summary)
             .actor(ctx.user_id.to_string())
             .entity(order_id, order.table_name.clone().unwrap_or_else(|| order_id.to_string()))
-            .meta(&serde_json::json!({ "gross": gross, "total": total, "net": net_amount, "vat": vat_amount, "discount_type": dtype, "authorized_by": req.authorized_by, "balance_due": balance_due, "customer_id": order.customer_id, "payments": req.payments.iter().map(|p| serde_json::json!({"method": p.method, "amount": p.amount})).collect::<Vec<_>>() }))).await;
+            .meta(&serde_json::json!({ "gross": gross, "discount": persisted_order_discount, "total": total, "net": net_amount, "vat": vat_amount, "discount_type": dtype, "authorized_by": req.authorized_by, "balance_due": balance_due, "customer_id": order.customer_id, "payments": req.payments.iter().map(|p| serde_json::json!({"method": p.method, "amount": p.amount})).collect::<Vec<_>>() })))
+            .await
+            .map_err(ApiError::from)?;
+
+        tx.commit().await.map_err(ApiError::from)?;
+
+        // Deduct inventory stock for linked items (FEFO sale movement)
+        for item in &items {
+            if let Some(ref iid) = item.item_id {
+                let _ = self.inventory.deduct_stock_on_sale(iid, item.quantity as f64, order_id).await;
+            }
+        }
 
         Ok(CheckoutResult { order_id: order_id.to_string(), total, net_amount, vat_amount, paid: total_paid, change_due, balance_due, status: order_status.to_string(), payments: payment_records })
     }
@@ -597,6 +749,19 @@ impl PosService {
                 sqlx::query("INSERT INTO payment_records (id,order_id,method,amount,reference,confirmed_by) VALUES (?,?,?,?,?,?)")
                     .bind(&pid).bind(order_id).bind(&payment.method).bind(applied).bind(&payment.reference).bind(ctx.user_id.to_string())
                     .execute(&mut *tx).await.map_err(ApiError::from)?;
+                smeazy_common::sync_outbox::record_payment_ledger_tx(
+                    &mut tx,
+                    &bid,
+                    order_id,
+                    &payment.method,
+                    applied,
+                    payment.reference.as_deref(),
+                    "RECORDED",
+                    Some(&ctx.user_id.to_string()),
+                    format!("tabpay:{}:{}", order_id, pid),
+                )
+                .await
+                .map_err(ApiError::from)?;
                 paid_now = round_money(paid_now + applied);
                 remaining_balance = round_money(remaining_balance - applied);
                 payment_records.push(PaymentRecord {
@@ -712,6 +877,23 @@ impl PosService {
             .actor(ctx.user_id.to_string())
             .entity(&customer.id, customer.name.clone())
             .meta(&serde_json::json!({ "phone": customer.phone, "email": customer.email, "notes": customer.notes }))).await;
+        smeazy_common::sync_outbox::enqueue_sync_event(
+            &self.db,
+            &bid,
+            "sync_customers",
+            &customer.id,
+            "UPSERT",
+            serde_json::json!({
+                "id": customer.id,
+                "company_id": bid,
+                "name": customer.name,
+                "phone": customer.phone,
+                "email": customer.email,
+                "notes": customer.notes,
+            }),
+            format!("cust:{}:create", customer.id),
+        )
+        .await;
 
         Ok(customer)
     }
@@ -1971,7 +2153,7 @@ impl PosService {
         .await
         .map_err(ApiError::from)?;
 
-        // 2. Record negative payment entry for cash/M-Pesa/card reconciliation
+        // 2. Record negative payment entry for cash/M-Pesa/card reconciliation + immutable payment ledger
         let neg_payment_id = Uuid::new_v4().to_string();
         let ref_tag = format!("REFUND-{}", &id[..8].to_uppercase());
         sqlx::query(
@@ -1985,6 +2167,19 @@ impl PosService {
         .bind(&ref_tag)
         .bind(ctx.user_id.to_string())
         .execute(&mut *tx)
+        .await
+        .map_err(ApiError::from)?;
+        smeazy_common::sync_outbox::record_payment_ledger_tx(
+            &mut tx,
+            &bid,
+            &rr.order_id,
+            &rr.refund_method,
+            -refund_amount,
+            Some(&ref_tag),
+            "REFUNDED",
+            Some(&ctx.user_id.to_string()),
+            format!("refund:{}:{}", id, neg_payment_id),
+        )
         .await
         .map_err(ApiError::from)?;
 
@@ -2617,5 +2812,110 @@ mod tests {
 
         svc.remove_item(&waitstaff, &order.id, &item.id).await.unwrap();
         assert_eq!(fx.audit_count("order.remove_item").await, 1);
+    }
+
+    #[tokio::test]
+    async fn ghost_discount_regression_suite() {
+        let fx = TestFixture::new().await;
+        let svc = make_pos_service(&fx);
+        let cashier = fx.cashier_ctx();
+        let bid = fx.business_id.to_string();
+
+        // Seed a real inventory product at KES 500
+        let prod = svc.inventory.create_item(&bid, smeazy_inventory::models::CreateItemReq {
+            category_id: None,
+            sku: Some("GD-001".into()),
+            name: "Tusker Cider".into(),
+            description: None,
+            unit_of_measure: Some("bottle".into()),
+            cost_price: Some(250.0),
+            purchase_cost: None,
+            units_per_cost: None,
+            sale_price: Some(500.0),
+            quantity: Some(20.0),
+            reorder_level: Some(2.0),
+            image_url: None,
+            tags: None,
+            track_inventory: Some(true),
+            item_type: Some("product".into()),
+            production_type: None,
+        }).await.unwrap();
+
+        // 1. Fresh order creation MUST have discount === 0 and exact total_amount === sum(items)
+        let o1 = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("T10".into()), guest_count: Some(2),
+            waitstaff_id: None, waitstaff_name: None, customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        assert_eq!(o1.discount, 0.0);
+        assert_eq!(o1.total_amount, 0.0);
+
+        let i1 = svc.add_item(&cashier, &o1.id, AddItemReq {
+            item_id: Some(prod.id.clone()), name: prod.name.clone(), sku: Some(prod.sku.clone()),
+            quantity: 2, unit_price: 500.0, notes: None,
+        }).await.unwrap();
+        let i2 = svc.add_item(&cashier, &o1.id, AddItemReq {
+            item_id: None, name: "Fries".into(), sku: None, quantity: 1, unit_price: 350.0, notes: None,
+        }).await.unwrap();
+        assert_eq!(i1.discount, 0.0);
+        assert_eq!(i2.discount, 0.0);
+
+        let loaded = svc.get_order_with_items(&o1.id).await.unwrap();
+        assert!((loaded.order.total_amount - 1350.0).abs() < 0.001);
+        assert_eq!(loaded.order.discount, 0.0);
+
+        // 2. Duplicate/double-click remove_item MUST NOT double-subtract total_amount (no ghost discount drift!)
+        svc.remove_item(&cashier, &o1.id, &i2.id).await.unwrap();
+        let second_rm = svc.remove_item(&cashier, &o1.id, &i2.id).await;
+        assert!(second_rm.is_err());
+        let after_rm = svc.get_order_with_items(&o1.id).await.unwrap();
+        assert!((after_rm.order.total_amount - 1000.0).abs() < 0.001);
+        assert_eq!(after_rm.order.discount, 0.0);
+
+        // 3. Inline catalog price change AFTER order creation must NOT alter snapshotted line or invent a discount
+        svc.inventory.update_price(&cashier, &prod.id, smeazy_inventory::models::UpdatePriceReq {
+            sale_price: Some(650.0),
+            cost_price: None,
+        }).await.unwrap();
+        let after_price_edit = svc.get_order_with_items(&o1.id).await.unwrap();
+        assert!((after_price_edit.items[0].unit_price - 500.0).abs() < 0.001);
+        assert!((after_price_edit.order.total_amount - 1000.0).abs() < 0.001);
+        assert_eq!(after_price_edit.order.discount, 0.0);
+
+        // 4. Shrinking item quantity clamps any existing item discount cleanly so line_total never goes negative
+        svc.set_item_discount(&cashier, &o1.id, &i1.id, SetItemDiscountReq { discount: 700.0 }).await.unwrap();
+        let shrunk = svc.update_item_quantity(&cashier, &o1.id, &i1.id, 1).await.unwrap().unwrap();
+        assert!((shrunk.discount - 500.0).abs() < 0.001);
+        let after_shrink = svc.get_order(&o1.id).await.unwrap();
+        assert!((after_shrink.total_amount - 0.0).abs() < 0.001);
+
+        // Clear item discount & restore qty 2 -> total = 1000, discount = 0
+        svc.set_item_discount(&cashier, &o1.id, &i1.id, SetItemDiscountReq { discount: 0.0 }).await.unwrap();
+        svc.update_item_quantity(&cashier, &o1.id, &i1.id, 2).await.unwrap();
+
+        // 5. Checkout with no cart discount keeps discount == 0 and total == 1000
+        let chk = svc.checkout(&cashier, &o1.id, CheckoutReq {
+            payments: vec![ConfirmPaymentReq { method: "cash".into(), amount: 1000.0, reference: None }],
+            discount: None, discount_type: None, authorized_by: None, allow_partial: None,
+        }).await.unwrap();
+        assert!((chk.total - 1000.0).abs() < 0.001);
+        let closed = svc.get_order(&o1.id).await.unwrap();
+        assert_eq!(closed.discount, 0.0);
+        assert!((closed.total_amount - 1000.0).abs() < 0.001);
+
+        // 6. Checkout with explicit cart discount persists it into pos_orders.discount truthfully
+        let o2 = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("T11".into()), guest_count: Some(1),
+            waitstaff_id: None, waitstaff_name: None, customer_name: None, customer_phone: None, notes: None,
+        }).await.unwrap();
+        svc.add_item(&cashier, &o2.id, AddItemReq {
+            item_id: None, name: "Steak".into(), sku: None, quantity: 1, unit_price: 1500.0, notes: None,
+        }).await.unwrap();
+        let chk2 = svc.checkout(&cashier, &o2.id, CheckoutReq {
+            payments: vec![ConfirmPaymentReq { method: "cash".into(), amount: 1300.0, reference: None }],
+            discount: Some(200.0), discount_type: None, authorized_by: None, allow_partial: None,
+        }).await.unwrap();
+        assert!((chk2.total - 1300.0).abs() < 0.001);
+        let closed2 = svc.get_order(&o2.id).await.unwrap();
+        assert!((closed2.discount - 200.0).abs() < 0.001);
     }
 }

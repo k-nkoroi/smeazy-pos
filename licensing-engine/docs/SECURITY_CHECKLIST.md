@@ -27,7 +27,9 @@
 ## 4. API Abuse, Clickwrap Integrity & Privacy Minimization
 - [ ] `POST /wp-json/smeazy-licensing/v1/licenses/activate` and `/status` enforce database-backed per-IP rate limiting.
 - [ ] `POST /checkout/accept` verifies `accepted === true`, `agreement_version`, and constant-time `hash_equals(content_sha256)` server-side before creating an order.
-- [ ] Payment webhooks require server-side verification (`GetTransactionStatus` `status_code === 1` for PesaPal; constant-time secret query token for Daraja M-Pesa) before minting/extending licenses.
+- [ ] Payment webhooks require server-side verification (Paystack `X-Paystack-Signature` HMAC-SHA512 + `GET /transaction/verify/{ref}` with Sandbox/Live key separation; PesaPal `GetTransactionStatus` `status_code === 1`; constant-time secret query token for Daraja M-Pesa) before minting/extending licenses.
+- [ ] `POST /checkout/accept` always recomputes selected cycle pricing and UTC-bounded discount offers strictly server-side, rejecting client-tampered prices and products with 0 enabled cycles.
+- [ ] POS **Zero-Secrets Cloud Sync** (`crates/smeazy-api/src/sync.rs` & `remoteExecStore.ts`): `company_fiscal_config`, `fiscal_webhook_events`, Argon2 password hashes, POS PINs, raw license keys, Risiti API keys/webhook secrets, and Daraja/M-Pesa passkeys are never pushed to Supabase snapshots or written to `remote_exec_data.json`.
 - [ ] POS sends **zero PII** (only one-way SHA-256 `company_hash`) to `smeazy.structellect.co.ke`.
 - [ ] POS enforces offline monotonic clock-rollback detection (`max(last_seen_utc, latest_order, latest_audit)` with 2-hour NTP jitter tolerance) and Axum `HTTP 402 Payment Required` lockout after the 48-hour grace period.
 

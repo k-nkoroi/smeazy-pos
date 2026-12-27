@@ -6,7 +6,7 @@ Complete step-by-step runbook to deploy **`https://smeazy.structellect.co.ke`** 
 
 ## 1. Build Upload-Ready Packages Locally
 
-Build the exact zero-network SMEazy POS v4.0.0 Live Demo and run the POSIX forward-slash packager from the repository root:
+Build the exact zero-network SMEazy POS v4.1.0 Live Demo and run the POSIX forward-slash packager from the repository root:
 
 ```powershell
 cd frontend
@@ -16,8 +16,8 @@ node licensing-engine/scripts/build-zips.mjs
 ```
 
 This creates five Linux-safe artifacts inside `licensing-engine/dist/`:
-1. `smeazy-licensing-engine.zip` — WordPress Plugin 1 (v1.1.0, Licensing + License-Gated Updater)
-2. `smeazy-digital-catalog.zip` — WordPress Plugin 2 (v1.1.0, Catalog + Off-Site Demo Redirect + Releases)
+1. `smeazy-licensing-engine.zip` — WordPress Plugin 1 (v1.2.1, Multi-Cycle & Lifetime Licensing, Paystack Sandbox/Live + PesaPal + Daraja M-Pesa + Manual, License-Gated Updater)
+2. `smeazy-digital-catalog.zip` — WordPress Plugin 2 (v1.2.0, Multi-Cycle Pricing Matrix & Auto-Expiring Discount Offers, Off-Site Demo Redirect, Protected Releases)
 3. `saaslauncher-structellect-child.zip` — Zero-Custom-CSS SaasLauncher Child Theme
 4. `structellect-saaslauncher-import.xml` — Ready-to-import WXR 1.2 WordPress Pages, Product & Navigation
 5. `smeazy-pos-live-demo.zip` — Optional on-site static Demo ZIP fallback (for Cloudflare Pages, deploy `frontend/dist-demo/` directly)
@@ -67,7 +67,7 @@ This creates five Linux-safe artifacts inside `licensing-engine/dist/`:
 
 ---
 
-## 5. Host Live Demo on Cloudflare Pages (Recommended) & Upload v4.0.0 Installers
+## 5. Host Live Demo on Cloudflare Pages (Recommended) & Upload v4.1.0 Installers
 
 ### Option A — Fast Off-Site Live Demo on Free-Tier Cloudflare Pages (Recommended)
 Hosting the React demo bundle on Cloudflare's global CDN eliminates shared-hosting load delays and keeps HostAfrica PHP resources free for licensing and checkout:
@@ -85,9 +85,11 @@ Hosting the React demo bundle on Cloudflare's global CDN eliminates shared-hosti
 If you prefer self-hosting inside WordPress, expand **Option 2: On-Site Static Demo ZIP** in **SMEazy Products → SMEazy POS → Edit** and upload `licensing-engine/dist/smeazy-pos-live-demo.zip`.
 
 ### Multi-Platform Version Release Manager & License-Gated Desktop Auto-Updater
-1. In **SMEazy Products → SMEazy POS → Multi-Platform Version Release Manager**:
-   - Create release `v4.0.0` (Channel: `Stable`, checked `Mark as Latest`).
-   - Upload your Windows NSIS installer (`SMEazy POS_4.0.0_x64-setup.exe`), its matching Tauri minisign signature file (`.sig`), and Android `.apk` via the **2 MB Chunked Uploader** — SHA-256 checksums are computed automatically and binaries are stored inside `.htaccess`-denied `wp-content/uploads/smeazy-releases/`.
+1. In **SMEazy Products → SMEazy POS → Licensing Cycles & Pricing**:
+   - Enable at least one licensing cycle (`Monthly`, `6-Month`, `Annual`, and/or `Lifetime`), set regular prices, and optionally enable time-limited discount offers (UTC auto-expiring).
+2. In **SMEazy Products → SMEazy POS → Multi-Platform Version Release Manager**:
+   - Create release `v4.1.0` (Channel: `Stable`, checked `Mark as Latest`).
+   - Upload your Windows NSIS installer (`SMEazy POS_4.1.0_x64-setup.exe`), its matching Tauri minisign signature file (`.sig`), and Android `.apk` via the **2 MB Chunked Uploader** — SHA-256 checksums are computed automatically and binaries are stored inside `.htaccess`-denied `wp-content/uploads/smeazy-releases/`.
    - Licensed desktop POS installations check `POST /wp-json/smeazy-licensing/v1/updates/check` automatically in **Settings → Software Update**.
 
 ---
@@ -95,6 +97,7 @@ If you prefer self-hosting inside WordPress, expand **Option 2: On-Site Static D
 ## 6. Configure Payment Gateways & cPanel Real Cron
 
 1. **SMEazy Licensing → Settings → Payment Gateways**:
+   - Configure **Paystack (Sandbox Test & Live)** — enable Paystack, choose `Test (Sandbox)` or `Live`, enter separate Test (`pk_test_` / `sk_test_`) and Live (`pk_live_` / `sk_live_`) keys (encrypted via AES-256-GCM or managed via `SMEAZY_PAYSTACK_*` constants in `wp-config.php`), and set the Paystack Dashboard Webhook URL to `https://smeazy.structellect.co.ke/wp-json/smeazy-licensing/v1/webhooks/paystack`.
    - Configure **PesaPal API 3.0** (Consumer Key/Secret + IPN ID pointing to `https://smeazy.structellect.co.ke/wp-json/smeazy-licensing/v1/webhooks/pesapal`), **Safaricom Daraja M-Pesa** (copy the auto-secured Callback URL), and/or **Manual M-Pesa Paybill / Bank Transfer**.
 2. In HostAfrica **cPanel → Cron Jobs**, add one reliable 5-minute system cron so WP-Cron runs reliably for Cloudflare outbox flushing, nightly snapshots, and 30/7/1-day renewal reminders:
    ```bash

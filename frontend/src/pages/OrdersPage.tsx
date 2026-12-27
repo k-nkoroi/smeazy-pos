@@ -201,6 +201,7 @@ export default function OrdersPage() {
       const updated: OrderFullDetail = res.data.data
       setSelectedOrder(updated)
       setReceiptData({
+        order_id: updated.id,
         order_number: updated.order_number,
         opened_at: updated.opened_at,
         closed_at: updated.closed_at,

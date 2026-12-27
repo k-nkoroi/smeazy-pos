@@ -53,11 +53,12 @@ pub async fn audit(db: &SqlitePool, entry: AuditEntry) {
         (name, role)
     } else { (Some("System".to_string()), Some("system".to_string())) };
 
+    let audit_id = Uuid::new_v4().to_string();
     let res = sqlx::query(
         "INSERT INTO audit_logs
          (id,business_id,actor_id,actor_name,actor_role,action,entity_type,entity_id,entity_label,summary,metadata)
          VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(Uuid::new_v4().to_string())
+        .bind(&audit_id)
         .bind(&entry.business_id)
         .bind(&entry.actor_id)
         .bind(&actor_name)
@@ -71,6 +72,30 @@ pub async fn audit(db: &SqlitePool, entry: AuditEntry) {
         .execute(db).await;
     if let Err(e) = res {
         tracing::warn!(error = ?e, "audit log write failed");
+    } else {
+        crate::sync_outbox::enqueue_sync_event(
+            db,
+            &entry.business_id,
+            "sync_audit_logs",
+            &audit_id,
+            "LEDGER_APPEND",
+            serde_json::json!({
+                "id": audit_id,
+                "company_id": entry.business_id,
+                "actor_id": entry.actor_id,
+                "actor_name": actor_name,
+                "actor_role": actor_role,
+                "action": entry.action,
+                "entity_type": entry.entity_type,
+                "entity_id": entry.entity_id,
+                "entity_label": entry.entity_label,
+                "summary": entry.summary,
+                "metadata": entry.metadata,
+                "created_at": chrono::Utc::now().to_rfc3339(),
+            }),
+            format!("audit:{}", audit_id),
+        )
+        .await;
     }
 }
 
@@ -90,11 +115,12 @@ pub async fn audit_tx(tx: &mut Transaction<'_, Sqlite>, entry: AuditEntry) -> Re
         (name, role)
     } else { (Some("System".to_string()), Some("system".to_string())) };
 
+    let audit_id = Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO audit_logs
          (id,business_id,actor_id,actor_name,actor_role,action,entity_type,entity_id,entity_label,summary,metadata)
          VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(Uuid::new_v4().to_string())
+        .bind(&audit_id)
         .bind(&entry.business_id)
         .bind(&entry.actor_id)
         .bind(&actor_name)
@@ -106,5 +132,28 @@ pub async fn audit_tx(tx: &mut Transaction<'_, Sqlite>, entry: AuditEntry) -> Re
         .bind(&entry.summary)
         .bind(&entry.metadata)
         .execute(&mut **tx).await?;
+    let _ = crate::sync_outbox::enqueue_sync_event_tx(
+        tx,
+        &entry.business_id,
+        "sync_audit_logs",
+        &audit_id,
+        "LEDGER_APPEND",
+        serde_json::json!({
+            "id": audit_id,
+            "company_id": entry.business_id,
+            "actor_id": entry.actor_id,
+            "actor_name": actor_name,
+            "actor_role": actor_role,
+            "action": entry.action,
+            "entity_type": entry.entity_type,
+            "entity_id": entry.entity_id,
+            "entity_label": entry.entity_label,
+            "summary": entry.summary,
+            "metadata": entry.metadata,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+        }),
+        format!("audit:{}", audit_id),
+    )
+    .await?;
     Ok(())
 }

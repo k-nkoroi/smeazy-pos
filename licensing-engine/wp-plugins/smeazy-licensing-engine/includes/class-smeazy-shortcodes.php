@@ -13,11 +13,82 @@ class Smeazy_Lic_Shortcodes {
     public static function init() {
         add_action( 'wp_enqueue_scripts', array( __CLASS__, 'register_assets' ) );
         add_action( 'init', array( __CLASS__, 'handle_auth_form_post' ) );
+        add_action( 'template_redirect', array( __CLASS__, 'maybe_disable_page_cache' ), 1 );
+        add_action( 'wp_ajax_smeazy_lic_fresh_nonce', array( __CLASS__, 'ajax_fresh_nonce' ) );
+        add_action( 'wp_ajax_smeazy_lic_checkout_accept', array( __CLASS__, 'ajax_checkout_accept' ) );
 
         add_shortcode( 'smeazy_account_auth', array( __CLASS__, 'render_account_auth' ) );
         add_shortcode( 'smeazy_checkout', array( __CLASS__, 'render_checkout' ) );
         add_shortcode( 'smeazy_my_purchases', array( __CLASS__, 'render_my_purchases' ) );
         add_shortcode( 'smeazy_my_licenses', array( __CLASS__, 'render_my_purchases' ) );
+    }
+
+    /**
+     * Prevent LiteSpeed / HostAfrica / page caching on dynamic checkout, purchases,
+     * account, and download pages so WordPress nonces never become stale.
+     */
+    public static function maybe_disable_page_cache() {
+        global $post;
+        if ( ! $post instanceof WP_Post ) {
+            return;
+        }
+        $content = (string) $post->post_content;
+        $dynamic_shortcodes = array(
+            'smeazy_checkout',
+            'smeazy_my_purchases',
+            'smeazy_my_licenses',
+            'smeazy_account_auth',
+            'smeazy_downloads',
+        );
+        foreach ( $dynamic_shortcodes as $sc ) {
+            if ( has_shortcode( $content, $sc ) ) {
+                if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+                    define( 'DONOTCACHEPAGE', true );
+                }
+                if ( ! defined( 'LSCACHE_NO_CACHE' ) ) {
+                    define( 'LSCACHE_NO_CACHE', true );
+                }
+                nocache_headers();
+                break;
+            }
+        }
+    }
+
+    /**
+     * Return a fresh `wp_rest` nonce for the live logged-in WordPress session
+     * (automatically recovers if a browser tab or page cache held a stale nonce).
+     */
+    public static function ajax_fresh_nonce() {
+        nocache_headers();
+        if ( ! is_user_logged_in() ) {
+            wp_send_json_error( array( 'message' => 'Please sign in again to continue.' ), 401 );
+        }
+        wp_send_json_success( array(
+            'nonce' => wp_create_nonce( 'wp_rest' ),
+        ) );
+    }
+
+    /**
+     * Native `admin-ajax.php` checkout fallback if a proxy/WAF blocks cookie-authenticated
+     * `/wp-json/` POST calls with "Cookie check failed".
+     */
+    public static function ajax_checkout_accept() {
+        nocache_headers();
+        if ( ! is_user_logged_in() ) {
+            wp_send_json_error( array( 'message' => 'Please sign in to complete checkout.' ), 401 );
+        }
+        $raw    = file_get_contents( 'php://input' );
+        $params = json_decode( (string) $raw, true );
+        if ( ! is_array( $params ) ) {
+            $params = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+        }
+        $res = Smeazy_Lic_Licenses::accept_checkout_and_create_order( get_current_user_id(), $params );
+        if ( is_wp_error( $res ) ) {
+            $data   = $res->get_error_data();
+            $status = is_array( $data ) && ! empty( $data['status'] ) ? (int) $data['status'] : 400;
+            wp_send_json_error( array( 'message' => $res->get_error_message(), 'code' => $res->get_error_code() ), $status );
+        }
+        wp_send_json_success( $res, 201 );
     }
 
     public static function register_assets() {
@@ -30,6 +101,7 @@ class Smeazy_Lic_Shortcodes {
         wp_enqueue_script( 'smeazy-licensing' );
         wp_localize_script( 'smeazy-licensing', 'SMEAZY_LIC_CFG', array(
             'restBase'       => esc_url_raw( rest_url( 'smeazy-licensing/v1' ) ),
+            'ajaxUrl'        => esc_url_raw( admin_url( 'admin-ajax.php' ) ),
             'nonce'          => wp_create_nonce( 'wp_rest' ),
             'myPurchasesUrl' => esc_url_raw( Smeazy_Lic_Vault::get_page_url( 'my_purchases_page_id', '/my-purchases/' ) ),
             'supportEmail'   => (string) Smeazy_Lic_Vault::get( 'support_email', 'support@structellect.co.ke' ),
@@ -205,9 +277,19 @@ class Smeazy_Lic_Shortcodes {
         }
 
         $prod      = Smeazy_Lic_Licenses::get_product_meta( 0, $slug );
+        $pricing   = Smeazy_Lic_Licenses::get_product_pricing( (int) $prod['id'], (string) $prod['slug'] );
+        if ( empty( $pricing['visible'] ) || empty( $pricing['cycles'] ) ) {
+            return '<div class="smz-shell smz-card smz-narrow"><span class="smz-kicker">Unavailable</span><h2 class="smz-title">' . esc_html( $prod['name'] ) . '</h2><p class="smz-muted">This product currently has no active licensing cycles available for checkout. Contact <a href="mailto:' . esc_attr( Smeazy_Lic_Vault::get( 'support_email' ) ) . '">' . esc_html( Smeazy_Lic_Vault::get( 'support_email' ) ) . '</a> for assistance.</p></div>';
+        }
+
+        $cycles    = $pricing['cycles'];
+        $req_cycle = sanitize_key( (string) ( $_GET['cycle'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        $active_k  = ( '' !== $req_cycle && isset( $cycles[ $req_cycle ] ) ) ? $req_cycle : (string) $pricing['default_cycle'];
+        $active_c  = $cycles[ $active_k ];
+
         $agreement = Smeazy_Lic_Licenses::get_current_agreement();
         $gateways  = Smeazy_Lic_Gateways::available_gateways();
-        $price     = 'RENEWAL' === $order_type ? (float) $prod['renewal_price_kes'] : (float) $prod['price_kes'];
+        $price     = (float) $active_c['final_price_kes'];
 
         ob_start();
         ?>
@@ -215,6 +297,7 @@ class Smeazy_Lic_Shortcodes {
              data-smz-checkout
              data-product-id="<?php echo (int) $prod['id']; ?>"
              data-product-slug="<?php echo esc_attr( $prod['slug'] ); ?>"
+             data-cycle-code="<?php echo esc_attr( $active_k ); ?>"
              data-order-type="<?php echo esc_attr( $order_type ); ?>"
              data-target-license="<?php echo esc_attr( $target_lic ); ?>"
              data-agreement-version="<?php echo esc_attr( $agreement['version_code'] ); ?>"
@@ -222,16 +305,65 @@ class Smeazy_Lic_Shortcodes {
              data-existing-order="<?php echo esc_attr( $existing_order ); ?>">
 
             <div class="smz-card">
-                <span class="smz-kicker"><?php echo 'RENEWAL' === $order_type ? '12-Month License Renewal' : 'Software License Checkout'; ?></span>
+                <span class="smz-kicker"><?php echo 'RENEWAL' === $order_type ? 'License Renewal Checkout' : 'Software License Checkout'; ?></span>
                 <h2 class="smz-title"><?php echo esc_html( $prod['name'] ); ?></h2>
+
+                <div class="smz-section" style="margin-top:14px;">
+                    <h3>1. Select Licensing Cycle</h3>
+                    <div class="smz-cycle-grid" role="radiogroup" aria-label="Licensing Cycle">
+                        <?php foreach ( $cycles as $c_code => $c ) :
+                            $is_sel = ( $c_code === $active_k );
+                            ?>
+                            <label class="smz-cycle-opt <?php echo $is_sel ? 'is-selected' : ''; ?>">
+                                <input
+                                    type="radio"
+                                    name="smz_cycle"
+                                    value="<?php echo esc_attr( $c_code ); ?>"
+                                    <?php checked( $is_sel ); ?>
+                                    data-label="<?php echo esc_attr( $c['label'] ); ?>"
+                                    data-period="<?php echo esc_attr( ucfirst( (string) $c['period_text'] ) ); ?>"
+                                    data-regular="<?php echo esc_attr( (string) $c['regular_price_kes'] ); ?>"
+                                    data-final="<?php echo esc_attr( (string) $c['final_price_kes'] ); ?>"
+                                    data-discount="<?php echo esc_attr( (string) $c['discount_kes'] ); ?>"
+                                    data-offer-active="<?php echo ! empty( $c['offer_active'] ) ? '1' : '0'; ?>"
+                                    data-offer-label="<?php echo esc_attr( (string) $c['offer_label'] ); ?>"
+                                />
+                                <div class="smz-cycle-opt-body">
+                                    <div class="smz-cycle-opt-head">
+                                        <strong><?php echo esc_html( $c['short_label'] ); ?></strong>
+                                        <?php if ( ! empty( $c['offer_active'] ) ) : ?>
+                                            <span class="smz-badge smz-badge-active">-<?php echo esc_html( rtrim( rtrim( number_format( (float) $c['savings_pct'], 1 ), '0' ), '.' ) ); ?>%</span>
+                                        <?php endif; ?>
+                                    </div>
+                                    <div class="smz-cycle-opt-price">
+                                        <?php if ( ! empty( $c['offer_active'] ) ) : ?>
+                                            <del>KES <?php echo esc_html( number_format( (float) $c['regular_price_kes'], 0 ) ); ?></del>
+                                        <?php endif; ?>
+                                        <strong>KES <?php echo esc_html( number_format( (float) $c['final_price_kes'], 0 ) ); ?></strong>
+                                    </div>
+                                    <small><?php echo esc_html( $c['period_text'] ); ?></small>
+                                </div>
+                            </label>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+
                 <div class="smz-summary-strip">
-                    <div><span class="smz-label">Total Payable</span><strong>KES <?php echo esc_html( number_format( $price, 0 ) ); ?></strong></div>
-                    <div><span class="smz-label">Renewal Cycle</span><strong><?php echo (int) $prod['renewal_cycle_months']; ?> Months</strong></div>
+                    <div>
+                        <span class="smz-label">Total Payable</span>
+                        <strong data-smz-co-total>KES <?php echo esc_html( number_format( $price, 0 ) ); ?></strong>
+                        <span class="smz-co-offer-note <?php echo empty( $active_c['offer_active'] ) ? 'smz-hidden' : ''; ?>" data-smz-co-offer-note>
+                            <?php if ( ! empty( $active_c['offer_active'] ) ) : ?>
+                                <?php echo esc_html( $active_c['offer_label'] . ' · Saves KES ' . number_format( (float) $active_c['discount_kes'], 0 ) ); ?>
+                            <?php endif; ?>
+                        </span>
+                    </div>
+                    <div><span class="smz-label">License Term</span><strong data-smz-co-term><?php echo esc_html( ucfirst( (string) $active_c['period_text'] ) ); ?></strong></div>
                     <div><span class="smz-label">License Scope</span><strong><?php echo esc_html( $prod['scope_label'] ); ?></strong></div>
                 </div>
 
                 <div class="smz-section">
-                    <h3>1. Select Payment Method</h3>
+                    <h3>2. Select Payment Method</h3>
                     <div class="smz-gateways">
                         <?php foreach ( $gateways as $idx => $gw ) : ?>
                             <label class="smz-gw-option">
@@ -250,7 +382,7 @@ class Smeazy_Lic_Shortcodes {
                 </div>
 
                 <div class="smz-section">
-                    <h3>2. Review Terms of Use &amp; Software License Agreement</h3>
+                    <h3>3. Review Terms of Use &amp; Software License Agreement</h3>
                     <div class="smz-terms-box" tabindex="0" aria-label="Terms of Use"><?php echo esc_html( $agreement['canonical_text'] ); ?></div>
                     <div class="smz-terms-meta">Version: <code><?php echo esc_html( $agreement['version_code'] ); ?></code> &middot; SHA-256: <code><?php echo esc_html( substr( $agreement['content_sha256'], 0, 16 ) ); ?>…</code></div>
                     <label class="smz-checkbox-row">
@@ -324,6 +456,7 @@ class Smeazy_Lic_Shortcodes {
                                     <div class="smz-badges">
                                         <span class="smz-badge <?php echo esc_attr( $badge_cls ); ?>"><?php echo esc_html( $item['status'] ); ?></span>
                                         <span class="smz-badge smz-badge-neutral"><?php echo esc_html( $item['source_label'] ); ?></span>
+                                        <span class="smz-badge smz-badge-info"><?php echo esc_html( (string) ( $item['cycle_label'] ?? 'Annual' ) ); ?></span>
                                         <?php if ( $item['awaiting_bind'] && ! empty( $item['activated_at'] ) ) : ?>
                                             <span class="smz-badge smz-badge-info">Awaiting POS Bind</span>
                                         <?php endif; ?>
@@ -333,7 +466,9 @@ class Smeazy_Lic_Shortcodes {
                                 </div>
                                 <div class="smz-purchase-cta">
                                     <a class="smz-btn smz-btn-primary" href="<?php echo esc_url( $item['download_url'] ); ?>">Download Installers</a>
-                                    <a class="smz-btn smz-btn-secondary" href="<?php echo esc_url( $item['checkout_renew_url'] ); ?>">Renew</a>
+                                    <?php if ( ! empty( $item['can_renew'] ) ) : ?>
+                                        <a class="smz-btn smz-btn-secondary" href="<?php echo esc_url( $item['checkout_renew_url'] ); ?>">Renew</a>
+                                    <?php endif; ?>
                                 </div>
                             </div>
 
@@ -355,11 +490,11 @@ class Smeazy_Lic_Shortcodes {
                                 </div>
                                 <div>
                                     <span class="smz-label">Renewal Date</span>
-                                    <strong><?php echo esc_html( $item['renewal_at'] ? substr( $item['renewal_at'], 0, 10 ) : '12 months from activation' ); ?></strong>
+                                    <strong><?php echo ! empty( $item['is_lifetime'] ) ? 'Never Expires' : esc_html( $item['renewal_at'] ? substr( $item['renewal_at'], 0, 10 ) : 'Calculated on activation' ); ?></strong>
                                 </div>
                                 <div>
                                     <span class="smz-label">Remaining</span>
-                                    <strong><?php echo null !== $item['days_left'] ? esc_html( $item['days_left'] >= 0 ? $item['days_left'] . ' days' : 'Expired' ) : '—'; ?></strong>
+                                    <strong><?php echo ! empty( $item['is_lifetime'] ) ? 'Lifetime' : ( null !== $item['days_left'] ? esc_html( $item['days_left'] >= 0 ? $item['days_left'] . ' days' : 'Expired' ) : '—' ); ?></strong>
                                 </div>
                             </div>
 

@@ -19,7 +19,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "4.3.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -64,6 +64,10 @@ anyhow       = "1"
 # Observability
 tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
+
+# Compression & HTTP body helpers
+flate2         = "1.0"
+http-body-util = "0.1"
 
 # Config
 dotenvy = "0.15"

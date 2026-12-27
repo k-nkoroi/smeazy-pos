@@ -88,15 +88,35 @@ export async function verifyBackupSignature(
   return { ok: true };
 }
 
+const tableColumnsCache = new Map<string, Set<string>>();
+
+async function getTableColumns(db: D1Database, table: string): Promise<Set<string>> {
+  const cached = tableColumnsCache.get(table);
+  if (cached) return cached;
+  const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+  const cols = new Set((info.results ?? []).map((r) => String(r.name)));
+  if (cols.size > 0) {
+    tableColumnsCache.set(table, cols);
+  }
+  return cols;
+}
+
 async function upsertRecord(db: D1Database, table: string, row: Record<string, unknown> | undefined): Promise<void> {
   if (!row || typeof row !== 'object') return;
   const cols = Object.keys(row).filter((k) => /^[a-z_][a-z0-9_]*$/i.test(k));
   if (cols.length === 0) return;
 
-  // Never allow plaintext license keys or private signing keys into Cloudflare
+  // Never allow plaintext license keys or private signing keys into Cloudflare;
+  // also filter to existing D1 table columns so additive WordPress columns never fail older D1 schemas.
+  const existingCols = await getTableColumns(db, table);
   const safeCols = cols.filter(
-    (c) => c !== 'license_key' && c !== 'license_key_plain' && c !== 'ed25519_secret_b64',
+    (c) =>
+      c !== 'license_key' &&
+      c !== 'license_key_plain' &&
+      c !== 'ed25519_secret_b64' &&
+      (existingCols.size === 0 || existingCols.has(c)),
   );
+  if (safeCols.length === 0) return;
   const placeholders = safeCols.map(() => '?').join(', ');
   const values = safeCols.map((c) => {
     const v = row[c];

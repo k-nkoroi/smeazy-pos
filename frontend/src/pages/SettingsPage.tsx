@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Wifi, Clock, RotateCcw, Cloud, UploadCloud, DownloadCloud, Building2, Upload, Usb, KeyRound, Copy, Eye, EyeOff, ShieldAlert, ExternalLink, Mail } from 'lucide-react'
+import { Settings as SettingsIcon, Percent, Smartphone, Save, Download, RefreshCw, CheckCircle2, Receipt, Plus, Star, Trash2, Edit2, X, Clock, RotateCcw, Building2, Upload, Usb, KeyRound, Copy, Eye, EyeOff, ShieldAlert, ExternalLink, Mail } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
-import { api, apiErrorMessage, authApi, receiptTemplatesApi, syncApi, getServerUrl, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
+import { api, apiErrorMessage, authApi, receiptTemplatesApi, setSupabaseCloudConfig, type ServerInfo } from '../lib/api'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
-import { formatGraceCountdown, isLicenseLocked, useLicenseStore } from '../hooks/useLicenseStore'
+import { formatGraceCountdown, formatLicenseCycleLabel, isLicenseLocked, useLicenseStore } from '../hooks/useLicenseStore'
+import { ConnectionAndSyncSection } from '../components/settings/ConnectionAndSyncSection'
 import { can } from '../lib/permissions'
 import {
   getPn532PortOverride,
@@ -21,7 +22,7 @@ import { useClockStore, COMMON_TIMEZONES, formatPosDateTime, toDateTimeLocalValu
 const EMPTY_TEMPLATE = {
   name: '', template_type: 'receipt' as 'receipt'|'order_note',
   font_family: 'mono', font_weight: 'normal', font_size: 'sm',
-  header_text: '', footer_text: '', show_logo: true, show_vat_note: true,
+  header_text: '', footer_text: '', show_logo: true, logo_width_px: 64, show_vat_note: true,
 }
 
 export default function SettingsPage() {
@@ -48,9 +49,6 @@ export default function SettingsPage() {
   const [nowTick, setNowTick] = useState(() => new Date())
   const [customDateTimeInput, setCustomDateTimeInput] = useState('')
   const syncClockFromSettings = useClockStore(st => st.syncFromSettings)
-  // Supabase full-DB cloud sync state
-  const [syncStatus, setSyncStatus] = useState<any | null>(null)
-  const [syncBusy, setSyncBusy] = useState<'test' | 'push' | 'pull' | 'full' | null>(null)
   // Desktop USB-Serial PN532 RFID Reader status & manual COM override
   const [pn532Status, setPn532Status] = useState<Pn532ReaderStatus | null>(null)
   const [pn532Override, setPn532Override] = useState<string>(() => getPn532PortOverride() ?? '')
@@ -101,10 +99,6 @@ export default function SettingsPage() {
     const res = await receiptTemplatesApi.list().catch(() => null)
     if (res) setTemplates(res.data.data ?? [])
     setTemplatesLoading(false)
-  }
-  async function loadSyncStatus() {
-    const res = await syncApi.status().catch(() => null)
-    if (res) setSyncStatus(res.data.data)
   }
 
   useEffect(() => {
@@ -209,7 +203,7 @@ export default function SettingsPage() {
     }
   }
 
-  useEffect(() => { load(); loadCompany(); loadTemplates(); loadSyncStatus(); probePn532(); fetchLicenseStatus() }, [])
+  useEffect(() => { load(); loadCompany(); loadTemplates(); probePn532(); fetchLicenseStatus() }, [])
 
   async function handleRefreshLicense() {
     try {
@@ -268,7 +262,7 @@ export default function SettingsPage() {
 
   function openNewTemplate(type: 'receipt'|'order_note') {
     setEditingTemplate(null)
-    setTemplateForm({ ...EMPTY_TEMPLATE, template_type: type })
+    setTemplateForm({ ...EMPTY_TEMPLATE, template_type: type, logo_width_px: type === 'order_note' ? 40 : 64 })
     setShowTemplateModal(true)
   }
   function openEditTemplate(tpl: any) {
@@ -277,18 +271,21 @@ export default function SettingsPage() {
       name: tpl.name, template_type: tpl.template_type,
       font_family: tpl.font_family, font_weight: tpl.font_weight, font_size: tpl.font_size,
       header_text: tpl.header_text ?? '', footer_text: tpl.footer_text ?? '',
-      show_logo: !!tpl.show_logo, show_vat_note: !!tpl.show_vat_note,
+      show_logo: !!tpl.show_logo,
+      logo_width_px: Math.min(240, Math.max(24, Number(tpl.logo_width_px) || (tpl.template_type === 'order_note' ? 40 : 64))),
+      show_vat_note: !!tpl.show_vat_note,
     })
     setShowTemplateModal(true)
   }
   async function saveTemplate() {
     if (!templateForm.name.trim()) return toast.error('Template name is required')
     setSavingTemplate(true)
+    const clampedLogo = Math.min(240, Math.max(24, Math.round(Number(templateForm.logo_width_px) || 64)))
     const payload = {
       name: templateForm.name.trim(), template_type: templateForm.template_type,
       font_family: templateForm.font_family, font_weight: templateForm.font_weight, font_size: templateForm.font_size,
       header_text: templateForm.header_text.trim() || undefined, footer_text: templateForm.footer_text.trim() || undefined,
-      show_logo: templateForm.show_logo, show_vat_note: templateForm.show_vat_note,
+      show_logo: templateForm.show_logo, logo_width_px: clampedLogo, show_vat_note: templateForm.show_vat_note,
     }
     try {
       if (editingTemplate) { await receiptTemplatesApi.update(editingTemplate.id, payload); toast.success('Template saved') }
@@ -314,65 +311,17 @@ export default function SettingsPage() {
     try {
       await authApi.updateSettings(s)
       syncClockFromSettings(s)
-      if (s.supabase_url && (s.supabase_anon_key || s.supabase_service_key)) {
+      if (s.supabase_url && s.supabase_anon_key) {
         setSupabaseCloudConfig({
           url: s.supabase_url,
-          key: s.supabase_anon_key || s.supabase_service_key,
+          key: s.supabase_anon_key,
           enabled: s.supabase_auto_sync === 'true',
         })
       }
-      loadSyncStatus()
       toast.success('Settings saved')
     } catch (e: any) {
       toast.error(e.response?.data?.error?.message ?? 'Failed to save')
     } finally { setSaving(false) }
-  }
-
-  async function handleTestSupabase() {
-    setSyncBusy('test')
-    try {
-      const res = await syncApi.test({
-        supabase_url: s.supabase_url,
-        supabase_key: s.supabase_service_key || s.supabase_anon_key,
-      })
-      const d = res.data.data
-      toast.success(`Connected to Supabase! (${d.remote_businesses} business(es) found)`)
-    } catch (e: any) {
-      toast.error(e.response?.data?.error?.message ?? 'Supabase connection failed')
-    } finally { setSyncBusy(null) }
-  }
-
-  async function handleRunSync(mode: 'push' | 'pull' | 'full') {
-    setSyncBusy(mode)
-    try {
-      // Persist credentials first so backend uses latest inputs
-      if (s.supabase_url && (s.supabase_anon_key || s.supabase_service_key)) {
-        await authApi.updateSettings(s)
-        setSupabaseCloudConfig({
-          url: s.supabase_url,
-          key: s.supabase_anon_key || s.supabase_service_key,
-          enabled: s.supabase_auto_sync === 'true',
-        })
-      }
-      if (mode === 'push') {
-        const res = await syncApi.push()
-        const d = res.data.data
-        if (d.errors?.length) toast.error(`Push finished with ${d.errors.length} error(s): ${d.errors[0]}`)
-        else toast.success(`Pushed ${d.total_rows.toLocaleString()} rows across ${d.tables_synced} tables to Supabase`)
-      } else if (mode === 'pull') {
-        const res = await syncApi.pull()
-        const d = res.data.data
-        if (d.errors?.length) toast.error(`Pull finished with ${d.errors.length} error(s): ${d.errors[0]}`)
-        else toast.success(`Pulled ${d.total_rows.toLocaleString()} rows across ${d.tables_synced} tables from Supabase`)
-      } else {
-        const res = await syncApi.full()
-        const d = res.data.data
-        toast.success(`Full sync complete · Pushed ${d.push?.total_rows ?? 0} · Pulled ${d.pull?.total_rows ?? 0} rows`)
-      }
-      loadSyncStatus()
-    } catch (e: any) {
-      toast.error(e.response?.data?.error?.message ?? `Supabase ${mode} failed`)
-    } finally { setSyncBusy(null) }
   }
 
   function applyCustomDateTime(val: string) {
@@ -466,10 +415,12 @@ export default function SettingsPage() {
           </div>
 
           <p className="text-xs text-slate-500">
-            Single-company annual license (unlimited authorized devices) issued by <strong>Structellect Industries — SMEazy Digital Solutions</strong>. Stored offline inside your company database.
+            Single-company license (unlimited authorized devices ·{' '}
+            <strong>{formatLicenseCycleLabel(licenseInfo?.cycle_code, licenseInfo?.is_lifetime)}</strong>) issued by{' '}
+            <strong>Structellect Industries — SMEazy Digital Solutions</strong>. Stored offline inside your company database.
           </p>
 
-          {licenseInfo?.clock_rollback_warning && (
+          {licenseInfo?.clock_rollback_warning && !licenseInfo?.is_lifetime && (
             <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 px-3.5 py-2.5 text-xs flex items-start gap-2">
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
@@ -478,11 +429,11 @@ export default function SettingsPage() {
             </div>
           )}
 
-          {licenseInfo?.status === 'ACTIVE' && licenseInfo.days_until_renewal <= 30 && licenseInfo.days_until_renewal >= 0 && (
+          {licenseInfo?.status === 'ACTIVE' && !licenseInfo.is_lifetime && licenseInfo.days_until_renewal <= 30 && licenseInfo.days_until_renewal >= 0 && (
             <div className="rounded-xl bg-amber-50 border border-amber-200 text-amber-900 px-3.5 py-2.5 text-xs">
               Renewal approaching: <strong>{licenseInfo.days_until_renewal} day{licenseInfo.days_until_renewal === 1 ? '' : 's'}</strong> remaining until{' '}
               <strong>{licenseInfo.renewal_date ? new Date(licenseInfo.renewal_date).toLocaleDateString() : '—'}</strong>. Renew early at{' '}
-              <a href={licenseInfo.portal_url} target="_blank" rel="noreferrer" className="underline font-semibold">smeazy.structellect.co.ke</a> — early renewals add +12 calendar months without losing any days.
+              <a href={licenseInfo.portal_url} target="_blank" rel="noreferrer" className="underline font-semibold">smeazy.structellect.co.ke</a> — early renewals extend from your current renewal date without losing any days.
             </div>
           )}
 
@@ -541,18 +492,30 @@ export default function SettingsPage() {
                 </div>
 
                 <div>
-                  <p className="text-slate-500">Activation Date</p>
+                  <p className="text-slate-500">License Cycle</p>
                   <p className="font-semibold text-slate-800 mt-0.5">
-                    {licenseInfo.activation_date ? new Date(licenseInfo.activation_date).toLocaleString() : '—'}
+                    {formatLicenseCycleLabel(licenseInfo.cycle_code, licenseInfo.is_lifetime)}
                   </p>
                 </div>
                 <div>
-                  <p className="text-slate-500">Renewal Date (+12 Months)</p>
+                  <p className="text-slate-500">Renewal Date</p>
                   <p className="font-semibold text-slate-800 mt-0.5">
-                    {licenseInfo.renewal_date ? new Date(licenseInfo.renewal_date).toLocaleString() : '—'}
-                    {licenseInfo.status === 'ACTIVE' && (
-                      <span className="ml-1.5 text-emerald-700 font-medium">({licenseInfo.days_until_renewal}d left)</span>
+                    {licenseInfo.is_lifetime ? (
+                      <span className="text-emerald-700 font-bold">Never Expires (Lifetime)</span>
+                    ) : (
+                      <>
+                        {licenseInfo.renewal_date ? new Date(licenseInfo.renewal_date).toLocaleString() : '—'}
+                        {licenseInfo.status === 'ACTIVE' && (
+                          <span className="ml-1.5 text-emerald-700 font-medium">({licenseInfo.days_until_renewal}d left)</span>
+                        )}
+                      </>
                     )}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-slate-500">Activation Date</p>
+                  <p className="font-semibold text-slate-800 mt-0.5">
+                    {licenseInfo.activation_date ? new Date(licenseInfo.activation_date).toLocaleString() : '—'}
                   </p>
                 </div>
                 <div>
@@ -954,7 +917,10 @@ export default function SettingsPage() {
                             <p className="font-medium text-sm truncate">{tpl.name}</p>
                             {!!tpl.is_default && <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-brand-100 text-brand-700 shrink-0">DEFAULT</span>}
                           </div>
-                          <p className="text-xs text-slate-400 capitalize">{tpl.font_family} · {tpl.font_weight} · {tpl.font_size}</p>
+                          <p className="text-xs text-slate-400 capitalize">
+                            {tpl.font_family} · {tpl.font_weight} · {tpl.font_size}
+                            {tpl.show_logo ? ` · Logo ${tpl.logo_width_px ?? (tpl.template_type === 'order_note' ? 40 : 64)}px` : ' · No logo'}
+                          </p>
                         </div>
                         {!tpl.is_default && (
                           <button onClick={() => makeDefaultTemplate(tpl)} title="Make default" className="p-1.5 rounded hover:bg-amber-50 text-slate-400 hover:text-amber-500"><Star className="w-4 h-4" /></button>
@@ -971,144 +937,8 @@ export default function SettingsPage() {
           )}
         </div>
 
-        {/* Supabase Cloud Sync (Full Database Mirror + Cross-Platform Remote Login) */}
-        <div className="card p-5 sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="flex items-center gap-2">
-              <Cloud className="w-5 h-5 text-cyan-600" />
-              <h2 className="font-semibold text-lg">Supabase Cloud Database Sync</h2>
-            </div>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <span className="text-xs font-medium text-slate-500">Auto-Sync {s.supabase_auto_sync === 'true' ? 'On' : 'Off'}</span>
-              <button
-                type="button"
-                onClick={() => set('supabase_auto_sync', s.supabase_auto_sync === 'true' ? 'false' : 'true')}
-                className={clsx('w-11 h-6 rounded-full transition-colors relative', s.supabase_auto_sync === 'true' ? 'bg-cyan-600' : 'bg-slate-300')}
-              >
-                <span className="absolute top-0.5 w-5 h-5 bg-white rounded-full transition-all" style={{ left: s.supabase_auto_sync === 'true' ? '22px' : '2px' }} />
-              </button>
-            </label>
-          </div>
-          <p className="text-xs text-slate-500 mb-4">
-            Sync your entire SQLite database ({syncStatus?.tables_count ?? 34} tables: users, roles, orders, payments, refunds, inventory, stock takes, audit logs, and settings) to Supabase PostgreSQL so Executives on remote Windows or Android devices can sign in via the read-only <strong>Remote Executive Portal</strong> (in addition to local Wi-Fi pairing). Run <code className="bg-slate-100 px-1 py-0.5 rounded">supabase/full_schema.sql</code> in your Supabase SQL Editor first.
-          </p>
-
-          <div className="space-y-3">
-            <div>
-              <label className="label">Supabase Project URL</label>
-              <input
-                className="input"
-                value={s.supabase_url ?? ''}
-                onChange={e => set('supabase_url', e.target.value)}
-                placeholder="https://your-project-ref.supabase.co"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="label">Anon / Publishable Key</label>
-                <input
-                  type="password"
-                  className="input"
-                  value={s.supabase_anon_key ?? ''}
-                  onChange={e => set('supabase_anon_key', e.target.value)}
-                  placeholder="eyJhbGciOi..."
-                />
-              </div>
-              <div>
-                <label className="label">Service Role Key (optional)</label>
-                <input
-                  type="password"
-                  className="input"
-                  value={s.supabase_service_key ?? ''}
-                  onChange={e => set('supabase_service_key', e.target.value)}
-                  placeholder="Optional — bypasses strict RLS"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="label">Auto-Sync Interval (seconds)</label>
-                <input
-                  type="number"
-                  min="15"
-                  max="3600"
-                  className="input"
-                  value={s.supabase_sync_interval_secs ?? '60'}
-                  onChange={e => set('supabase_sync_interval_secs', e.target.value)}
-                />
-              </div>
-              <div className="flex flex-col justify-end">
-                <button
-                  type="button"
-                  onClick={handleTestSupabase}
-                  disabled={syncBusy !== null}
-                  className="btn-secondary w-full"
-                >
-                  {syncBusy === 'test' ? <Spinner size="sm" /> : <CheckCircle2 className="w-4 h-4 text-cyan-600" />}
-                  Test Supabase Connection
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <button type="button" onClick={() => handleRunSync('full')} disabled={syncBusy !== null} className="btn-primary bg-cyan-600 hover:bg-cyan-700 text-xs sm:text-sm">
-              {syncBusy === 'full' ? <Spinner size="sm" /> : <RefreshCw className="w-4 h-4" />}
-              Full Bidirectional Sync
-            </button>
-            <button type="button" onClick={() => handleRunSync('push')} disabled={syncBusy !== null} className="btn-secondary text-xs sm:text-sm">
-              {syncBusy === 'push' ? <Spinner size="sm" /> : <UploadCloud className="w-4 h-4" />}
-              Push Local → Cloud
-            </button>
-            <button type="button" onClick={() => handleRunSync('pull')} disabled={syncBusy !== null} className="btn-secondary text-xs sm:text-sm">
-              {syncBusy === 'pull' ? <Spinner size="sm" /> : <DownloadCloud className="w-4 h-4" />}
-              Pull Cloud → Local
-            </button>
-          </div>
-
-          {syncStatus && (
-            <div className="mt-4 rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600 space-y-1">
-              <div className="flex flex-wrap justify-between gap-2">
-                <span>Last Push: <strong>{syncStatus.last_push_at ? formatPosDateTime(syncStatus.last_push_at) : 'Never'}</strong> ({syncStatus.last_push_rows ?? 0} rows)</span>
-                <span>Last Pull: <strong>{syncStatus.last_pull_at ? formatPosDateTime(syncStatus.last_pull_at) : 'Never'}</strong> ({syncStatus.last_pull_rows ?? 0} rows)</span>
-              </div>
-              {syncStatus.last_error && (
-                <p className="text-rose-600 font-medium">Last sync warning: {syncStatus.last_error}</p>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Connect other devices (Network Pairing) */}
-        {(
-          <div className="card p-6">
-            <div className="flex items-center gap-2 mb-4">
-              <Wifi className="w-5 h-5 text-brand-600" />
-              <h2 className="font-semibold text-lg">Connect Other Devices</h2>
-            </div>
-            {getServerUrl() ? (
-              <p className="text-sm text-slate-500">This device is paired with another server ({getServerUrl()}). Other devices should connect to that server.</p>
-            ) : (
-              <>
-                <p className="text-sm text-slate-500 mb-3">
-                  On a phone or tablet on the same Wi-Fi, open SMEazy POS, choose <b>Join Existing Business</b> and enter:
-                </p>
-                {serverInfo && serverInfo.addresses.length > 0 ? (
-                  <div className="space-y-2">
-                    {serverInfo.addresses.map(a => (
-                      <div key={a} className="inline-block mr-2 px-4 py-2 rounded-lg bg-slate-100 font-mono text-lg tracking-wide select-all">{a}:{serverInfo.port}</div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-sm text-amber-600">Could not detect this PC's network address. Connect to Wi-Fi or Ethernet, or find it with <span className="font-mono">ipconfig</span> and use port {serverInfo?.port ?? '8000'}.</p>
-                )}
-                <p className="text-xs text-slate-400 mt-3">
-                  If a device cannot connect, allow SMEazy POS through Windows Firewall on Private networks. Keep this PC on and the app open while other devices are working.
-                </p>
-              </>
-            )}
-          </div>
-        )}
+        {/* Cross-Platform Runtime Mode, LAN Pairing & Authenticated Supabase Sync / Backups */}
+        <ConnectionAndSyncSection serverInfo={serverInfo} canManage={canEditCompany} />
 
         {/* USB-Serial PN532 RFID Reader (Desktop CH340 115200 baud) */}
         {isDesktopTauriRuntime() && (
@@ -1203,7 +1033,7 @@ export default function SettingsPage() {
               <h2 className="font-semibold text-lg">Software Update</h2>
             </div>
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">
-              Current: v{updateInfo?.current_version ?? '4.0.0'}
+              Current: v{updateInfo?.current_version ?? '4.3.0'}
             </span>
           </div>
           {!isDesktopApp() ? (
@@ -1433,6 +1263,86 @@ export default function SettingsPage() {
                 <input type="checkbox" checked={templateForm.show_logo} onChange={e => setTemplateForm(p => ({ ...p, show_logo: e.target.checked }))} className="w-4 h-4" />
                 Show business logo
               </label>
+              {templateForm.show_logo && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-slate-700">Logo Width (px)</label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={24}
+                        max={240}
+                        value={templateForm.logo_width_px}
+                        onChange={e => {
+                          const v = parseInt(e.target.value, 10)
+                          setTemplateForm(p => ({ ...p, logo_width_px: Number.isFinite(v) ? v : 64 }))
+                        }}
+                        className="w-20 input py-1 px-2 text-xs text-right font-mono"
+                      />
+                      <span className="text-xs text-slate-500">px</span>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={24}
+                    max={240}
+                    step={2}
+                    value={Math.min(240, Math.max(24, Number(templateForm.logo_width_px) || 64))}
+                    onChange={e => setTemplateForm(p => ({ ...p, logo_width_px: parseInt(e.target.value, 10) || 64 }))}
+                    className="w-full accent-brand-600"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { label: 'Small (48px)', val: 48 },
+                      { label: 'Medium (64px)', val: 64 },
+                      { label: 'Large (112px)', val: 112 },
+                      { label: 'XL (168px)', val: 168 },
+                    ].map(preset => (
+                      <button
+                        key={preset.val}
+                        type="button"
+                        onClick={() => setTemplateForm(p => ({ ...p, logo_width_px: preset.val }))}
+                        className={clsx(
+                          'px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors',
+                          templateForm.logo_width_px === preset.val
+                            ? 'bg-brand-600 text-white border-brand-600'
+                            : 'bg-white text-slate-600 border-slate-200 hover:border-brand-400',
+                        )}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  {/* Live thermal receipt header preview */}
+                  <div className="bg-white border border-dashed border-slate-300 rounded-lg p-3 text-center max-w-[260px] mx-auto">
+                    {companyLogo ? (
+                      <img
+                        src={companyLogo}
+                        alt="Logo preview"
+                        className="object-contain mx-auto mb-1.5"
+                        style={{
+                          width: `${Math.min(240, Math.max(24, Number(templateForm.logo_width_px) || 64))}px`,
+                          maxWidth: '100%',
+                          height: 'auto',
+                        }}
+                      />
+                    ) : (
+                      <div
+                        className="mx-auto mb-1.5 rounded bg-slate-900 text-white flex items-center justify-center font-black text-xs"
+                        style={{
+                          width: `${Math.min(240, Math.max(24, Number(templateForm.logo_width_px) || 64))}px`,
+                          maxWidth: '100%',
+                          height: `${Math.round(Math.min(240, Math.max(24, Number(templateForm.logo_width_px) || 64)) * 0.55)}px`,
+                        }}
+                      >
+                        LOGO
+                      </div>
+                    )}
+                    <p className="font-bold text-xs text-black">{companyName || 'SMEazy POS'}</p>
+                    <p className="text-[10px] text-black font-mono">Thermal Receipt Preview (58mm/80mm)</p>
+                  </div>
+                </div>
+              )}
               {templateForm.template_type === 'receipt' && (
                 <label className="flex items-center gap-2 cursor-pointer text-sm">
                   <input type="checkbox" checked={templateForm.show_vat_note} onChange={e => setTemplateForm(p => ({ ...p, show_vat_note: e.target.checked }))} className="w-4 h-4" />

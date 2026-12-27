@@ -322,8 +322,24 @@ pub async fn create_receipt_template(State(s): State<IamState>, Extension(ctx): 
 pub async fn update_receipt_template(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>, Json(req): Json<UpdateReceiptTemplateReq>) -> Result<(StatusCode, Json<ApiResponse<ReceiptTemplate>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can manage receipt templates")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let prev = s.get_receipt_template(&id, &bid).await?;
     let tpl = s.update_receipt_template(&id, &bid, req).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "settings.receipt_template_update", "receipt_template", format!("Updated template '{}'", tpl.name)).actor(ctx.user_id.to_string()).entity(&tpl.id, tpl.name.clone())).await;
+    let summary = if prev.logo_width_px != tpl.logo_width_px {
+        format!("Updated template '{}' (logo size: {}px -> {}px)", tpl.name, prev.logo_width_px, tpl.logo_width_px)
+    } else {
+        format!("Updated template '{}'", tpl.name)
+    };
+    smeazy_common::audit::audit(
+        &s.db,
+        smeazy_common::audit::AuditEntry::new(&bid, "receipt_template.update", "receipt_template", summary)
+            .actor(ctx.user_id.to_string())
+            .entity(&tpl.id, tpl.name.clone())
+            .meta(&serde_json::json!({
+                "old_logo_width_px": prev.logo_width_px,
+                "new_logo_width_px": tpl.logo_width_px,
+                "template_type": tpl.template_type,
+            })),
+    ).await;
     Ok(ApiResponse::ok(tpl))
 }
 pub async fn delete_receipt_template(State(s): State<IamState>, Extension(ctx): Extension<TenantContext>, Path(id): Path<String>) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiError> {

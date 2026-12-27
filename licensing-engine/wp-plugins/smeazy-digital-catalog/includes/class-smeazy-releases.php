@@ -17,6 +17,77 @@ class Smeazy_Cat_Releases {
 
     public static function init() {
         add_action( 'rest_api_init', array( __CLASS__, 'register_routes' ) );
+        add_action( 'template_redirect', array( __CLASS__, 'maybe_handle_browser_download' ), 5 );
+    }
+
+    /**
+     * Native WordPress browser download URL (uses standard WP cookie session auth,
+     * immune to WP REST API `X-WP-Nonce` / `user_id = 0` rejections on plain `<a>` links).
+     *
+     * @param int $file_id
+     * @return string
+     */
+    public static function get_browser_download_url( $file_id ) {
+        return add_query_arg(
+            array(
+                'smeazy_download' => (int) $file_id,
+            ),
+            home_url( '/' )
+        );
+    }
+
+    /**
+     * Handle direct browser downloads at `/?smeazy_download={file_id}` cleanly.
+     */
+    public static function maybe_handle_browser_download() {
+        if ( ! isset( $_GET['smeazy_download'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+            return;
+        }
+        $fid = absint( wp_unslash( $_GET['smeazy_download'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        if ( $fid <= 0 ) {
+            return;
+        }
+
+        global $wpdb;
+        $row = $wpdb->get_row(
+            $wpdb->prepare( 'SELECT * FROM ' . Smeazy_Cat_DB::table( 'release_files' ) . ' WHERE id = %d LIMIT 1', $fid ),
+            ARRAY_A
+        );
+        if ( ! $row ) {
+            wp_die(
+                'The requested installer file could not be found.',
+                'Download Not Found',
+                array( 'response' => 404, 'back_link' => true )
+            );
+        }
+
+        $product_id = (int) $row['product_id'];
+        if ( ! self::user_can_download_product( $product_id ) ) {
+            $prod = get_post( $product_id );
+            $slug = $prod ? $prod->post_name : 'smeazy-pos';
+            $base = class_exists( 'Smeazy_Lic_Vault' )
+                ? Smeazy_Lic_Vault::get_page_url( 'downloads_page_id', '/downloads/' )
+                : home_url( '/downloads/' );
+            $dest = add_query_arg(
+                array(
+                    'product'   => $slug,
+                    'dl_denied' => '1',
+                ),
+                $base
+            );
+            nocache_headers();
+            wp_safe_redirect( $dest, 302 );
+            exit;
+        }
+
+        $res = self::stream_file_row( $row );
+        if ( is_wp_error( $res ) ) {
+            wp_die(
+                esc_html( $res->get_error_message() ),
+                'Download Unavailable',
+                array( 'response' => 404, 'back_link' => true )
+            );
+        }
     }
 
     public static function releases_base_dir() {
@@ -79,6 +150,70 @@ class Smeazy_Cat_Releases {
             'methods'             => 'GET',
             'callback'            => array( __CLASS__, 'api_download_file' ),
             'permission_callback' => '__return_true',
+        ) );
+        register_rest_route( self::NS, '/products', array(
+            'methods'             => 'GET',
+            'callback'            => array( __CLASS__, 'api_list_products' ),
+            'permission_callback' => '__return_true',
+        ) );
+        register_rest_route( self::NS, '/products/(?P<slug>[a-zA-Z0-9\-]+)', array(
+            'methods'             => 'GET',
+            'callback'            => array( __CLASS__, 'api_get_product' ),
+            'permission_callback' => '__return_true',
+        ) );
+    }
+
+    /**
+     * Public REST catalog list: strictly excludes any product with 0 enabled licensing cycles.
+     */
+    public static function api_list_products() {
+        $posts = get_posts( array(
+            'post_type'      => 'smeazy_product',
+            'post_status'    => 'publish',
+            'posts_per_page' => 100,
+        ) );
+        $items = array();
+        foreach ( $posts as $p ) {
+            $summary = Smeazy_Cat_Pricing::get_public_summary( $p->ID );
+            if ( empty( $summary['visible'] ) ) {
+                continue;
+            }
+            $items[] = array(
+                'id'           => (int) $p->ID,
+                'slug'         => $p->post_name,
+                'title'        => $p->post_title,
+                'tagline'      => (string) get_post_meta( $p->ID, '_smeazy_tagline', true ),
+                'scope_label'  => (string) get_post_meta( $p->ID, '_smeazy_license_scope', true ) ?: '1 Company · Unlimited Devices',
+                'permalink'    => get_permalink( $p->ID ),
+                'demo_url'     => Smeazy_Cat_Demo_Runner::get_demo_url_for_product( $p->ID ),
+                'pricing'      => $summary,
+            );
+        }
+        return rest_ensure_response( array( 'products' => $items ) );
+    }
+
+    /**
+     * Public REST single product endpoint: returns 404 if 0 licensing cycles are enabled.
+     */
+    public static function api_get_product( WP_REST_Request $req ) {
+        $slug = sanitize_title( (string) $req['slug'] );
+        $p    = get_page_by_path( $slug, OBJECT, 'smeazy_product' );
+        if ( ! $p || 'publish' !== $p->post_status ) {
+            return new WP_Error( 'not_found', 'Product not found.', array( 'status' => 404 ) );
+        }
+        $summary = Smeazy_Cat_Pricing::get_public_summary( $p->ID );
+        if ( empty( $summary['visible'] ) ) {
+            return new WP_Error( 'product_unavailable', 'This product currently has no active licensing cycles available.', array( 'status' => 404 ) );
+        }
+        return rest_ensure_response( array(
+            'id'          => (int) $p->ID,
+            'slug'        => $p->post_name,
+            'title'       => $p->post_title,
+            'tagline'     => (string) get_post_meta( $p->ID, '_smeazy_tagline', true ),
+            'scope_label' => (string) get_post_meta( $p->ID, '_smeazy_license_scope', true ) ?: '1 Company · Unlimited Devices',
+            'permalink'   => get_permalink( $p->ID ),
+            'demo_url'    => Smeazy_Cat_Demo_Runner::get_demo_url_for_product( $p->ID ),
+            'pricing'     => $summary,
         ) );
     }
 
@@ -318,6 +453,26 @@ class Smeazy_Cat_Releases {
             return new WP_Error( 'not_found', 'Installer file not found.', array( 'status' => 404 ) );
         }
         if ( ! self::user_can_download_product( (int) $row['product_id'] ) ) {
+            $accept = strtolower( (string) ( $_SERVER['HTTP_ACCEPT'] ?? '' ) );
+            if ( false !== strpos( $accept, 'text/html' ) && false === strpos( $accept, 'application/json' ) ) {
+                $prod = get_post( (int) $row['product_id'] );
+                $slug = $prod ? $prod->post_name : 'smeazy-pos';
+                $base = class_exists( 'Smeazy_Lic_Vault' )
+                    ? Smeazy_Lic_Vault::get_page_url( 'downloads_page_id', '/downloads/' )
+                    : home_url( '/downloads/' );
+                nocache_headers();
+                wp_safe_redirect(
+                    add_query_arg(
+                        array(
+                            'product'   => $slug,
+                            'dl_denied' => '1',
+                        ),
+                        $base
+                    ),
+                    302
+                );
+                exit;
+            }
             return new WP_Error( 'download_forbidden', 'A verified purchase or provisioned license for this product is required to download installers.', array( 'status' => 403 ) );
         }
         return self::stream_file_row( $row );

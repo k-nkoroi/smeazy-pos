@@ -7,10 +7,10 @@
  * path separators on Windows, macOS, and Linux.
  *
  * Outputs into `licensing-engine/dist/`:
- *   1. smeazy-licensing-engine.zip         (WordPress Plugin 1 — v1.1.0)
- *   2. smeazy-digital-catalog.zip          (WordPress Plugin 2 — v1.1.0)
+ *   1. smeazy-licensing-engine.zip         (WordPress Plugin 1 — v1.2.0)
+ *   2. smeazy-digital-catalog.zip          (WordPress Plugin 2 — v1.2.0)
  *   3. saaslauncher-structellect-child.zip (Zero-Custom-CSS SaasLauncher Child Theme)
- *   4. smeazy-pos-live-demo.zip            (Real SMEazy POS v4.0.0 Static React Live Demo)
+ *   4. smeazy-pos-live-demo.zip            (Real SMEazy POS v4.1.0 Static React Live Demo)
  *   5. structellect-saaslauncher-import.xml (Ready-to-import WXR 1.2 WordPress Content & Menu)
  */
 
@@ -160,13 +160,13 @@ function main() {
 
   const targets = [
     {
-      label: 'Plugin 1 (SMEazy Licensing Engine v1.1.0)',
+      label: 'Plugin 1 (SMEazy Licensing Engine v1.2.1)',
       src: path.join(ROOT, 'wp-plugins', 'smeazy-licensing-engine'),
       out: path.join(DIST, 'smeazy-licensing-engine.zip'),
       prefix: 'smeazy-licensing-engine',
     },
     {
-      label: 'Plugin 2 (SMEazy Digital Catalog v1.1.0)',
+      label: 'Plugin 2 (SMEazy Digital Catalog v1.2.0)',
       src: path.join(ROOT, 'wp-plugins', 'smeazy-digital-catalog'),
       out: path.join(DIST, 'smeazy-digital-catalog.zip'),
       prefix: 'smeazy-digital-catalog',
@@ -181,7 +181,7 @@ function main() {
 
   if (fs.existsSync(DEMO_DIST_DIR)) {
     targets.push({
-      label: 'Live React Demo Bundle (SMEazy POS v4.0.0)',
+      label: 'Live React Demo Bundle (SMEazy POS)',
       src: DEMO_DIST_DIR,
       out: path.join(DIST, 'smeazy-pos-live-demo.zip'),
       prefix: '',
@@ -190,7 +190,7 @@ function main() {
     console.warn('  [WARN] frontend/dist-demo not found — run `cd frontend && npm run build:demo` before packaging smeazy-pos-live-demo.zip');
   }
 
-  console.log('Packaging SMEazy v4.0.0 WordPress Portal & Demo artifacts (POSIX forward slashes)...');
+  console.log('Packaging SMEazy WordPress Portal & Demo artifacts (POSIX forward slashes)...');
   for (const t of targets) {
     const res = packageDir(t.src, t.out, t.prefix);
     console.log(`  [OK] ${t.label} -> ${path.relative(ROOT, res.outZipPath)} (${res.count} files, ${res.bytes} bytes)`);

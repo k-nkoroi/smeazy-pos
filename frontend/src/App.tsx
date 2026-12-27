@@ -6,7 +6,9 @@ import { can, defaultHomeForRoles, type Capability } from './lib/permissions'
 import { authApi } from './lib/api'
 import { useClockStore } from './lib/clock'
 import { loadRemoteExecSnapshot, getClockSettingsFromSnapshot } from './lib/remoteExecStore'
+import { installRemoteExecSnapshotAdapter, uninstallRemoteExecSnapshotAdapter } from './lib/remoteExecAdapter'
 import { hydrateMembersConfigFromServer } from './lib/membersBridge'
+import { startSyncRealtimeWakeup, stopSyncRealtimeWakeup } from './lib/syncRealtime'
 import { PosLockGuard } from './components/shared/PosLockGuard'
 import { LicenseGuard } from './components/shared/LicenseGuard'
 import { AppErrorBoundary } from './components/shared/AppErrorBoundary'
@@ -56,10 +58,12 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 
 /** Requires a specific capability; falls back to the user's home if they lack it. */
 function RequireCap({ cap, children }: { cap: Capability; children: React.ReactNode }) {
-  const { token, user, isRemoteExec } = useAuthStore()
+  const { token, user, isRemoteExec, remoteMode } = useAuthStore()
   if (!token) return <Navigate to="/login" replace />
-  if (isRemoteExec && cap !== 'executive_dashboard') {
-    return <Navigate to="/executive" replace />
+  // Full-Functionality Executive Remote Portal: Executive & Owner accounts accessing remotely
+  // (either via Cloud Snapshot Mode or Live Remote Mode) unlock all POS modules!
+  if (isRemoteExec || remoteMode === 'live') {
+    return <>{children}</>
   }
   if (!can(user?.roles, cap)) {
     return <Navigate to={defaultHomeForRoles(user?.roles)} replace />
@@ -75,10 +79,12 @@ export default function App() {
 
   useEffect(() => {
     if (!token) {
+      uninstallRemoteExecSnapshotAdapter()
       useLicenseStore.getState().reset()
       return
     }
     if (isRemoteExec) {
+      installRemoteExecSnapshotAdapter()
       useLicenseStore.getState().reset()
       loadRemoteExecSnapshot()
         .then(snap => {
@@ -88,12 +94,16 @@ export default function App() {
           }
         })
         .catch(() => {})
-      return
+      return () => {
+        uninstallRemoteExecSnapshotAdapter()
+      }
     }
+    uninstallRemoteExecSnapshotAdapter()
     authApi.paymentConfig()
       .then(r => useClockStore.getState().syncFromSettings(r.data.data))
       .catch(() => {})
     hydrateMembersConfigFromServer().catch(() => {})
+    startSyncRealtimeWakeup(business?.id)
     useLicenseStore.getState().fetchStatus().catch(() => {})
 
     const pollId = setInterval(() => {
@@ -107,6 +117,7 @@ export default function App() {
     window.addEventListener('smeazy:license-disconnected', on402)
     return () => {
       clearInterval(pollId)
+      stopSyncRealtimeWakeup().catch(() => {})
       window.removeEventListener('smeazy:license-disconnected', on402)
     }
   }, [token, isRemoteExec, business?.id])

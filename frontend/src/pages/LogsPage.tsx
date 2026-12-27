@@ -19,6 +19,7 @@ const ACTION_COLOR: Record<string, string> = {
   stock: 'bg-amber-100 text-amber-700',
   inventory: 'bg-violet-100 text-violet-700',
   staff: 'bg-blue-100 text-blue-700',
+  shift: 'bg-amber-100 text-amber-800',
   register: 'bg-teal-100 text-teal-700',
   settings: 'bg-slate-200 text-slate-700',
   refund: 'bg-rose-100 text-rose-700',

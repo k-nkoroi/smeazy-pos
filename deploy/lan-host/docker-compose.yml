@@ -1,0 +1,27 @@
+services:
+  smeazy-api:
+    build:
+      context: ../..
+      dockerfile: deploy/lan-host/Dockerfile
+    container_name: smeazy-pos-host
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /var/lib/smeazy/smeazy.db
+      BIND_ADDR: 0.0.0.0
+      PORT: "8000"
+      SMEAZY_RUNTIME_MODE: HOST_SERVER
+    ports:
+      - "8000:8000"
+    volumes:
+      - smeazy_data:/var/lib/smeazy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  smeazy_data:

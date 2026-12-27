@@ -7,7 +7,13 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Database schema manager (`dbDelta`) for SMEazy Licensing Engine.
  */
 class Smeazy_Lic_DB {
-    const DB_VERSION = '1.0.0';
+    const DB_VERSION = '1.2.0';
+
+    public static function maybe_upgrade() {
+        if ( self::DB_VERSION !== get_option( 'smeazy_lic_db_version', '' ) ) {
+            self::install();
+        }
+    }
 
     public static function table( $name ) {
         global $wpdb;
@@ -48,6 +54,13 @@ CREATE TABLE {$t_orders} (
   payment_provider varchar(32) NOT NULL DEFAULT 'MPESA',
   payment_ref varchar(128) NOT NULL,
   external_tracking_id varchar(128) NULL,
+  cycle_code varchar(24) NOT NULL DEFAULT 'annual',
+  cycle_months int NOT NULL DEFAULT 12,
+  is_lifetime tinyint(1) NOT NULL DEFAULT 0,
+  regular_price_kes decimal(12,2) NOT NULL DEFAULT 0.00,
+  discount_kes decimal(12,2) NOT NULL DEFAULT 0.00,
+  offer_label varchar(120) NULL,
+  offer_valid_until datetime NULL,
   amount_kes decimal(12,2) NOT NULL DEFAULT 0.00,
   currency char(3) NOT NULL DEFAULT 'KES',
   status varchar(24) NOT NULL DEFAULT 'PENDING',
@@ -87,7 +100,9 @@ CREATE TABLE {$t_licenses} (
   license_key_enc text NOT NULL,
   license_key_masked varchar(48) NOT NULL,
   plan_code varchar(64) NOT NULL DEFAULT 'SMEAZY_POS_STANDARD',
+  cycle_code varchar(24) NOT NULL DEFAULT 'annual',
   renewal_cycle_months int NOT NULL DEFAULT 12,
+  is_lifetime tinyint(1) NOT NULL DEFAULT 0,
   status varchar(24) NOT NULL DEFAULT 'UNUSED',
   activated_at datetime NULL,
   activation_date_locked tinyint(1) NOT NULL DEFAULT 0,

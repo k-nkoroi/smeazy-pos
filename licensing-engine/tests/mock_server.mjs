@@ -230,6 +230,72 @@ export function validateDemoZipBuffer(zipBuf) {
   return { ok: true, fileCount: names.length, totalBytes, names };
 }
 
+export const CYCLE_DEFS = {
+  monthly: { code: 'monthly', label: 'Monthly License', short_label: 'Monthly', cycle_months: 1, is_lifetime: 0 },
+  semiannual: { code: 'semiannual', label: '6-Month License', short_label: '6-Mo', cycle_months: 6, is_lifetime: 0 },
+  annual: { code: 'annual', label: 'Annual License', short_label: 'Annual', cycle_months: 12, is_lifetime: 0 },
+  lifetime: { code: 'lifetime', label: 'Lifetime License', short_label: 'Lifetime', cycle_months: 0, is_lifetime: 1 },
+};
+
+export function evaluateCyclePricing(code, cfg, nowDt = new Date()) {
+  const def = CYCLE_DEFS[code] || CYCLE_DEFS.annual;
+  const regular = Math.max(0, Math.round(Number(cfg?.regular_price_kes || 0) * 100) / 100);
+  const enabled = Boolean(cfg?.enabled);
+  const offerEnabled = Boolean(cfg?.offer_enabled);
+  const offerType = ['percentage', 'fixed_kes', 'sale_price'].includes(cfg?.offer_type) ? cfg.offer_type : 'percentage';
+  const offerValue = Math.max(0, Math.round(Number(cfg?.offer_value || 0) * 100) / 100);
+  const validFrom = cfg?.valid_from ? new Date(cfg.valid_from) : null;
+  const validUntil = cfg?.valid_until ? new Date(cfg.valid_until) : null;
+
+  let offerActive = false;
+  let offerExpired = false;
+  let finalPrice = regular;
+  let discountKes = 0;
+  let savingsPct = 0;
+
+  if (offerEnabled && validUntil && !Number.isNaN(validUntil.getTime())) {
+    if (nowDt > validUntil) {
+      offerExpired = true;
+    } else if (!validFrom || nowDt >= validFrom) {
+      if (offerType === 'percentage') {
+        const pct = Math.min(100, Math.max(0, offerValue));
+        discountKes = Math.round(regular * (pct / 100) * 100) / 100;
+        finalPrice = Math.max(0, Math.round((regular - discountKes) * 100) / 100);
+      } else if (offerType === 'fixed_kes') {
+        discountKes = Math.min(regular, Math.max(0, offerValue));
+        finalPrice = Math.max(0, Math.round((regular - discountKes) * 100) / 100);
+      } else if (offerType === 'sale_price') {
+        finalPrice = Math.min(regular, Math.max(0, offerValue));
+        discountKes = Math.round((regular - finalPrice) * 100) / 100;
+      }
+      if (discountKes > 0) {
+        offerActive = true;
+        savingsPct = regular > 0 ? Math.round((discountKes / regular) * 1000) / 10 : 0;
+      } else {
+        finalPrice = regular;
+        discountKes = 0;
+      }
+    }
+  }
+
+  return {
+    ...def,
+    enabled,
+    regular_price_kes: regular,
+    final_price_kes: finalPrice,
+    discount_kes: discountKes,
+    savings_pct: savingsPct,
+    offer_enabled: offerEnabled,
+    offer_active: offerActive,
+    offer_expired: offerExpired,
+    offer_type: offerType,
+    offer_value: offerValue,
+    offer_label: offerActive ? (cfg?.offer_label || 'Special Offer') : (cfg?.offer_label || ''),
+    valid_from: validFrom ? validFrom.toISOString().replace(/\.\d{3}Z$/, 'Z') : null,
+    valid_until: validUntil ? validUntil.toISOString().replace(/\.\d{3}Z$/, 'Z') : null,
+  };
+}
+
 export function createMockServer({ port = 0, keypair = generateEd25519Keypair(), backupSecret = 'test-backup-hmac-secret-32chars!!' } = {}) {
   const agreementText = 'STRUCTELLECT INDUSTRIES — SMEAZY DIGITAL SOLUTIONS\nTERMS OF USE & SOFTWARE LICENSE AGREEMENT (VERSION 2.0)';
   const agreement = {
@@ -238,6 +304,41 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
     content_sha256: crypto.createHash('sha256').update(agreementText).digest('hex'),
     canonical_text: agreementText,
   };
+
+  const products = new Map([
+    ['smeazy-pos', {
+      id: 1,
+      slug: 'smeazy-pos',
+      title: 'SMEazy POS',
+      status: 'publish',
+      cycles: {
+        monthly: { enabled: true, regular_price_kes: 3000, offer_enabled: false },
+        semiannual: { enabled: true, regular_price_kes: 15000, offer_enabled: false },
+        annual: { enabled: true, regular_price_kes: 25000, offer_enabled: false },
+        lifetime: { enabled: true, regular_price_kes: 80000, offer_enabled: false },
+      },
+    }],
+  ]);
+
+  function evaluateProductSummary(prod, nowDt = new Date()) {
+    const enabledCycles = {};
+    for (const code of Object.keys(CYCLE_DEFS)) {
+      const c = prod.cycles?.[code];
+      if (c?.enabled && Number(c.regular_price_kes) >= 0) {
+        enabledCycles[code] = evaluateCyclePricing(code, c, nowDt);
+      }
+    }
+    const keys = Object.keys(enabledCycles);
+    if (keys.length === 0) {
+      return { visible: false, enabled_count: 0, cycles: {}, default_cycle: null };
+    }
+    return {
+      visible: true,
+      enabled_count: keys.length,
+      cycles: enabledCycles,
+      default_cycle: enabledCycles.annual ? 'annual' : keys[0],
+    };
+  }
 
   const orders = new Map();
   const licenses = new Map(); // id -> row
@@ -286,13 +387,25 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
   }
 
   function computeLifecycle(lic, nowDt = new Date()) {
-    if (lic.status === 'SUSPENDED') return { portal_status: 'SUSPENDED', pos_status: 'SUSPENDED', grace_deadline_at: null };
-    if (!lic.activated_at || !lic.renewal_at) return { portal_status: 'UNUSED', pos_status: 'UNUSED', grace_deadline_at: null };
+    const isLifetime = Number(lic.is_lifetime || 0) === 1 || lic.cycle_code === 'lifetime';
+    const cycleCode = lic.cycle_code || (isLifetime ? 'lifetime' : 'annual');
+    if (lic.status === 'SUSPENDED') {
+      return { portal_status: 'SUSPENDED', pos_status: 'SUSPENDED', grace_deadline_at: null, cycle_code: cycleCode, is_lifetime: isLifetime };
+    }
+    if (isLifetime) {
+      if (!lic.activated_at) {
+        return { portal_status: 'UNUSED', pos_status: 'UNUSED', grace_deadline_at: null, cycle_code: 'lifetime', is_lifetime: true };
+      }
+      return { portal_status: 'ACTIVE', pos_status: 'ACTIVE', grace_deadline_at: null, cycle_code: 'lifetime', is_lifetime: true };
+    }
+    if (!lic.activated_at || !lic.renewal_at) {
+      return { portal_status: 'UNUSED', pos_status: 'UNUSED', grace_deadline_at: null, cycle_code: cycleCode, is_lifetime: false };
+    }
     const ren = new Date(lic.renewal_at);
     const grace = new Date(ren.getTime() + (lic.grace_hours ?? 48) * 3600 * 1000);
-    if (nowDt >= grace) return { portal_status: 'DISCONNECTED', pos_status: 'DISCONNECTED', grace_deadline_at: grace.toISOString().replace(/\.\d{3}Z$/, 'Z') };
-    if (nowDt >= ren) return { portal_status: 'EXPIRED', pos_status: 'EXPIRED_GRACE', grace_deadline_at: grace.toISOString().replace(/\.\d{3}Z$/, 'Z') };
-    return { portal_status: 'ACTIVE', pos_status: 'ACTIVE', grace_deadline_at: grace.toISOString().replace(/\.\d{3}Z$/, 'Z') };
+    if (nowDt >= grace) return { portal_status: 'DISCONNECTED', pos_status: 'DISCONNECTED', grace_deadline_at: grace.toISOString().replace(/\.\d{3}Z$/, 'Z'), cycle_code: cycleCode, is_lifetime: false };
+    if (nowDt >= ren) return { portal_status: 'EXPIRED', pos_status: 'EXPIRED_GRACE', grace_deadline_at: grace.toISOString().replace(/\.\d{3}Z$/, 'Z'), cycle_code: cycleCode, is_lifetime: false };
+    return { portal_status: 'ACTIVE', pos_status: 'ACTIVE', grace_deadline_at: grace.toISOString().replace(/\.\d{3}Z$/, 'Z'), cycle_code: cycleCode, is_lifetime: false };
   }
 
   function signRow(lic, nowDt = new Date()) {
@@ -301,14 +414,16 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
       activated_at: lic.activated_at,
       anon_company_id: lic.anon_company_id,
       cert_version: lic.cert_version,
+      cycle_code: lc.cycle_code,
       grace_hours: lic.grace_hours,
+      is_lifetime: Boolean(lc.is_lifetime),
       iss: 'smeazy.structellect.co.ke',
       issued_at: nowDt.toISOString().replace(/\.\d{3}Z$/, 'Z'),
       license_id: lic.id,
       license_key_masked: lic.license_key_masked,
       plan_code: lic.plan_code,
       product_slug: lic.product_slug,
-      renewal_at: lic.renewal_at,
+      renewal_at: lc.is_lifetime ? null : lic.renewal_at,
       status: lc.pos_status,
     }, keypair.privateKey);
   }
@@ -326,14 +441,28 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
     ord.status = 'VERIFIED';
     ord.notes = `${ord.notes} | ${note}`;
 
+    const ordCycle = ord.cycle_code || 'annual';
+    const ordIsLifetime = Number(ord.is_lifetime || 0) === 1 || ordCycle === 'lifetime';
+    const ordMonths = ordIsLifetime ? 0 : Math.max(1, Number(ord.cycle_months || 12));
+
     if (ord.order_type === 'RENEWAL' && ord.target_license_id) {
       const lic = licenses.get(ord.target_license_id);
-      const now = new Date();
-      const base = lic.renewal_at && new Date(lic.renewal_at) > now ? lic.renewal_at : now.toISOString().replace(/\.\d{3}Z$/, 'Z');
-      lic.renewal_at = addCalendarMonths(base, lic.renewal_cycle_months || 12);
+      if (ordIsLifetime) {
+        lic.cycle_code = 'lifetime';
+        lic.renewal_cycle_months = 0;
+        lic.is_lifetime = 1;
+        lic.renewal_at = null;
+      } else {
+        const now = new Date();
+        const base = lic.renewal_at && new Date(lic.renewal_at) > now ? lic.renewal_at : now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+        lic.cycle_code = ordCycle;
+        lic.renewal_cycle_months = ordMonths;
+        lic.is_lifetime = 0;
+        lic.renewal_at = addCalendarMonths(base, ordMonths);
+      }
       lic.cert_version += 1;
-      lic.status = 'ACTIVE';
-      events.push({ license_id: lic.id, event_type: 'RENEWED', renewal_at: lic.renewal_at });
+      lic.status = lic.activated_at ? 'ACTIVE' : 'UNUSED';
+      events.push({ license_id: lic.id, event_type: 'RENEWED', renewal_at: lic.renewal_at, cycle_code: lic.cycle_code });
       enqueueBackup('LICENSE_RENEWED', { order: ord, license: lic });
       return { order: ord, license: lic };
     }
@@ -349,7 +478,9 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
       license_key_plain: plain,
       license_key_masked: maskLicenseKey(plain),
       plan_code: 'SMEAZY_POS_STANDARD',
-      renewal_cycle_months: 12,
+      cycle_code: ordCycle,
+      renewal_cycle_months: ordMonths,
+      is_lifetime: ordIsLifetime ? 1 : 0,
       status: 'UNUSED',
       activated_at: null,
       activation_date_locked: 0,
@@ -389,28 +520,101 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
       return sendJson(res, 200, agreement);
     }
 
-    // 2. Clickwrap checkout accept
+    // 1b. Admin catalog product save (enforces >= 1 enabled cycle to publish!)
+    if (req.method === 'POST' && url.pathname === '/wp-json/smeazy-catalog/v1/admin/products') {
+      if (!isAdmin) return sendJson(res, 403, { code: 'rest_forbidden' });
+      const slug = String(body.slug || 'demo-product').trim().toLowerCase();
+      const prod = {
+        id: body.id || products.size + 1,
+        slug,
+        title: body.title || slug,
+        status: body.status || 'publish',
+        cycles: body.cycles || {},
+      };
+      const summary = evaluateProductSummary(prod);
+      let warning = null;
+      if (prod.status === 'publish' && summary.enabled_count === 0) {
+        prod.status = 'draft';
+        warning = 'Cannot publish with zero enabled licensing cycles; reverted to draft.';
+      }
+      products.set(slug, prod);
+      return sendJson(res, 200, { product: prod, pricing: summary, warning });
+    }
+
+    // 1c. Public catalog listing & detail (strictly excludes 0-cycle products!)
+    if (req.method === 'GET' && url.pathname === '/wp-json/smeazy-catalog/v1/products') {
+      const nowDt = url.searchParams.get('_mock_now') ? new Date(url.searchParams.get('_mock_now')) : new Date();
+      const visible = [];
+      for (const p of products.values()) {
+        if (p.status !== 'publish') continue;
+        const summary = evaluateProductSummary(p, nowDt);
+        if (!summary.visible) continue;
+        visible.push({ id: p.id, slug: p.slug, title: p.title, pricing: summary });
+      }
+      return sendJson(res, 200, { products: visible });
+    }
+
+    // 2. Clickwrap checkout accept (strict server-side cycle & offer price recomputation!)
     if (req.method === 'POST' && url.pathname === '/wp-json/smeazy-licensing/v1/checkout/accept') {
       if (!userId) return sendJson(res, 401, { code: 'rest_not_logged_in', message: 'Login required' });
       if (body.accepted !== true) return sendJson(res, 422, { code: 'terms_not_accepted', message: 'Terms checkbox must be checked' });
       if (body.agreement_version !== agreement.version_code || body.content_sha256 !== agreement.content_sha256) {
         return sendJson(res, 422, { code: 'agreement_mismatch', message: 'Agreement version/SHA-256 mismatch' });
       }
+      const slug = String(body.product_slug || 'smeazy-pos');
+      const prod = products.get(slug);
+      const nowDt = body._mock_now ? new Date(body._mock_now) : new Date();
+      if (!prod) return sendJson(res, 404, { code: 'not_found', message: 'Product not found' });
+      const summary = evaluateProductSummary(prod, nowDt);
+      if (!summary.visible) return sendJson(res, 422, { code: 'product_unavailable', message: 'Product has no enabled cycles' });
+
+      if (body.order_type === 'RENEWAL' && body.target_license_id) {
+        const tgt = licenses.get(body.target_license_id);
+        if (tgt && (tgt.is_lifetime === 1 || tgt.cycle_code === 'lifetime')) {
+          return sendJson(res, 422, { code: 'already_lifetime', message: 'Lifetime licenses never expire' });
+        }
+      }
+
+      const reqCycle = String(body.cycle_code || body.cycle || '').trim().toLowerCase();
+      const useCycle = reqCycle || summary.default_cycle;
+      if (!summary.cycles[useCycle]) {
+        return sendJson(res, 422, { code: 'cycle_not_available', message: `Cycle ${useCycle} is not enabled` });
+      }
+      const sel = summary.cycles[useCycle];
       const orderId = crypto.randomUUID();
       const ord = {
         id: orderId,
         user_id: userId,
-        product_id: body.product_id ?? 1,
-        product_slug: body.product_slug ?? 'smeazy-pos',
+        product_id: prod.id,
+        product_slug: prod.slug,
         order_type: body.order_type ?? 'NEW_LICENSE',
         target_license_id: body.target_license_id ?? null,
         payment_provider: body.payment_provider ?? 'MANUAL_ADMIN',
         payment_ref: `SMZORD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+        cycle_code: sel.code,
+        cycle_months: sel.cycle_months,
+        is_lifetime: sel.is_lifetime,
+        regular_price_kes: sel.regular_price_kes,
+        discount_kes: sel.offer_active ? sel.discount_kes : 0,
+        offer_label: sel.offer_active ? sel.offer_label : null,
+        offer_valid_until: sel.offer_active ? sel.valid_until : null,
+        amount_kes: sel.final_price_kes,
         status: 'PENDING',
-        notes: '',
+        notes: `cycle:${sel.code}`,
       };
       orders.set(orderId, ord);
-      return sendJson(res, 201, { order_id: orderId, payment_ref: ord.payment_ref, status: 'PENDING' });
+      return sendJson(res, 201, {
+        order_id: orderId,
+        payment_ref: ord.payment_ref,
+        cycle_code: ord.cycle_code,
+        cycle_months: ord.cycle_months,
+        is_lifetime: ord.is_lifetime === 1,
+        regular_price_kes: ord.regular_price_kes,
+        discount_kes: ord.discount_kes,
+        amount_kes: ord.amount_kes,
+        offer_label: ord.offer_label,
+        status: 'PENDING',
+      });
     }
 
     // 3. Order status polling -> My Purchases redirect
@@ -441,18 +645,21 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
       return sendJson(res, 200, resFul);
     }
 
-    // 6. Admin Beta Provisioning (supports custom past activation date!)
+    // 6. Admin Beta Provisioning (supports custom past activation date & variable/lifetime cycles!)
     if (req.method === 'POST' && url.pathname === '/wp-json/smeazy-licensing/v1/admin/licenses/provision') {
       if (!isAdmin) return sendJson(res, 403, { code: 'rest_forbidden' });
       const plain = generateLicenseKey('SMZ');
       const licId = crypto.randomUUID();
       const orderId = crypto.randomUUID();
-      const cycle = Number(body.renewal_cycle_months || 12);
+      const reqCode = String(body.cycle_code || '').trim().toLowerCase();
+      const cdef = CYCLE_DEFS[reqCode] || (Number(body.renewal_cycle_months) === 0 ? CYCLE_DEFS.lifetime : Number(body.renewal_cycle_months) === 1 ? CYCLE_DEFS.monthly : Number(body.renewal_cycle_months) === 6 ? CYCLE_DEFS.semiannual : CYCLE_DEFS.annual);
+      const cycle = cdef.is_lifetime ? 0 : Number(body.renewal_cycle_months || cdef.cycle_months || 12);
+      const isLifetime = cdef.is_lifetime;
       const locked = Boolean(body.use_custom_activation_date && body.custom_activation_date);
       const actIso = locked ? new Date(body.custom_activation_date).toISOString().replace(/\.\d{3}Z$/, 'Z') : null;
-      const renIso = locked ? addCalendarMonths(actIso, cycle) : null;
+      const renIso = locked && !isLifetime ? addCalendarMonths(actIso, cycle) : null;
 
-      const ord = { id: orderId, user_id: Number(body.user_id), product_id: Number(body.product_id || 1), product_slug: body.product_slug || 'smeazy-pos', order_type: 'ADMIN_PROVISION', status: 'VERIFIED', license_id: licId };
+      const ord = { id: orderId, user_id: Number(body.user_id), product_id: Number(body.product_id || 1), product_slug: body.product_slug || 'smeazy-pos', order_type: 'ADMIN_PROVISION', cycle_code: cdef.code, cycle_months: cycle, is_lifetime: isLifetime, status: 'VERIFIED', license_id: licId };
       const lic = {
         id: licId,
         user_id: Number(body.user_id),
@@ -462,7 +669,9 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
         license_key_plain: plain,
         license_key_masked: maskLicenseKey(plain),
         plan_code: body.plan_code || 'SMEAZY_POS_STANDARD',
+        cycle_code: cdef.code,
         renewal_cycle_months: cycle,
+        is_lifetime: isLifetime,
         status: locked ? 'ACTIVE' : 'UNUSED',
         activated_at: actIso,
         activation_date_locked: locked ? 1 : 0,
@@ -549,7 +758,12 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
       if (!lic.company_hash) {
         lic.anon_company_id = lic.anon_company_id || `cmp_${crypto.randomBytes(6).toString('hex')}`;
         lic.company_hash = chash;
-        if (lic.activation_date_locked === 1 && lic.activated_at && lic.renewal_at) {
+        const isLifetime = Number(lic.is_lifetime || 0) === 1 || lic.cycle_code === 'lifetime';
+        if (isLifetime) {
+          lic.activated_at = lic.activation_date_locked === 1 && lic.activated_at ? lic.activated_at : nowIso;
+          lic.renewal_at = null;
+          events.push({ license_id: lic.id, event_type: lic.activation_date_locked === 1 ? 'ACTIVATED_BACKDATED_BIND' : 'ACTIVATED', activated_at: lic.activated_at, renewal_at: null });
+        } else if (lic.activation_date_locked === 1 && lic.activated_at && lic.renewal_at) {
           // CRITICAL: Preserve admin backdated activation & renewal dates verbatim!
           events.push({ license_id: lic.id, event_type: 'ACTIVATED_BACKDATED_BIND', activated_at: lic.activated_at, renewal_at: lic.renewal_at });
         } else {
@@ -567,8 +781,10 @@ export function createMockServer({ port = 0, keypair = generateEd25519Keypair(),
         license_id: lic.id,
         license_key_masked: lic.license_key_masked,
         anon_company_id: lic.anon_company_id,
+        cycle_code: lc.cycle_code,
+        is_lifetime: Boolean(lc.is_lifetime),
         activated_at: lic.activated_at,
-        renewal_at: lic.renewal_at,
+        renewal_at: lc.is_lifetime ? null : lic.renewal_at,
         grace_deadline_at: lc.grace_deadline_at,
         status: lc.pos_status,
         cert_version: lic.cert_version,

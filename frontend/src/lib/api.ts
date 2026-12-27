@@ -1,20 +1,49 @@
-import axios from 'axios'
+import axios, { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { useAuthStore } from '../hooks/useAuth'
+import {
+  getPairedHostUrl,
+  getRuntimeMode,
+  isAndroidRuntime,
+  isTauriRuntime,
+  isZeroPortMobileIpc,
+  normalizeHostUrl,
+  setPairedHostUrl,
+  setRuntimeMode,
+  type RuntimeMode,
+} from './runtimeMode'
 
-// ── Where is the server? ────────────────────────────────────────────────────
-// Every Tauri build (Windows and Android) carries its own backend on 127.0.0.1:8000:
-//   Windows: sidecar exe.  Android: smeazy-api embedded in the app (src-tauri/src/lib.rs).
-// A device can instead be PAIRED with another device's server (Join Existing Business,
-// the waiter-terminal mode). A paired address in localStorage always wins.
-// Plain browser/dev: VITE_API_URL or the /api proxy.
-export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-export const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
+// Re-export runtime helpers so existing imports continue working cleanly
+export {
+  getRuntimeMode,
+  setRuntimeMode,
+  getPairedHostUrl,
+  setPairedHostUrl,
+  isZeroPortMobileIpc,
+  type RuntimeMode,
+}
 
-const SERVER_KEY = 'smeazy-server-url'
-const LEGACY_IP_KEY = 'SMEAZY_PAIRED_IP'   // written by the earlier NetworkPairing.tsx
+export const isTauri = isTauriRuntime
+export const isAndroid = isAndroidRuntime
+
 const SUPA_CLOUD_KEY = 'smeazy-supabase-cloud'
+const REMOTE_LIVE_URL_KEY = 'smeazy-remote-live-url'
 const LOCAL_BASE = 'http://127.0.0.1:8000'
 const STARTED_AT = Date.now()
+
+export function getRemoteLiveUrl(): string | null {
+  try {
+    const v = localStorage.getItem(REMOTE_LIVE_URL_KEY)
+    return v && v.trim() ? v.trim().replace(/\/+$/, '') : null
+  } catch { return null }
+}
+
+export function setRemoteLiveUrl(url: string | null) {
+  try {
+    const clean = url?.trim() ? normalizeServerUrl(url) : null
+    if (clean) localStorage.setItem(REMOTE_LIVE_URL_KEY, clean)
+    else localStorage.removeItem(REMOTE_LIVE_URL_KEY)
+  } catch { /* storage unavailable */ }
+}
 
 export interface SupabaseCloudConfig {
   url: string
@@ -47,51 +76,248 @@ export function setSupabaseCloudConfig(cfg: SupabaseCloudConfig | null) {
 }
 
 export function getServerUrl(): string | null {
-  try {
-    const v = localStorage.getItem(SERVER_KEY)
-    if (v) return v
-    const legacy = localStorage.getItem(LEGACY_IP_KEY)
-    if (legacy) return `http://${legacy}:8000`
-  } catch { /* storage unavailable */ }
-  return null
-}
-export function setServerUrl(url: string | null) {
-  try {
-    localStorage.removeItem(LEGACY_IP_KEY)
-    url ? localStorage.setItem(SERVER_KEY, url) : localStorage.removeItem(SERVER_KEY)
-  } catch { /* storage unavailable */ }
+  return getPairedHostUrl()
 }
 
-/** "192.168.1.20" -> "http://192.168.1.20:8000". Accepts a pasted http://host[:port] too. */
+export function setServerUrl(url: string | null) {
+  if (url && url.trim()) {
+    setPairedHostUrl(url)
+    setRuntimeMode('LAN_CLIENT')
+  } else {
+    setPairedHostUrl(null)
+    if (getRuntimeMode() === 'LAN_CLIENT') {
+      setRuntimeMode(isTauriRuntime && isAndroidRuntime ? 'STANDALONE_MOBILE' : 'HOST_SERVER')
+    }
+  }
+}
+
 export function normalizeServerUrl(input: string): string {
-  let v = input.trim().replace(/\/+$/, '')
-  if (!v) return ''
-  if (!/^https?:\/\//i.test(v)) v = 'http://' + v
-  const hostPart = v.replace(/^https?:\/\//i, '')
-  if (!hostPart.includes(':')) v += ':8000'
-  return v
+  return normalizeHostUrl(input)
 }
 
 function resolveBase(): string {
-  const paired = getServerUrl()
-  if (paired) return paired
+  const mode = getRuntimeMode()
+  if (mode === 'LAN_CLIENT') {
+    const paired = getPairedHostUrl()
+    if (paired) return paired
+  }
+  if (isZeroPortMobileIpc()) {
+    return 'ipc://local'
+  }
   if (isTauri) return LOCAL_BASE
   return (import.meta as any).env?.VITE_API_URL ?? '/api'
 }
 
-/** Back-compat for code written against the guide's getApiBaseUrl()/apiFetch(). */
+function emitHostConnectivity(reachable: boolean, host?: string | null) {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent('smeazy:host-status', { detail: { reachable, host: host ?? getPairedHostUrl() } }))
+}
+
+interface TauriLocalApiResponse {
+  status: number
+  headers: Record<string, string>
+  body: string
+  is_base64: boolean
+}
+
+function serializeParams(params: any): string {
+  if (!params) return ''
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue
+    sp.append(k, String(v))
+  }
+  return sp.toString()
+}
+
+function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+async function invokeZeroPortIpc(
+  method: string,
+  path: string,
+  query: string,
+  headers: Record<string, string>,
+  body: string | null,
+): Promise<TauriLocalApiResponse> {
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke<TauriLocalApiResponse>('local_api_request', {
+    req: {
+      method: method.toUpperCase(),
+      path,
+      query: query || undefined,
+      headers,
+      body,
+      body_is_base64: false,
+    },
+  })
+}
+
+/**
+ * Unified Transport Adapter for Axios:
+ * - `STANDALONE_MOBILE` (Android Tauri): dispatches in-process via Tauri IPC `local_api_request` (ZERO port 8000!).
+ * - `HOST_SERVER` (Desktop Tauri / Linux / Dev): standard HTTP to `http://127.0.0.1:8000` (or `VITE_API_URL`).
+ * - `LAN_CLIENT` (Paired Wi-Fi terminal): HTTP to `pairedHostUrl` with host-reachability events.
+ */
+const defaultHttpAdapter = axios.getAdapter(axios.defaults.adapter)
+
+async function unifiedAxiosAdapter(config: InternalAxiosRequestConfig): Promise<AxiosResponse> {
+  if (!isZeroPortMobileIpc()) {
+    try {
+      const resp = await defaultHttpAdapter(config)
+      if (getRuntimeMode() === 'LAN_CLIENT') emitHostConnectivity(true)
+      return resp
+    } catch (err: any) {
+      if (getRuntimeMode() === 'LAN_CLIENT' && !err?.response) {
+        emitHostConnectivity(false)
+      }
+      throw err
+    }
+  }
+
+  // Zero-port in-process Tauri IPC on Standalone Mobile
+  const rawUrl = config.url ?? '/'
+  const [pathPart, inlineQuery = ''] = rawUrl.split('?')
+  const cleanPath = pathPart.startsWith('/') ? pathPart : `/${pathPart}`
+  const extraQuery = serializeParams(config.params)
+  const query = [inlineQuery, extraQuery].filter(Boolean).join('&')
+
+  const headers: Record<string, string> = {}
+  if (config.headers) {
+    const entries = typeof (config.headers as any).toJSON === 'function'
+      ? Object.entries((config.headers as any).toJSON())
+      : Object.entries(config.headers as any)
+    for (const [k, v] of entries) {
+      if (v !== undefined && v !== null) headers[k.toLowerCase()] = String(v)
+    }
+  }
+
+  let bodyStr: string | null = null
+  if (config.data !== undefined && config.data !== null) {
+    if (typeof config.data === 'string') {
+      bodyStr = config.data
+      if (!headers['content-type']) headers['content-type'] = 'text/plain; charset=utf-8'
+    } else {
+      bodyStr = JSON.stringify(config.data)
+      if (!headers['content-type']) headers['content-type'] = 'application/json'
+    }
+  }
+
+  let ipcResp: TauriLocalApiResponse
+  try {
+    ipcResp = await invokeZeroPortIpc(config.method ?? 'GET', cleanPath, query, headers, bodyStr)
+  } catch (e: any) {
+    const err = new AxiosError(
+      typeof e === 'string' ? e : e?.message || 'Local Android POS engine unavailable',
+      'ERR_NETWORK',
+      config,
+    )
+    throw err
+  }
+
+  let data: any
+  const ct = (ipcResp.headers['content-type'] || '').toLowerCase()
+  if (config.responseType === 'blob') {
+    const bytes = ipcResp.is_base64
+      ? base64ToUint8Array(ipcResp.body)
+      : new TextEncoder().encode(ipcResp.body)
+    data = new Blob([bytes.buffer as ArrayBuffer], { type: ct || 'application/octet-stream' })
+  } else if (ipcResp.is_base64) {
+    data = ipcResp.body
+  } else if (ct.includes('application/json') || ipcResp.body.trim().startsWith('{') || ipcResp.body.trim().startsWith('[')) {
+    try {
+      data = ipcResp.body ? JSON.parse(ipcResp.body) : null
+    } catch {
+      data = ipcResp.body
+    }
+  } else {
+    data = ipcResp.body
+  }
+
+  const response: AxiosResponse = {
+    data,
+    status: ipcResp.status,
+    statusText: ipcResp.status >= 200 && ipcResp.status < 300 ? 'OK' : 'Error',
+    headers: AxiosHeaders.from(ipcResp.headers),
+    config,
+  }
+
+  if (ipcResp.status >= 200 && ipcResp.status < 300) {
+    return response
+  }
+
+  throw new AxiosError(
+    data?.error?.message || `Request failed with status code ${ipcResp.status}`,
+    ipcResp.status >= 500 ? AxiosError.ERR_BAD_RESPONSE : AxiosError.ERR_BAD_REQUEST,
+    config,
+    undefined,
+    response,
+  )
+}
+
+/** Back-compat unified fetch helper routing all 3 runtime modes transparently. */
 export const getApiBaseUrl = resolveBase
-export const apiFetch = async (endpoint: string, options: RequestInit = {}) => {
+export const apiFetch = async (endpoint: string, options: RequestInit = {}): Promise<Response> => {
   const token = useAuthStore.getState().token
-  const headers = {
+  const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(options.headers as Record<string, string> | undefined),
+    ...((options.headers as Record<string, string>) || {}),
   }
+
+  if (isZeroPortMobileIpc()) {
+    const [pathPart, query = ''] = endpoint.split('?')
+    const body = typeof options.body === 'string' ? options.body : options.body ? String(options.body) : null
+    const ipcResp = await invokeZeroPortIpc(options.method || 'GET', pathPart, query, headers, body)
+    const rawBody = ipcResp.is_base64 ? base64ToUint8Array(ipcResp.body) : ipcResp.body
+    return new Response(rawBody as BodyInit, { status: ipcResp.status, headers: ipcResp.headers })
+  }
+
   return fetch(`${resolveBase()}${endpoint}`, { ...options, headers })
 }
 
-export const api = axios.create({ baseURL: resolveBase(), timeout: 15000 })
+/**
+ * Cross-platform file export helper (CSV / receipt exports):
+ * Uses Tauri Save Dialog + FS plugin when running inside Tauri (including Android WebView),
+ * falling back to standard browser anchor blob download on web/demo.
+ */
+export async function saveOrDownloadBlob(blob: Blob, filename: string): Promise<void> {
+  if (isTauriRuntime) {
+    try {
+      const [{ save }, { writeFile }] = await Promise.all([
+        import('@tauri-apps/plugin-dialog'),
+        import('@tauri-apps/plugin-fs'),
+      ])
+      const target = await save({ defaultPath: filename })
+      if (target) {
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        await writeFile(target, bytes)
+        return
+      }
+      return
+    } catch {
+      // Fall back to WebView blob anchor if native dialog is unavailable on this Android build
+    }
+  }
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 4000)
+}
+
+export const api = axios.create({
+  baseURL: resolveBase(),
+  timeout: 15000,
+  adapter: unifiedAxiosAdapter,
+})
 
 api.interceptors.request.use((config) => {
   config.baseURL = resolveBase()
@@ -103,8 +329,7 @@ api.interceptors.request.use((config) => {
 const isLocalBase = (b?: string) => !!b && /^http:\/\/(127\.0\.0\.1|localhost)(:|$)/.test(b)
 
 api.interceptors.response.use(r => r, async err => {
-  // The embedded Android backend starts a moment after the webview. During the first
-  // seconds a refused connection is expected, so retry quietly instead of failing the screen.
+  // Desktop sidecar may take ~1-2s to listen right after app launch; retry quietly during boot window.
   const cfg: any = err.config
   if (cfg && !err.response && err.code === 'ERR_NETWORK' && isLocalBase(cfg.baseURL)
       && Date.now() - STARTED_AT < 20000 && (cfg.__retry ?? 0) < 10) {
@@ -131,9 +356,13 @@ export function apiErrorMessage(err: any, fallback: string): string {
   const serverMsg = err?.response?.data?.error?.message
   if (serverMsg) return serverMsg
   if (!err?.response) {
-    return getServerUrl()
-      ? 'Cannot reach the main PC. Check the Wi-Fi connection and that SMEazy POS is running there.'
-      : 'Cannot reach the SMEazy backend on this device. Close and reopen the app.'
+    if (getRuntimeMode() === 'LAN_CLIENT') {
+      return `Cannot reach the Host Server (${getPairedHostUrl() ?? 'paired PC'}). Check Wi-Fi and that SMEazy POS is running on the host.`
+    }
+    if (isZeroPortMobileIpc()) {
+      return err?.message || 'Local Android database engine error. Close and reopen SMEazy POS.'
+    }
+    return 'Cannot reach the SMEazy backend on this device. Close and reopen the app.'
   }
   return fallback
 }
@@ -146,12 +375,55 @@ export interface ServerInfo {
   business: { id: string; name: string; industry_package: string; logo_url?: string | null } | null
 }
 
-/** Ask a candidate address whether it is a SMEazy server. Uses a bare axios call so no auth/base is applied. */
+export interface HostHealthCheckResult {
+  url: string
+  latencyMs: number
+  status: string
+  version: string
+  runtimeMode?: string
+  business: { id: string; name: string; industry_package: string; logo_url?: string | null } | null
+  info: ServerInfo
+}
+
+/** Ask a candidate address whether it is a SMEazy server via /discovery. */
 export async function probeServer(address: string, timeoutMs = 5000): Promise<{ url: string; info: ServerInfo }> {
   const url = normalizeServerUrl(address)
   const res = await axios.get(`${url}/discovery`, { timeout: timeoutMs })
   if (res.data?.app !== 'smeazy-pos') throw new Error('NOT_SMEAZY')
   return { url, info: res.data as ServerInfo }
+}
+
+/** Full connection diagnostics calling GET /health + GET /discovery with latency measurement. */
+export async function testHostHealth(address: string, timeoutMs = 5000): Promise<HostHealthCheckResult> {
+  const url = normalizeServerUrl(address)
+  const t0 = performance.now()
+  const healthRes = await axios.get(`${url}/health`, { timeout: timeoutMs })
+  const latencyMs = Math.max(1, Math.round(performance.now() - t0))
+  const h = healthRes.data || {}
+  if (h.status !== 'healthy') throw new Error('NOT_SMEAZY')
+  let info: ServerInfo
+  try {
+    const disc = await axios.get(`${url}/discovery`, { timeout: timeoutMs })
+    if (disc.data?.app !== 'smeazy-pos') throw new Error('NOT_SMEAZY')
+    info = disc.data as ServerInfo
+  } catch {
+    info = {
+      app: 'smeazy-pos',
+      version: h.version || '4.2.0',
+      port: String(h.port || '8000'),
+      addresses: [],
+      business: h.business ?? null,
+    }
+  }
+  return {
+    url,
+    latencyMs,
+    status: h.status || 'healthy',
+    version: info.version || h.version || '4.2.0',
+    runtimeMode: h.runtime_mode,
+    business: info.business ?? h.business ?? null,
+    info,
+  }
 }
 
 export const authApi = {
@@ -398,13 +670,39 @@ export const analyticsApi = {
 }
 
 export const syncApi = {
-  status:    () => api.get('/sync/status'),
-  test:      (d?: { supabase_url?: string; supabase_key?: string }) => api.post('/sync/test', d ?? {}),
-  push:      () => api.post('/sync/push', {}, { timeout: 120000 }),
-  pull:      () => api.post('/sync/pull', {}, { timeout: 120000 }),
-  full:      () => api.post('/sync/full', {}, { timeout: 180000 }),
-  bootstrap: (d: { supabase_url: string; supabase_key: string; auto_sync?: boolean }) =>
-    api.post('/sync/bootstrap', d, { timeout: 180000 }),
+  status:       () => api.get('/sync/status'),
+  getConfig:    () => api.get('/sync/config'),
+  updateConfig: (d: {
+    supabase_url?: string
+    supabase_anon_key?: string
+    sync_enabled?: boolean
+    runtime_mode?: RuntimeMode
+    device_name?: string
+    auth_email?: string
+    auth_password?: string
+  }) => api.put('/sync/config', d),
+  disconnect:   () => api.post('/sync/disconnect', {}),
+  listOutbox:   (params?: { status?: string; limit?: number }) => api.get('/sync/outbox', { params }),
+  retryFailed:  () => api.post('/sync/retry-failed', {}),
+  pushNow:      () => api.post('/sync/push-now', {}, { timeout: 60000 }),
+  pullNow:      () => api.post('/sync/pull-now', {}, { timeout: 60000 }),
+  backupNow:    () => api.post('/sync/backup-now', {}, { timeout: 120000 }),
+  listBackups:  () => api.get('/sync/backups'),
+  restoreBackup:(d: { storage_path: string; expected_sha256?: string }) =>
+    api.post('/sync/restore', d, { timeout: 180000 }),
+  test:         (d?: { supabase_url?: string; supabase_key?: string; auth_email?: string; auth_password?: string }) =>
+    api.post('/sync/test', d ?? {}),
+  push:         () => api.post('/sync/push', {}, { timeout: 120000 }),
+  pull:         () => api.post('/sync/pull', {}, { timeout: 120000 }),
+  full:         () => api.post('/sync/full', {}, { timeout: 180000 }),
+  bootstrap:    (d: {
+    supabase_url: string
+    supabase_key: string
+    auth_email?: string
+    auth_password?: string
+    auto_sync?: boolean
+    runtime_mode?: RuntimeMode
+  }) => api.post('/sync/bootstrap', d, { timeout: 180000 }),
 }
 
 export const licenseApi = {
@@ -412,4 +710,28 @@ export const licenseApi = {
   refresh:          () => api.post('/license/refresh', {}),
   applyToken:       (token: string) => api.post('/license/apply-token', { token }),
   activateExisting: (license_key: string) => api.post('/license/activate-existing', { license_key }),
+}
+
+export const staffRfidApi = {
+  listTags: () => api.get('/staff/rfid/tags'),
+  prepare:  (userId: string, d: { card_uid: string; chip_type?: string }) =>
+    api.post(`/staff/${userId}/rfid/prepare`, d),
+  bind:     (userId: string, d: { card_uid: string; chip_type?: string; token_hex?: string; label?: string }) =>
+    api.post(`/staff/${userId}/rfid/bind`, d),
+  revoke:   (tagId: string) => api.post(`/staff/rfid/tags/${tagId}/revoke`, {}),
+}
+
+export const shiftsApi = {
+  list:           (params?: { status?: string; user_id?: string; start_date?: string; end_date?: string; limit?: number }) =>
+    api.get('/shifts', { params }),
+  listActive:     () => api.get('/shifts/active'),
+  rfidTap:        (d: { card_uid: string; block4_token_hex?: string; chip_type?: string; notes?: string }) =>
+    api.post('/shifts/rfid-tap', d),
+  publicRfidTap:  (d: { business_id: string; card_uid: string; block4_token_hex?: string; chip_type?: string; notes?: string }) =>
+    api.post('/auth/rfid-shift-tap', d),
+  manualClockIn:  (d: { user_id: string; notes?: string }) => api.post('/shifts/manual-clock-in', d),
+  manualClockOut: (shiftId: string, notes?: string) =>
+    api.post(`/shifts/${shiftId}/manual-clock-out`, { notes }),
+  exportCsv:      (params?: { status?: string; user_id?: string; start_date?: string; end_date?: string }) =>
+    api.get('/shifts/export', { params, responseType: 'blob' }),
 }

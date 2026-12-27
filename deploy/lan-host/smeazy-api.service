@@ -1,0 +1,28 @@
+[Unit]
+Description=SMEazy POS Offline-First LAN Host API (v4.2.0)
+Documentation=https://smeazy.structellect.co.ke
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smeazy
+Group=smeazy
+WorkingDirectory=/var/lib/smeazy
+EnvironmentFile=/etc/smeazy/smeazy.env
+ExecStart=/usr/local/bin/smeazy-api
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGINT
+LimitNOFILE=65536
+
+# Filesystem & privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/smeazy
+
+[Install]
+WantedBy=multi-user.target

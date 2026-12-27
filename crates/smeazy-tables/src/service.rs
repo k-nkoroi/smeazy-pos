@@ -347,24 +347,27 @@ impl TablesService {
 
         let mut tx = self.db.begin().await.map_err(ApiError::from)?;
         // Move all items from source order to target order, then close source
-        let source_order = sqlx::query_as::<_, (String,)>(
-            "SELECT id FROM pos_orders WHERE table_id=? AND business_id=? AND status='open' LIMIT 1",
+        let source_order = sqlx::query_as::<_, (String, f64)>(
+            "SELECT id, discount FROM pos_orders WHERE table_id=? AND business_id=? AND status='open' LIMIT 1",
         )
         .bind(&req.source_table_id).bind(business_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::from)?;
-        let target_order = sqlx::query_as::<_, (String, f64)>(
-            "SELECT id, total_amount FROM pos_orders WHERE table_id=? AND business_id=? AND status='open' LIMIT 1",
+        let target_order = sqlx::query_as::<_, (String, f64, f64)>(
+            "SELECT id, total_amount, discount FROM pos_orders WHERE table_id=? AND business_id=? AND status='open' LIMIT 1",
         )
         .bind(&req.target_table_id).bind(business_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ApiError::from)?;
 
-        if let (Some((src_id,)), Some((tgt_id, _tgt_total))) = (source_order, target_order) {
-            let src_total: f64 = sqlx::query_scalar("SELECT COALESCE(SUM((quantity * unit_price) - discount), 0) FROM pos_order_items WHERE order_id=?")
-                .bind(&src_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+        if let (Some((src_id, src_discount)), Some((tgt_id, _tgt_total, tgt_discount))) = (source_order, target_order) {
+            let src_total: f64 = sqlx::query_scalar(
+                "SELECT COALESCE(ROUND(SUM(MAX(0.0, (quantity * unit_price) - MIN(MAX(discount, 0.0), quantity * unit_price))), 2), 0.0)
+                 FROM pos_order_items WHERE order_id=?",
+            )
+            .bind(&src_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
             // Move items
             sqlx::query("UPDATE pos_order_items SET order_id=? WHERE order_id=?")
                 .bind(&tgt_id)
@@ -372,14 +375,21 @@ impl TablesService {
                 .execute(&mut *tx)
                 .await
                 .map_err(ApiError::from)?;
-            // Update target total
-            sqlx::query("UPDATE pos_orders SET total_amount = ROUND(total_amount + ?, 2) WHERE id=?")
-                .bind(src_total)
+            // Recompute target total authoritatively from its merged line items (prevents total_amount / ghost-discount drift)
+            let new_tgt_total: f64 = sqlx::query_scalar(
+                "SELECT COALESCE(ROUND(SUM(MAX(0.0, (quantity * unit_price) - MIN(MAX(discount, 0.0), quantity * unit_price))), 2), 0.0)
+                 FROM pos_order_items WHERE order_id=?",
+            )
+            .bind(&tgt_id).fetch_one(&mut *tx).await.map_err(ApiError::from)?;
+            let merged_discount = ((tgt_discount.max(0.0) + src_discount.max(0.0)).min(new_tgt_total) * 100.0).round() / 100.0;
+            sqlx::query("UPDATE pos_orders SET total_amount=?, discount=? WHERE id=?")
+                .bind(new_tgt_total)
+                .bind(merged_discount)
                 .bind(&tgt_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(ApiError::from)?;
-            // Close source order
+            // Close source order cleanly
             sqlx::query(
                 "UPDATE pos_orders SET status='merged', closed_at=datetime('now') WHERE id=?",
             )

@@ -1,6 +1,6 @@
 [package]
 name = "smeazy-api"
-version = "4.0.0"
+version = "4.3.0"
 edition = "2021"
 
 [lib]
@@ -14,8 +14,10 @@ path = "src/main.rs"
 [dependencies]
 tokio            = { workspace = true }
 axum             = { workspace = true }
-tower            = { workspace = true }
+tower            = { workspace = true, features = ["util"] }
 tower-http       = { workspace = true }
+http-body-util   = { workspace = true }
+flate2           = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
 uuid             = { workspace = true }
@@ -27,6 +29,12 @@ tracing          = { workspace = true }
 tracing-subscriber = { workspace = true }
 sqlx             = { workspace = true }
 dotenvy          = { workspace = true }
+ring             = { workspace = true }
+hmac             = { workspace = true }
+sha2             = { workspace = true }
+base64           = { workspace = true }
+hex              = { workspace = true }
+rand             = { workspace = true }
 reqwest          = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 smeazy-domain    = { workspace = true }
 smeazy-common    = { workspace = true }
