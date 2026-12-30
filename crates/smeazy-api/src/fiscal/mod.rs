@@ -173,6 +173,7 @@ struct OutboxRow {
     pub etims_qr_url: Option<String>,
     pub kra_invoice_number: Option<String>,
     pub kra_receipt_number: Option<String>,
+    #[allow(dead_code)]
     pub kra_receipt_signature: Option<String>,
     pub credit_note_reason_code: Option<String>,
     pub catering_levy_amount: f64,

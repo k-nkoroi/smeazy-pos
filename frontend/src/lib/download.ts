@@ -15,7 +15,7 @@ export const CSV_FILE_ACCEPT = isAndroidUa
   ? '*/*'
   : '.csv,text/csv,text/comma-separated-values,application/csv,application/vnd.ms-excel,text/plain'
 
-/** Client-side validation for a chosen CSV file (guards against accidentally selecting images/PDFs when accept="*/*" is used on Android). */
+// Client-side validation for a chosen CSV file (guards against accidentally selecting images/PDFs when wildcard accept is used on Android).
 export async function readAndValidateCsvFile(file: File): Promise<string> {
   const name = (file.name || '').trim()
   const lower = name.toLowerCase()
