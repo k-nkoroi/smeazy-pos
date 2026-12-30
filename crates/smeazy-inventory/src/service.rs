@@ -671,137 +671,849 @@ impl InventoryService {
         Ok(())
     }
 
-    // ── CSV import/export ───────────────────────────────────────────────────
-    pub async fn import_csv(&self, business_id: &str, csv_content: &str) -> Result<ImportResult, ApiError> {
-        let mut rdr = csv::Reader::from_reader(csv_content.as_bytes());
-        let headers = rdr.headers().map_err(|e| ApiError::bad_request(format!("Invalid CSV: {e}")))?.clone();
-        let is_woocommerce = headers.iter().any(|h| h == "Regular price" || h == "Categories");
-        let mut imported = 0usize; let mut updated = 0usize; let mut skipped = 0usize; let mut errors: Vec<String> = Vec::new();
+    // ── CSV import/export (Split Products, Ingredients & Recipes + Legacy) ──
+    fn strip_utf8_bom(raw: &str) -> &str {
+        raw.strip_prefix('\u{feff}').unwrap_or(raw)
+    }
 
-        for (idx, result) in rdr.records().enumerate() {
-            let record = match result { Ok(r) => r, Err(e) => { errors.push(format!("Row {}: {}", idx+2, e)); skipped += 1; continue; } };
-            let get = |field: &str| -> Option<String> {
-                headers.iter().position(|h| h == field).and_then(|i| record.get(i)).filter(|s| !s.is_empty()).map(|s| s.to_string())
-            };
-            let (name, category_name, sale_price, cost_price, stock_qty, reorder_level, image_url, tags, legacy_id, sku_hint, item_type_hint) = if is_woocommerce {
-                let name = match get("Name") { Some(n) => n, None => { skipped += 1; continue; } };
-                (name, get("Categories"),
-                 get("Regular price").and_then(|s| s.parse::<f64>().ok()),
-                 get("Cost").and_then(|s| s.parse::<f64>().ok()),
-                 get("Stock").and_then(|s| s.parse::<f64>().ok()),
-                 get("Low stock amount").and_then(|s| s.parse::<f64>().ok()),
-                 get("Images"), get("Tags"), get("ID"), get("SKU"), None)
-            } else {
-                let name = match get("name") { Some(n) => n, None => { skipped += 1; continue; } };
-                (name, get("category"),
-                 get("sale_price").and_then(|s| s.parse::<f64>().ok()),
-                 get("cost_price").and_then(|s| s.parse::<f64>().ok()),
-                 get("stock_qty").and_then(|s| s.parse::<f64>().ok()),
-                 get("reorder_level").and_then(|s| s.parse::<f64>().ok()),
-                 get("image_url"), get("tags"), get("legacy_id"), get("sku"), get("item_type"))
-            };
-            if name.trim().is_empty() { skipped += 1; continue; }
-
-            let category_id = if let Some(cat_name) = &category_name {
-                if !cat_name.is_empty() {
-                    let existing = sqlx::query_scalar::<_, String>(
-                        "SELECT id FROM product_categories WHERE business_id=? AND name=?")
-                        .bind(business_id).bind(cat_name).fetch_optional(&self.db).await.map_err(ApiError::from)?;
-                    if let Some(cid) = existing { Some(cid) } else {
-                        let cid = Uuid::new_v4().to_string();
-                        sqlx::query("INSERT OR IGNORE INTO product_categories (id,business_id,name,color,sort_order,is_active) VALUES (?,?,?,'#6366f1',0,1)")
-                            .bind(&cid).bind(business_id).bind(cat_name)
-                            .execute(&self.db).await.map_err(ApiError::from)?;
-                        Some(cid)
+    fn csv_col_value(headers: &csv::StringRecord, record: &csv::StringRecord, aliases: &[&str]) -> Option<String> {
+        for alias in aliases {
+            if let Some(pos) = headers.iter().position(|h| h.trim().eq_ignore_ascii_case(alias)) {
+                if let Some(val) = record.get(pos) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
                     }
-                } else { None }
-            } else { None };
-
-            let sku = match sku_hint {
-                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-                _ => {
-                    let words: Vec<&str> = name.split_whitespace().collect();
-                    let prefix: String = words.iter().take(3).map(|w| &w[..w.len().min(3)]).collect::<Vec<_>>().join("").to_uppercase();
-                    format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..6].to_uppercase())
-                }
-            };
-            // Products are the default for CSV import; a row can opt into 'assembly'
-            // (ingredient) via an optional item_type column.
-            let item_type = match item_type_hint.as_deref() {
-                Some("assembly") => "assembly",
-                _ => "product",
-            };
-
-            // Match existing items by SKU (not name) so re-importing the same
-            // catalogue updates prices/stock instead of silently skipping or duplicating.
-            let existing = sqlx::query_as::<_, (String, f64)>(
-                "SELECT id, quantity_on_hand FROM inventory_items WHERE business_id=? AND sku=?")
-                .bind(business_id).bind(&sku).fetch_optional(&self.db).await.map_err(ApiError::from)?;
-
-            if let Some((item_id, old_qty)) = existing {
-                // ── UPDATE existing item (prices, stock levels, category, etc.) ──
-                let new_qty = stock_qty.unwrap_or(old_qty);
-                match sqlx::query(
-                    "UPDATE inventory_items SET name=?, category_id=COALESCE(?,category_id), quantity_on_hand=?,
-                     reorder_level=COALESCE(?,reorder_level), cost_price=COALESCE(?,cost_price), sale_price=COALESCE(?,sale_price),
-                     image_url=COALESCE(?,image_url), tags=COALESCE(?,tags), legacy_pos_id=COALESCE(?,legacy_pos_id),
-                     updated_at=datetime('now') WHERE id=?")
-                    .bind(&name).bind(&category_id).bind(new_qty)
-                    .bind(reorder_level).bind(cost_price).bind(sale_price)
-                    .bind(&image_url).bind(&tags).bind(&legacy_id)
-                    .bind(&item_id)
-                    .execute(&self.db).await
-                {
-                    Ok(_) => {
-                        updated += 1;
-                        // Preserve the transaction-driven stock audit trail: log the
-                        // net stock-level change from this import as a movement.
-                        let delta = new_qty - old_qty;
-                        if delta.abs() > 0.0001 {
-                            let _ = sqlx::query("INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'adjustment',?,?)")
-                                .bind(Uuid::new_v4().to_string()).bind(&item_id).bind(delta).bind("CSV import stock sync")
-                                .execute(&self.db).await;
-                        }
-                    }
-                    Err(e) => { errors.push(format!("'{}': {}", name, e)); skipped += 1; }
-                }
-            } else {
-                // ── INSERT new item ──
-                let item_id = Uuid::new_v4().to_string();
-                match sqlx::query("INSERT INTO inventory_items (id,business_id,category_id,sku,name,item_type,quantity_on_hand,reorder_level,cost_price,sale_price,image_url,tags,track_inventory,is_active,legacy_pos_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,1,?)")
-                    .bind(&item_id).bind(business_id).bind(&category_id).bind(&sku).bind(&name).bind(item_type)
-                    .bind(stock_qty.unwrap_or(0.0)).bind(reorder_level.unwrap_or(5.0))
-                    .bind(cost_price).bind(sale_price).bind(&image_url).bind(&tags).bind(&legacy_id)
-                    .execute(&self.db).await {
-                    Ok(_) => imported += 1,
-                    Err(e) => { errors.push(format!("'{}': {}", name, e)); skipped += 1; }
                 }
             }
         }
-        Ok(ImportResult { imported, updated, skipped, errors })
+        None
     }
 
-    pub async fn export_csv(&self, business_id: &str) -> Result<String, ApiError> {
-        let items = self.list_items_filtered_ext(business_id, None, None, true).await?;
+    fn parse_bool_flag(raw: Option<&str>) -> bool {
+        matches!(
+            raw.unwrap_or("").trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "y"
+        )
+    }
+
+    fn parse_production_mode(raw: Option<&str>) -> &'static str {
+        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "staged" => "staged",
+            _ => "one_step",
+        }
+    }
+
+    fn generate_sku_from_name(name: &str, prefix_hint: &str) -> String {
+        let words: Vec<&str> = name.split_whitespace().collect();
+        let slug: String = words
+            .iter()
+            .take(3)
+            .map(|w| w.chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("")
+            .to_ascii_uppercase();
+        let head = if slug.is_empty() { prefix_hint.to_string() } else { slug };
+        format!("{}-{}", head, &Uuid::new_v4().to_string()[..6].to_ascii_uppercase())
+    }
+
+    async fn resolve_or_create_category_id(&self, business_id: &str, cat_name: &str) -> Result<Option<String>, ApiError> {
+        let clean = cat_name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let existing = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM product_categories WHERE business_id=? AND LOWER(name)=LOWER(?) LIMIT 1",
+        )
+        .bind(business_id)
+        .bind(clean)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+        if let Some(cid) = existing {
+            return Ok(Some(cid));
+        }
+        let cid = Uuid::new_v4().to_string();
+        let dept: Option<&str> = if clean.eq_ignore_ascii_case("kitchen") {
+            Some("Kitchen")
+        } else {
+            None
+        };
+        sqlx::query(
+            "INSERT OR IGNORE INTO product_categories (id,business_id,name,color,sort_order,is_active,department)
+             VALUES (?,?,?,'#6366f1',0,1,?)",
+        )
+        .bind(&cid)
+        .bind(business_id)
+        .bind(clean)
+        .bind(dept)
+        .execute(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+        let resolved = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM product_categories WHERE business_id=? AND LOWER(name)=LOWER(?) LIMIT 1",
+        )
+        .bind(business_id)
+        .bind(clean)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+        Ok(resolved.or(Some(cid)))
+    }
+
+    /// Resolve a new `inventory_items.id` preferring caller-supplied `csv_id` when not already taken by another business.
+    async fn allocate_item_id(&self, csv_id: Option<&str>) -> Result<String, ApiError> {
+        if let Some(raw) = csv_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM inventory_items WHERE id=?)")
+                .bind(raw)
+                .fetch_one(&self.db)
+                .await
+                .map_err(ApiError::from)?;
+            if !taken {
+                return Ok(raw.to_string());
+            }
+        }
+        Ok(Uuid::new_v4().to_string())
+    }
+
+    /// Resolve an existing inventory item by `id`, `legacy_pos_id`, `sku`, or case-insensitive `name`.
+    async fn find_existing_item_for_csv(
+        &self,
+        business_id: &str,
+        item_type: &str,
+        csv_id: Option<&str>,
+        sku: Option<&str>,
+        name: &str,
+    ) -> Result<Option<(String, f64)>, ApiError> {
+        if let Some(cid) = csv_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let by_id = sqlx::query_as::<_, (String, f64)>(
+                "SELECT id, quantity_on_hand FROM inventory_items
+                 WHERE business_id=? AND (id=? OR legacy_pos_id=?) LIMIT 1",
+            )
+            .bind(business_id)
+            .bind(cid)
+            .bind(cid)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(ApiError::from)?;
+            if by_id.is_some() {
+                return Ok(by_id);
+            }
+        }
+        if let Some(s) = sku.map(str::trim).filter(|s| !s.is_empty()) {
+            let by_sku = sqlx::query_as::<_, (String, f64)>(
+                "SELECT id, quantity_on_hand FROM inventory_items
+                 WHERE business_id=? AND sku=? LIMIT 1",
+            )
+            .bind(business_id)
+            .bind(s)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(ApiError::from)?;
+            if by_sku.is_some() {
+                return Ok(by_sku);
+            }
+        }
+        sqlx::query_as::<_, (String, f64)>(
+            "SELECT id, quantity_on_hand FROM inventory_items
+             WHERE business_id=? AND item_type=? AND LOWER(name)=LOWER(?) LIMIT 1",
+        )
+        .bind(business_id)
+        .bind(item_type)
+        .bind(name.trim())
+        .fetch_optional(&self.db)
+        .await
+        .map_err(ApiError::from)
+    }
+
+    /// Separate Products CSV import (`id,name,category,sku,sale_price,cost_price,stock_qty,reorder_level,is_assembled,production_mode,image_url,tags`)
+    /// with full backward compatibility for WooCommerce & legacy flat CSVs.
+    pub async fn import_products_csv(&self, business_id: &str, csv_content: &str) -> Result<ImportResult, ApiError> {
+        let cleaned = Self::strip_utf8_bom(csv_content);
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(cleaned.as_bytes());
+        let headers = rdr.headers().map_err(|e| ApiError::bad_request(format!("Invalid CSV: {e}")))?.clone();
+        let is_woocommerce = headers.iter().any(|h| h.trim() == "Regular price" || h.trim() == "Categories");
+
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for (idx, result) in rdr.records().enumerate() {
+            let row_no = idx + 2;
+            let record = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("Row {}: {}", row_no, e));
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let get = |aliases: &[&str]| Self::csv_col_value(&headers, &record, aliases);
+
+            let (csv_id, name, category_name, sku_hint, sale_price, cost_price, stock_qty, reorder_level, is_assembled_raw, prod_mode_raw, image_url, tags, item_type_hint) =
+                if is_woocommerce {
+                    let Some(name) = get(&["Name", "name"]) else { skipped += 1; continue; };
+                    (
+                        get(&["ID", "id"]),
+                        name,
+                        get(&["Categories", "category"]),
+                        get(&["SKU", "sku"]),
+                        get(&["Regular price", "sale_price"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["Cost", "cost_price"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["Stock", "stock_qty"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["Low stock amount", "reorder_level"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["is_assembled"]),
+                        get(&["production_mode", "production_type"]),
+                        get(&["Images", "image_url"]),
+                        get(&["Tags", "tags"]),
+                        get(&["item_type"]),
+                    )
+                } else {
+                    let Some(name) = get(&["name", "Name"]) else { skipped += 1; continue; };
+                    (
+                        get(&["id", "ID", "legacy_id"]),
+                        name,
+                        get(&["category", "Categories"]),
+                        get(&["sku", "SKU"]),
+                        get(&["sale_price", "Regular price"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["cost_price", "Cost"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["stock_qty", "Stock", "quantity"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["reorder_level", "Low stock amount"]).and_then(|s| s.parse::<f64>().ok()),
+                        get(&["is_assembled"]),
+                        get(&["production_mode", "production_type"]),
+                        get(&["image_url", "Images"]),
+                        get(&["tags", "Tags"]),
+                        get(&["item_type"]),
+                    )
+                };
+
+            if name.trim().is_empty() {
+                skipped += 1;
+                continue;
+            }
+
+            let item_type = match item_type_hint.as_deref() {
+                Some(t) if t.eq_ignore_ascii_case("assembly") => "assembly",
+                _ => "product",
+            };
+            let is_assembled_i = if Self::parse_bool_flag(is_assembled_raw.as_deref()) { 1i64 } else { 0i64 };
+            let production_type = Self::parse_production_mode(prod_mode_raw.as_deref());
+
+            let category_id = match category_name.as_deref() {
+                Some(c) if !c.trim().is_empty() => self.resolve_or_create_category_id(business_id, c).await?,
+                _ => None,
+            };
+
+            let existing = self
+                .find_existing_item_for_csv(business_id, item_type, csv_id.as_deref(), sku_hint.as_deref(), &name)
+                .await?;
+
+            if let Some((item_id, old_qty)) = existing {
+                let new_qty = stock_qty.unwrap_or(old_qty);
+                let assembled_opt = is_assembled_raw.as_deref().map(|v| if Self::parse_bool_flag(Some(v)) { 1i64 } else { 0i64 });
+                let prod_opt = prod_mode_raw.as_deref().map(|v| Self::parse_production_mode(Some(v)));
+
+                match sqlx::query(
+                    "UPDATE inventory_items
+                     SET name=?, category_id=COALESCE(?,category_id), sku=COALESCE(?,sku),
+                         quantity_on_hand=?, reorder_level=COALESCE(?,reorder_level),
+                         cost_price=COALESCE(?,cost_price), sale_price=COALESCE(?,sale_price),
+                         image_url=COALESCE(?,image_url), tags=COALESCE(?,tags),
+                         legacy_pos_id=COALESCE(?,legacy_pos_id),
+                         is_assembled=COALESCE(?,is_assembled),
+                         production_type=COALESCE(?,production_type),
+                         is_active=1, updated_at=datetime('now')
+                     WHERE id=?",
+                )
+                .bind(&name)
+                .bind(&category_id)
+                .bind(&sku_hint)
+                .bind(new_qty)
+                .bind(reorder_level)
+                .bind(cost_price)
+                .bind(sale_price)
+                .bind(&image_url)
+                .bind(&tags)
+                .bind(&csv_id)
+                .bind(assembled_opt)
+                .bind(prod_opt)
+                .bind(&item_id)
+                .execute(&self.db)
+                .await
+                {
+                    Ok(_) => {
+                        updated += 1;
+                        let delta = new_qty - old_qty;
+                        if delta.abs() > 0.0001 {
+                            let _ = sqlx::query(
+                                "INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'adjustment',?,?)",
+                            )
+                            .bind(Uuid::new_v4().to_string())
+                            .bind(&item_id)
+                            .bind(delta)
+                            .bind("Products CSV import stock sync")
+                            .execute(&self.db)
+                            .await;
+                            if delta < 0.0 {
+                                self.consume_batches_fefo(business_id, &item_id, -delta).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Row {} ('{}'): {}", row_no, name, e));
+                        skipped += 1;
+                    }
+                }
+            } else {
+                let item_id = self.allocate_item_id(csv_id.as_deref()).await?;
+                let sku = sku_hint
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| csv_id.clone())
+                    .unwrap_or_else(|| Self::generate_sku_from_name(&name, "PRD"));
+                let init_qty = stock_qty.unwrap_or(0.0);
+                match sqlx::query(
+                    "INSERT INTO inventory_items
+                     (id,business_id,category_id,sku,name,item_type,quantity_on_hand,reorder_level,
+                      cost_price,sale_price,image_url,tags,track_inventory,is_active,legacy_pos_id,
+                      is_assembled,production_type)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?,?)",
+                )
+                .bind(&item_id)
+                .bind(business_id)
+                .bind(&category_id)
+                .bind(&sku)
+                .bind(&name)
+                .bind(item_type)
+                .bind(init_qty)
+                .bind(reorder_level.unwrap_or(5.0))
+                .bind(cost_price)
+                .bind(sale_price)
+                .bind(&image_url)
+                .bind(&tags)
+                .bind(&csv_id)
+                .bind(is_assembled_i)
+                .bind(production_type)
+                .execute(&self.db)
+                .await
+                {
+                    Ok(_) => {
+                        imported += 1;
+                        if init_qty.abs() > 0.0001 {
+                            let _ = sqlx::query(
+                                "INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'adjustment',?,?)",
+                            )
+                            .bind(Uuid::new_v4().to_string())
+                            .bind(&item_id)
+                            .bind(init_qty)
+                            .bind("Products CSV initial stock")
+                            .execute(&self.db)
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Row {} ('{}'): {}", row_no, name, e));
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(ImportResult {
+            imported,
+            updated,
+            skipped,
+            linked_recipes: 0,
+            recalculated_products: 0,
+            errors,
+        })
+    }
+
+    /// Separate Ingredients CSV import (`id,name,unit,cost_price,stock_qty,reorder_level`).
+    /// Automatically recalculates any already-linked assembled products from updated ingredient stock.
+    pub async fn import_ingredients_csv(&self, business_id: &str, csv_content: &str) -> Result<ImportResult, ApiError> {
+        let cleaned = Self::strip_utf8_bom(csv_content);
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(cleaned.as_bytes());
+        let headers = rdr.headers().map_err(|e| ApiError::bad_request(format!("Invalid CSV: {e}")))?.clone();
+
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for (idx, result) in rdr.records().enumerate() {
+            let row_no = idx + 2;
+            let record = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("Row {}: {}", row_no, e));
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let get = |aliases: &[&str]| Self::csv_col_value(&headers, &record, aliases);
+
+            let Some(name) = get(&["name", "Name"]) else {
+                skipped += 1;
+                continue;
+            };
+            if name.trim().is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let csv_id = get(&["id", "ID", "ingredient_id"]);
+            let unit = get(&["unit", "unit_of_measure"]).unwrap_or_else(|| "unit".to_string());
+            let cost_price = get(&["cost_price", "purchase_cost", "cost"]).and_then(|s| s.parse::<f64>().ok());
+            let stock_qty = get(&["stock_qty", "quantity", "stock"]).and_then(|s| s.parse::<f64>().ok());
+            let reorder_level = get(&["reorder_level", "low_stock"]).and_then(|s| s.parse::<f64>().ok());
+            let sku_hint = get(&["sku"]).or_else(|| csv_id.clone());
+
+            let existing = self
+                .find_existing_item_for_csv(business_id, "assembly", csv_id.as_deref(), sku_hint.as_deref(), &name)
+                .await?;
+
+            if let Some((item_id, old_qty)) = existing {
+                let new_qty = stock_qty.unwrap_or(old_qty);
+                match sqlx::query(
+                    "UPDATE inventory_items
+                     SET name=?, unit_of_measure=?, item_type='assembly',
+                         quantity_on_hand=?, reorder_level=COALESCE(?,reorder_level),
+                         cost_price=COALESCE(?,cost_price), purchase_cost=COALESCE(?,purchase_cost),
+                         sale_price=NULL, legacy_pos_id=COALESCE(?,legacy_pos_id),
+                         is_active=1, updated_at=datetime('now')
+                     WHERE id=?",
+                )
+                .bind(&name)
+                .bind(&unit)
+                .bind(new_qty)
+                .bind(reorder_level)
+                .bind(cost_price)
+                .bind(cost_price)
+                .bind(&csv_id)
+                .bind(&item_id)
+                .execute(&self.db)
+                .await
+                {
+                    Ok(_) => {
+                        updated += 1;
+                        let delta = new_qty - old_qty;
+                        if delta.abs() > 0.0001 {
+                            let _ = sqlx::query(
+                                "INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'adjustment',?,?)",
+                            )
+                            .bind(Uuid::new_v4().to_string())
+                            .bind(&item_id)
+                            .bind(delta)
+                            .bind("Ingredients CSV import stock sync")
+                            .execute(&self.db)
+                            .await;
+                            if delta < 0.0 {
+                                self.consume_batches_fefo(business_id, &item_id, -delta).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Row {} ('{}'): {}", row_no, name, e));
+                        skipped += 1;
+                    }
+                }
+            } else {
+                let item_id = self.allocate_item_id(csv_id.as_deref()).await?;
+                let sku = sku_hint.unwrap_or_else(|| Self::generate_sku_from_name(&name, "ING"));
+                let init_qty = stock_qty.unwrap_or(0.0);
+                match sqlx::query(
+                    "INSERT INTO inventory_items
+                     (id,business_id,category_id,sku,name,item_type,quantity_on_hand,reorder_level,
+                      unit_of_measure,cost_price,purchase_cost,units_per_cost,sale_price,track_inventory,is_active,legacy_pos_id)
+                     VALUES (?,?,NULL,?,?,'assembly',?,?,?,?,?,1.0,NULL,1,1,?)",
+                )
+                .bind(&item_id)
+                .bind(business_id)
+                .bind(&sku)
+                .bind(&name)
+                .bind(init_qty)
+                .bind(reorder_level.unwrap_or(5.0))
+                .bind(&unit)
+                .bind(cost_price)
+                .bind(cost_price)
+                .bind(&csv_id)
+                .execute(&self.db)
+                .await
+                {
+                    Ok(_) => {
+                        imported += 1;
+                        if init_qty.abs() > 0.0001 {
+                            let _ = sqlx::query(
+                                "INSERT INTO inventory_movements (id,item_id,movement_type,delta_qty,notes) VALUES (?,?,'adjustment',?,?)",
+                            )
+                            .bind(Uuid::new_v4().to_string())
+                            .bind(&item_id)
+                            .bind(init_qty)
+                            .bind("Ingredients CSV initial stock")
+                            .execute(&self.db)
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Row {} ('{}'): {}", row_no, name, e));
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+
+        let recalculated_products = self.sync_recipe_product_quantities(business_id).await.unwrap_or(0);
+        Ok(ImportResult {
+            imported,
+            updated,
+            skipped,
+            linked_recipes: 0,
+            recalculated_products,
+            errors,
+        })
+    }
+
+    /// Separate Recipes CSV import (`products,ingredients`).
+    /// - Enforces strictly one unique product ID per row (duplicates are rejected & reported).
+    /// - Accepts pipe-separated ingredient IDs (`ING-001|ING-002`, defaulting qty to 1)
+    ///   AND optional `id:qty` pairs (`ING-001:2|ING-002:0.5`).
+    /// - Marks linked products `is_assembled = 1`, replaces recipe BOM rows, and recalculates
+    ///   sellable stock (`floor(min(ingredient_stock / recipe_qty))`) automatically.
+    pub async fn import_recipes_csv(&self, business_id: &str, csv_content: &str) -> Result<ImportResult, ApiError> {
+        let cleaned = Self::strip_utf8_bom(csv_content);
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(cleaned.as_bytes());
+        let headers = rdr.headers().map_err(|e| ApiError::bad_request(format!("Invalid CSV: {e}")))?.clone();
+
+        let prod_col = headers
+            .iter()
+            .position(|h| matches!(h.trim().to_ascii_lowercase().as_str(), "products" | "product" | "product_id"));
+        let ing_col = headers
+            .iter()
+            .position(|h| matches!(h.trim().to_ascii_lowercase().as_str(), "ingredients" | "ingredient" | "ingredient_ids"));
+
+        let (Some(prod_idx), Some(ing_idx)) = (prod_col, ing_col) else {
+            return Err(ApiError::bad_request(
+                "Invalid Recipes CSV: required columns are 'products' and 'ingredients'",
+            ));
+        };
+
+        // Preload lookup indices for products and ingredients belonging to this business
+        let prod_rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, sku, legacy_pos_id, name FROM inventory_items
+             WHERE business_id=? AND item_type='product' AND is_active=1",
+        )
+        .bind(business_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let mut prod_lookup: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (id, sku, legacy_id, name) in &prod_rows {
+            prod_lookup.insert(id.to_ascii_lowercase(), id.clone());
+            prod_lookup.insert(sku.to_ascii_lowercase(), id.clone());
+            if let Some(lid) = legacy_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                prod_lookup.insert(lid.to_ascii_lowercase(), id.clone());
+            }
+            prod_lookup.entry(name.trim().to_ascii_lowercase()).or_insert_with(|| id.clone());
+        }
+
+        let ing_rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, sku, legacy_pos_id, name FROM inventory_items
+             WHERE business_id=? AND item_type='assembly' AND is_active=1",
+        )
+        .bind(business_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let mut ing_lookup: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (id, sku, legacy_id, name) in &ing_rows {
+            ing_lookup.insert(id.to_ascii_lowercase(), id.clone());
+            ing_lookup.insert(sku.to_ascii_lowercase(), id.clone());
+            if let Some(lid) = legacy_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                ing_lookup.insert(lid.to_ascii_lowercase(), id.clone());
+            }
+            ing_lookup.entry(name.trim().to_ascii_lowercase()).or_insert_with(|| id.clone());
+        }
+
+        let mut seen_raw_products: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_product_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut parsed_recipes: Vec<(String, Vec<(String, f64)>)> = Vec::new();
+        let mut skipped = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for (idx, result) in rdr.records().enumerate() {
+            let row_no = idx + 2;
+            let record = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("Row {}: {}", row_no, e));
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let raw_prod = record.get(prod_idx).unwrap_or("").trim();
+            let raw_ings = record.get(ing_idx).unwrap_or("").trim();
+            if raw_prod.is_empty() && raw_ings.is_empty() {
+                continue;
+            }
+            if raw_prod.is_empty() {
+                errors.push(format!("Row {}: missing product ID in 'products' column", row_no));
+                skipped += 1;
+                continue;
+            }
+            let raw_key = raw_prod.to_ascii_lowercase();
+            if !seen_raw_products.insert(raw_key.clone()) {
+                errors.push(format!(
+                    "Row {}: duplicate product '{}' — each product must be unique in the 'products' column",
+                    row_no, raw_prod
+                ));
+                skipped += 1;
+                continue;
+            }
+            let Some(product_id) = prod_lookup.get(&raw_key).cloned() else {
+                errors.push(format!(
+                    "Row {}: product '{}' not found — import Products CSV first",
+                    row_no, raw_prod
+                ));
+                skipped += 1;
+                continue;
+            };
+            if !seen_product_ids.insert(product_id.clone()) {
+                errors.push(format!(
+                    "Row {}: duplicate recipe for product '{}' (resolves to same product ID)",
+                    row_no, raw_prod
+                ));
+                skipped += 1;
+                continue;
+            }
+            if raw_ings.is_empty() {
+                errors.push(format!(
+                    "Row {}: product '{}' has no ingredients listed",
+                    row_no, raw_prod
+                ));
+                skipped += 1;
+                continue;
+            }
+
+            let mut row_ok = true;
+            let mut merged_comps: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+            let mut comp_order: Vec<String> = Vec::new();
+
+            for raw_tok in raw_ings.split('|') {
+                let tok = raw_tok.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let (ing_key, qty) = if let Some((lhs, rhs)) = tok.rsplit_once(':') {
+                    match rhs.trim().parse::<f64>() {
+                        Ok(q) if q.is_finite() && q > 0.0 => (lhs.trim(), q),
+                        _ => {
+                            errors.push(format!(
+                                "Row {}: invalid ingredient quantity in '{}' (expected positive number after ':')",
+                                row_no, tok
+                            ));
+                            row_ok = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    (tok, 1.0)
+                };
+
+                let Some(ing_id) = ing_lookup.get(&ing_key.to_ascii_lowercase()).cloned() else {
+                    errors.push(format!(
+                        "Row {}: ingredient '{}' not found for product '{}' — import Ingredients CSV first",
+                        row_no, ing_key, raw_prod
+                    ));
+                    row_ok = false;
+                    continue;
+                };
+
+                if !merged_comps.contains_key(&ing_id) {
+                    comp_order.push(ing_id.clone());
+                }
+                *merged_comps.entry(ing_id).or_insert(0.0) += qty;
+            }
+
+            if !row_ok || comp_order.is_empty() {
+                skipped += 1;
+                continue;
+            }
+
+            let comps: Vec<(String, f64)> = comp_order
+                .into_iter()
+                .map(|iid| {
+                    let q = merged_comps.get(&iid).copied().unwrap_or(1.0);
+                    (iid, q)
+                })
+                .collect();
+            parsed_recipes.push((product_id, comps));
+        }
+
+        let mut imported = 0usize;
+        let mut updated = 0usize;
+        let mut tx = self.db.begin().await.map_err(ApiError::from)?;
+
+        for (product_id, comps) in &parsed_recipes {
+            let had_recipe: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM recipe_components WHERE product_id=? AND business_id=?)",
+            )
+            .bind(product_id)
+            .bind(business_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(ApiError::from)?;
+
+            sqlx::query("DELETE FROM recipe_components WHERE product_id=? AND business_id=?")
+                .bind(product_id)
+                .bind(business_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(ApiError::from)?;
+
+            for (ing_id, qty) in comps {
+                sqlx::query(
+                    "INSERT INTO recipe_components (id,business_id,product_id,ingredient_id,quantity)
+                     VALUES (?,?,?,?,?)",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(business_id)
+                .bind(product_id)
+                .bind(ing_id)
+                .bind(*qty)
+                .execute(&mut *tx)
+                .await
+                .map_err(ApiError::from)?;
+            }
+
+            // Mark linked product as assembled (preserving existing production_type & FEFO batches)
+            sqlx::query(
+                "UPDATE inventory_items SET is_assembled=1, updated_at=datetime('now')
+                 WHERE id=? AND business_id=?",
+            )
+            .bind(product_id)
+            .bind(business_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(ApiError::from)?;
+
+            if had_recipe {
+                updated += 1;
+            } else {
+                imported += 1;
+            }
+        }
+
+        let recalculated_products = Self::sync_recipe_product_quantities_tx(&mut tx, business_id)
+            .await
+            .map_err(ApiError::from)?;
+
+        tx.commit().await.map_err(ApiError::from)?;
+
+        Ok(ImportResult {
+            imported,
+            updated,
+            skipped,
+            linked_recipes: parsed_recipes.len(),
+            recalculated_products,
+            errors,
+        })
+    }
+
+    /// Backwards-compatible unified CSV import (delegates to `import_products_csv` cleanly).
+    pub async fn import_csv(&self, business_id: &str, csv_content: &str) -> Result<ImportResult, ApiError> {
+        self.import_products_csv(business_id, csv_content).await
+    }
+
+    pub async fn export_products_csv(&self, business_id: &str) -> Result<String, ApiError> {
+        let items = self.list_items_filtered_ext(business_id, None, Some("product"), true).await?;
         let mut wtr = csv::Writer::from_writer(Vec::new());
-        wtr.write_record(&["id","sku","name","category","sale_price","cost_price","stock_qty","reorder_level","unit","image_url","tags","is_active"]).ok();
+        wtr.write_record(&[
+            "id", "name", "category", "sku", "sale_price", "cost_price",
+            "stock_qty", "reorder_level", "is_assembled", "production_mode",
+            "image_url", "tags",
+        ]).ok();
         for item in &items {
             let row: Vec<String> = vec![
-                item.id.clone(), item.sku.clone(), item.name.clone(),
+                item.id.clone(),
+                item.name.clone(),
                 item.category_name.clone().unwrap_or_default(),
+                item.sku.clone(),
                 item.sale_price.map(|p| p.to_string()).unwrap_or_default(),
                 item.cost_price.map(|p| p.to_string()).unwrap_or_default(),
                 item.quantity_on_hand.to_string(),
                 item.reorder_level.to_string(),
-                item.unit_of_measure.clone(),
+                if item.is_assembled != 0 { "true".into() } else { "false".into() },
+                item.production_type.clone(),
                 item.image_url.clone().unwrap_or_default(),
                 item.tags.clone().unwrap_or_default(),
-                if item.is_active == 1 { "1".into() } else { "0".into() },
             ];
             wtr.write_record(&row).ok();
         }
         let data = wtr.into_inner().map_err(|e| ApiError::internal(format!("CSV write error: {e}")))?;
         String::from_utf8(data).map_err(|e| ApiError::internal(format!("UTF-8 error: {e}")))
+    }
+
+    pub async fn export_ingredients_csv(&self, business_id: &str) -> Result<String, ApiError> {
+        let items = self.list_items_filtered_ext(business_id, None, Some("assembly"), true).await?;
+        let mut wtr = csv::Writer::from_writer(Vec::new());
+        wtr.write_record(&["id", "name", "unit", "cost_price", "stock_qty", "reorder_level"]).ok();
+        for item in &items {
+            let row: Vec<String> = vec![
+                item.id.clone(),
+                item.name.clone(),
+                item.unit_of_measure.clone(),
+                item.cost_price.or(item.purchase_cost).map(|p| p.to_string()).unwrap_or_default(),
+                item.quantity_on_hand.to_string(),
+                item.reorder_level.to_string(),
+            ];
+            wtr.write_record(&row).ok();
+        }
+        let data = wtr.into_inner().map_err(|e| ApiError::internal(format!("CSV write error: {e}")))?;
+        String::from_utf8(data).map_err(|e| ApiError::internal(format!("UTF-8 error: {e}")))
+    }
+
+    pub async fn export_recipes_csv(&self, business_id: &str) -> Result<String, ApiError> {
+        let rows: Vec<(String, String, f64)> = sqlx::query_as(
+            "SELECT rc.product_id, rc.ingredient_id, rc.quantity
+             FROM recipe_components rc
+             JOIN inventory_items p ON p.id = rc.product_id AND p.is_active = 1
+             JOIN inventory_items i ON i.id = rc.ingredient_id AND i.is_active = 1
+             WHERE rc.business_id = ?
+             ORDER BY p.name, i.name",
+        )
+        .bind(business_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(ApiError::from)?;
+
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for (pid, iid, qty) in rows {
+            if !grouped.contains_key(&pid) {
+                order.push(pid.clone());
+            }
+            let token = if (qty - 1.0).abs() < 1e-6 {
+                iid
+            } else {
+                format!("{}:{}", iid, qty)
+            };
+            grouped.entry(pid).or_default().push(token);
+        }
+
+        let mut wtr = csv::Writer::from_writer(Vec::new());
+        wtr.write_record(&["products", "ingredients"]).ok();
+        for pid in order {
+            let ing_str = grouped.get(&pid).map(|v| v.join("|")).unwrap_or_default();
+            wtr.write_record(&[pid, ing_str]).ok();
+        }
+        let data = wtr.into_inner().map_err(|e| ApiError::internal(format!("CSV write error: {e}")))?;
+        String::from_utf8(data).map_err(|e| ApiError::internal(format!("UTF-8 error: {e}")))
+    }
+
+    pub async fn export_csv(&self, business_id: &str) -> Result<String, ApiError> {
+        self.export_products_csv(business_id).await
     }
 
     // ── Stock takes ─────────────────────────────────────────────────────────
@@ -1766,5 +2478,79 @@ mod tests {
         let nyama_after = svc.get_item(&nyama.id).await.unwrap();
         assert!((beef_after.quantity_on_hand - 24.0).abs() < 0.001);
         assert!((nyama_after.quantity_on_hand - 12.0).abs() < 0.001); // floor(24 / 2) = 12
+    }
+
+    #[tokio::test]
+    async fn split_csv_import_export_links_recipes_enforces_unique_products_and_calculates_stock() {
+        let fx = TestFixture::new().await;
+        let svc = InventoryService::new(fx.db.clone());
+        let bid = fx.business_id.to_string();
+
+        // 1. Import Products CSV (with BOM, auto-creating Kitchen & Bar categories)
+        let products_csv = "\u{feff}id,name,category,sku,sale_price,cost_price,stock_qty,reorder_level,is_assembled,production_mode,image_url,tags\n\
+            PROD-NYAMA,Nyama Choma,Kitchen,KIT-NYAMA,1200,500,0,5,true,one_step,,grill\n\
+            PROD-BURGER,House Burger,Kitchen,KIT-BURG,850,320,0,4,false,one_step,,grill\n\
+            PROD-BEER,Tusker 500ml,Bar,BAR-TUSK,350,200,40,10,false,one_step,,cold\n";
+        let p_res = svc.import_products_csv(&bid, products_csv).await.unwrap();
+        assert_eq!(p_res.imported, 3);
+        assert_eq!(p_res.skipped, 0);
+        assert!(p_res.errors.is_empty());
+
+        // 2. Import Ingredients CSV
+        let ingredients_csv = "id,name,unit,cost_price,stock_qty,reorder_level\n\
+            ING-BEEF,Prime Beef,kg,650,10,2\n\
+            ING-BUN,Burger Bun,pcs,35,6,5\n\
+            ING-SAUCE,BBQ Sauce,L,400,0,1\n";
+        let i_res = svc.import_ingredients_csv(&bid, ingredients_csv).await.unwrap();
+        assert_eq!(i_res.imported, 3);
+        assert!(i_res.errors.is_empty());
+
+        // 3. Import Recipes CSV:
+        //    - PROD-NYAMA uses `id:qty` (ING-BEEF:2 -> floor(10 / 2) = 5 portions)
+        //    - PROD-BURGER uses plain pipe-separated IDs + qty (`ING-BUN|ING-BEEF:0.5` -> min(6/1, 10/0.5) = 6)
+        //    - Duplicate PROD-NYAMA row MUST be rejected!
+        //    - Unknown ingredient row MUST be rejected!
+        let recipes_csv = "products,ingredients\n\
+            PROD-NYAMA,ING-BEEF:2\n\
+            PROD-BURGER,ING-BUN|ING-BEEF:0.5\n\
+            PROD-NYAMA,ING-BEEF:1\n\
+            PROD-BEER,ING-MISSING\n";
+        let r_res = svc.import_recipes_csv(&bid, recipes_csv).await.unwrap();
+        assert_eq!(r_res.linked_recipes, 2);
+        assert_eq!(r_res.recalculated_products, 2);
+        assert_eq!(r_res.skipped, 2);
+        assert_eq!(r_res.errors.len(), 2);
+        assert!(r_res.errors.iter().any(|e| e.contains("duplicate product")));
+        assert!(r_res.errors.iter().any(|e| e.contains("ING-MISSING")));
+
+        // Verify linked products became is_assembled=1 and stock was automatically calculated
+        let nyama = svc.get_item("PROD-NYAMA").await.unwrap();
+        assert_eq!(nyama.is_assembled, 1);
+        assert!((nyama.quantity_on_hand - 5.0).abs() < 0.001);
+
+        let burger = svc.get_item("PROD-BURGER").await.unwrap();
+        assert_eq!(burger.is_assembled, 1);
+        assert!((burger.quantity_on_hand - 6.0).abs() < 0.001);
+
+        // Zero-stock ingredient drops linked product stock to 0
+        let zero_recipe = "products,ingredients\nPROD-BURGER,ING-BUN|ING-SAUCE\n";
+        let z_res = svc.import_recipes_csv(&bid, zero_recipe).await.unwrap();
+        assert_eq!(z_res.updated, 1);
+        let burger_zero = svc.get_item("PROD-BURGER").await.unwrap();
+        assert!((burger_zero.quantity_on_hand - 0.0).abs() < 0.001);
+
+        // Export all three CSVs and verify headers + pipe-separated recipe round-trip
+        let exp_p = svc.export_products_csv(&bid).await.unwrap();
+        assert!(exp_p.starts_with("id,name,category,sku,sale_price,cost_price,stock_qty,reorder_level,is_assembled,production_mode,image_url,tags"));
+        assert!(exp_p.contains("PROD-NYAMA"));
+
+        let exp_i = svc.export_ingredients_csv(&bid).await.unwrap();
+        assert!(exp_i.starts_with("id,name,unit,cost_price,stock_qty,reorder_level"));
+        assert!(exp_i.contains("ING-BEEF"));
+
+        let exp_r = svc.export_recipes_csv(&bid).await.unwrap();
+        assert!(exp_r.starts_with("products,ingredients"));
+        assert!(exp_r.contains("PROD-NYAMA,ING-BEEF:2"));
+        assert!(exp_r.contains("ING-BUN|ING-SAUCE") || exp_r.contains("ING-SAUCE|ING-BUN"));
     }
 }

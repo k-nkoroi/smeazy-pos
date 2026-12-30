@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Printer } from 'lucide-react'
-import { receiptTemplatesApi } from '../../lib/api'
+import { fiscalApi, receiptTemplatesApi } from '../../lib/api'
+import { QrCodeSvg } from '../../lib/qrSvg'
 import { useDeviceStore } from '../../hooks/useAuth'
 import { formatPosDateTime, getPosNow } from '../../lib/clock'
 import clsx from 'clsx'
@@ -67,6 +68,7 @@ export function ReceiptModal({
 }) {
   const business = useDeviceStore(s => s.business)
   const [receiptTemplate, setReceiptTemplate] = useState<any>(null)
+  const [fiscalInfo, setFiscalInfo] = useState<any>(null)
 
   useEffect(() => {
     receiptTemplatesApi.list('receipt').then(r => {
@@ -74,6 +76,15 @@ export function ReceiptModal({
       setReceiptTemplate(list.find((t: any) => t.is_default) ?? list[0] ?? null)
     }).catch(() => {})
   }, [])
+
+  useEffect(() => {
+    if (!data.order_id) { setFiscalInfo(null); return }
+    let active = true
+    fiscalApi.getOrderFiscal(data.order_id)
+      .then(r => { if (active) setFiscalInfo(r.data?.data ?? null) })
+      .catch(() => { if (active) setFiscalInfo(null) })
+    return () => { active = false }
+  }, [data.order_id])
 
   // Ghost-discount fix: sum ONLY explicit item discounts + explicit order discount.
   // Only compute grossList - total_amount when a Director's Rate override is explicitly active.
@@ -297,6 +308,28 @@ export function ReceiptModal({
 
         {(receiptTemplate?.show_vat_note ?? true) && (
           <div className="px-6 pb-2 text-center receipt-sub font-mono">Price inclusive of 16% VAT</div>
+        )}
+        {fiscalInfo && (fiscalInfo.etims_qr_url || fiscalInfo.offline_qr_url) && (
+          <div className="px-6 py-3 border-t border-dashed border-slate-300 text-center space-y-1">
+            <p className="font-bold text-xs tracking-wide uppercase">KRA eTIMS Verification</p>
+            {fiscalInfo.catering_levy_amount > 0 && (
+              <p className="receipt-sub font-mono">Catering Levy: KES {Number(fiscalInfo.catering_levy_amount).toFixed(2)}</p>
+            )}
+            {fiscalInfo.service_charge_amount > 0 && (
+              <p className="receipt-sub font-mono">Service Charge: KES {Number(fiscalInfo.service_charge_amount).toFixed(2)}</p>
+            )}
+            <div className="py-1">
+              <QrCodeSvg value={fiscalInfo.etims_qr_url || fiscalInfo.offline_qr_url} size={104} />
+            </div>
+            {fiscalInfo.trader_invoice_number && (
+              <p className="receipt-sub font-mono">Inv: {fiscalInfo.trader_invoice_number}</p>
+            )}
+            {fiscalInfo.kra_receipt_number ? (
+              <p className="receipt-sub font-mono font-bold">KRA Receipt: {fiscalInfo.kra_receipt_number}</p>
+            ) : (
+              <p className="receipt-sub font-mono">Offline eTIMS QR · Queued for KRA sync</p>
+            )}
+          </div>
         )}
         <div className="p-4 text-center receipt-sub whitespace-pre-wrap">
           {data.isCopy

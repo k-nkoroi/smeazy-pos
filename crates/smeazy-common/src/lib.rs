@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub mod middleware;
 pub mod audit;
+pub mod fiscal;
 pub mod licensing;
 pub mod sync_outbox;
 pub mod test_support;

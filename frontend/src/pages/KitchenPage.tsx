@@ -81,7 +81,7 @@ export default function KitchenPage() {
   const inProgressOrders = orders.filter(o => o.status === 'in_progress')
 
   return (
-    <div className="min-h-screen bg-slate-950 text-white">
+    <div className="min-h-dvh-screen bg-slate-950 text-white safe-bottom">
       {/* Header */}
       <div className="bg-slate-900 border-b border-slate-700 px-6 py-4 flex items-center justify-between sticky top-0 z-20">
         <div className="flex items-center gap-3">

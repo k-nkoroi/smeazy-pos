@@ -163,9 +163,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
         ].filter(Boolean).slice(0, 5) as { href: string; label: string; icon: any }[]
 
   return (
-    <div className="min-h-screen bg-slate-100 print:bg-white">
+    <div className="min-h-dvh-screen bg-slate-100 print:bg-white">
       <Sidebar mobileOpen={drawerOpen} onClose={() => setDrawerOpen(false)} />
-      <main className="lg:ml-56 min-h-screen pb-16 lg:pb-0 print:ml-0 print:pb-0">
+      <main className="lg:ml-56 min-h-dvh-screen pb-mobile-nav lg:pb-0 print:ml-0 print:pb-0">
         {/* Responsive Top Header Bar */}
         <header className="sticky top-0 z-20 bg-slate-900 border-b border-slate-800 px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2 safe-top print:hidden">
           <div className="flex items-center gap-2.5 min-w-0">

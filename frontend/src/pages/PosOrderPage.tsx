@@ -3,7 +3,8 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Search, Trash2, ChefHat, CreditCard, CheckCircle, Truck, Users, UserPlus, Printer, Minus, Plus as PlusIcon, ClipboardList, Percent, Smartphone, Nfc } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
-import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi, accommodationApi, venuesApi } from '../lib/api'
+import { posApi, inventoryApi, authApi, customersApi, receiptTemplatesApi, accommodationApi, venuesApi, fiscalApi } from '../lib/api'
+import { QrCodeSvg } from '../lib/qrSvg'
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
 import { TableAlertsWidget } from '../components/shared/TableAlertsWidget'
@@ -330,9 +331,11 @@ export default function PosOrderPage() {
       const explicitTotalDiscount = directorRate
         ? Math.max(0, items.reduce((s, it) => s + it.unit_price * it.quantity, 0) - (res.data.data.total ?? 0))
         : Math.round((explicitItemDiscounts + explicitOrderDiscount) * 100) / 100
+      const fiscalRes = await fiscalApi.getOrderFiscal(orderId).catch(() => null)
       setReceipt({
         ...res.data.data, items: [...items], table_name: order.table_name, waitstaff_name: order.waitstaff_name, customer_name: order.customer_name, paid_at: getPosNow(), directorRate,
         total_discount: explicitTotalDiscount,
+        fiscal: fiscalRes?.data?.data ?? null,
       })
     } catch (err: any) { toast.error(err.response?.data?.error?.message ?? 'Payment failed') }
     finally { setProcessingPayment(false) }
@@ -377,11 +380,11 @@ export default function PosOrderPage() {
     })
   }
 
-  if (loading) return <div className="min-h-screen bg-slate-900 flex items-center justify-center"><Spinner size="lg" /></div>
-  if (!order) return <div className="min-h-screen bg-slate-900 flex items-center justify-center text-white">Order not found</div>
+  if (loading) return <div className="min-h-dvh-screen bg-slate-900 flex items-center justify-center"><Spinner size="lg" /></div>
+  if (!order) return <div className="min-h-dvh-screen bg-slate-900 flex items-center justify-center text-white">Order not found</div>
 
   return (
-    <div className="h-screen bg-slate-900 flex flex-col overflow-hidden">
+    <div className="h-dvh-screen bg-slate-900 flex flex-col overflow-hidden">
       <div className="bg-slate-800 border-b border-slate-700 px-3 sm:px-4 py-2.5 flex flex-wrap items-center gap-2 sm:gap-3 shrink-0 safe-top print:hidden">
         <button onClick={() => navigate('/floor')} className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-700 shrink-0"><ArrowLeft className="w-5 h-5" /></button>
         <div className="flex items-center gap-1.5 sm:gap-2.5 text-xs sm:text-sm flex-1 min-w-0 overflow-x-auto">
@@ -581,7 +584,7 @@ export default function PosOrderPage() {
                 ))}
               </div>
               {/* Sticky action bar */}
-              <div className="shrink-0 border-t border-slate-600 bg-slate-800 p-3 space-y-2">
+              <div className="shrink-0 border-t border-slate-600 bg-slate-800 p-3 space-y-2 safe-bottom">
                 <div className="flex items-center justify-between text-white">
                   <span className="text-sm text-slate-300">Subtotal</span><span className="font-bold">KES {order.total_amount.toLocaleString()}</span>
                 </div>
@@ -881,6 +884,28 @@ export default function PosOrderPage() {
               {receipt.preview && <div className="flex justify-between font-bold text-amber-700 pt-1"><span>AMOUNT DUE</span><span>KES {receipt.total.toLocaleString()}</span></div>}
             </div>
             {(receiptTemplate?.show_vat_note ?? true) && <div className="px-6 pb-2 text-center receipt-sub font-mono">Price inclusive of 16% VAT</div>}
+            {!receipt.preview && receipt.fiscal && (receipt.fiscal.etims_qr_url || receipt.fiscal.offline_qr_url) && (
+              <div className="px-6 py-3 border-t border-dashed border-slate-300 text-center space-y-1">
+                <p className="font-bold text-xs tracking-wide uppercase">KRA eTIMS Verification</p>
+                {receipt.fiscal.catering_levy_amount > 0 && (
+                  <p className="receipt-sub font-mono">Catering Levy: KES {Number(receipt.fiscal.catering_levy_amount).toFixed(2)}</p>
+                )}
+                {receipt.fiscal.service_charge_amount > 0 && (
+                  <p className="receipt-sub font-mono">Service Charge: KES {Number(receipt.fiscal.service_charge_amount).toFixed(2)}</p>
+                )}
+                <div className="py-1">
+                  <QrCodeSvg value={receipt.fiscal.etims_qr_url || receipt.fiscal.offline_qr_url} size={104} />
+                </div>
+                {receipt.fiscal.trader_invoice_number && (
+                  <p className="receipt-sub font-mono">Inv: {receipt.fiscal.trader_invoice_number}</p>
+                )}
+                {receipt.fiscal.kra_receipt_number ? (
+                  <p className="receipt-sub font-mono font-bold">KRA Receipt: {receipt.fiscal.kra_receipt_number}</p>
+                ) : (
+                  <p className="receipt-sub font-mono">Offline eTIMS QR · Queued for KRA sync</p>
+                )}
+              </div>
+            )}
             <div className="p-4 text-center receipt-sub whitespace-pre-wrap">{receipt.preview ? 'This is a bill, not proof of payment.' : (receiptTemplate?.footer_text || 'Thank you! Powered by SMEazy POS')}</div>
             <div className="p-4 flex gap-2 print:hidden">
               <button onClick={() => window.print()} className="btn-secondary flex-1 flex items-center justify-center gap-2"><Printer className="w-4 h-4" />Print</button>

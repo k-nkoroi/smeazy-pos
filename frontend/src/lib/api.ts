@@ -625,8 +625,14 @@ export const inventoryApi = {
   getRecipe:      (id: string) => api.get(`/inventory/items/${id}/recipe`),
   setRecipe:      (id: string, d: any) => api.put(`/inventory/items/${id}/recipe`, d),
   alerts:         ()               => api.get('/inventory/alerts'),
-  importCsv:      (csvText: string) => api.post('/inventory/import', csvText, { headers: { 'Content-Type': 'text/csv' } }),
-  exportCsv:      ()               => api.get('/inventory/export', { responseType: 'blob' }),
+  importCsv:            (csvText: string) => api.post('/inventory/import', csvText, { headers: { 'Content-Type': 'text/csv' } }),
+  exportCsv:            ()                => api.get('/inventory/export', { responseType: 'blob' }),
+  importProductsCsv:    (csvText: string) => api.post('/inventory/import/products', csvText, { headers: { 'Content-Type': 'text/csv' } }),
+  exportProductsCsv:    ()                => api.get('/inventory/export/products', { responseType: 'blob' }),
+  importIngredientsCsv: (csvText: string) => api.post('/inventory/import/ingredients', csvText, { headers: { 'Content-Type': 'text/csv' } }),
+  exportIngredientsCsv: ()                => api.get('/inventory/export/ingredients', { responseType: 'blob' }),
+  importRecipesCsv:     (csvText: string) => api.post('/inventory/import/recipes', csvText, { headers: { 'Content-Type': 'text/csv' } }),
+  exportRecipesCsv:     ()                => api.get('/inventory/export/recipes', { responseType: 'blob' }),
   listStockTakes:    ()            => api.get('/inventory/stocktakes'),
   startStockTake:    (d: any)      => api.post('/inventory/stocktakes', d),
   getStockTake:      (id: string)  => api.get(`/inventory/stocktakes/${id}`),
@@ -734,4 +740,40 @@ export const shiftsApi = {
     api.post(`/shifts/${shiftId}/manual-clock-out`, { notes }),
   exportCsv:      (params?: { status?: string; user_id?: string; start_date?: string; end_date?: string }) =>
     api.get('/shifts/export', { params, responseType: 'blob' }),
+}
+
+export const fiscalApi = {
+  getConfig:      () => api.get('/fiscal/config'),
+  updateConfig:   (d: {
+    provider?: 'none' | 'digitax' | 'risiti_direct'
+    environment?: 'sandbox' | 'production'
+    enabled?: boolean
+    auto_submit_on_checkout?: boolean
+    digitax_business_id?: string
+    api_key?: string
+    clear_api_key?: boolean
+    auth_header_mode?: 'bearer' | 'x_api_key'
+    callback_url?: string
+    webhook_secret?: string
+    clear_webhook_secret?: boolean
+    default_catering_levy_pct?: number
+    default_service_charge_pct?: number
+  }) => api.put('/fiscal/config', d),
+  testConnection: () => api.post('/fiscal/test-connection', {}),
+  listItems:      () => api.get('/fiscal/items'),
+  updateItemMap:  (localItemId: string, d: {
+    item_class_code?: string
+    tax_type?: 'A' | 'B' | 'C' | 'D'
+    item_type_code?: string
+    quantity_unit?: string
+    package_unit?: string
+    catering_levy_pct?: number
+  }) => api.put(`/fiscal/items/${localItemId}`, d),
+  syncItem:       (localItemId: string) => api.post(`/fiscal/items/${localItemId}/sync`, {}),
+  syncAllItems:   () => api.post('/fiscal/items/sync-all', {}, { timeout: 120000 }),
+  listOutbox:     (params?: { status?: string; limit?: number }) => api.get('/fiscal/outbox', { params }),
+  processOutbox:  () => api.post('/fiscal/outbox/process', {}, { timeout: 60000 }),
+  retryFailed:    () => api.post('/fiscal/outbox/retry-failed', {}, { timeout: 60000 }),
+  retryEntry:     (id: string) => api.post(`/fiscal/outbox/${id}/retry`, {}, { timeout: 60000 }),
+  getOrderFiscal: (orderId: string) => api.get(`/fiscal/orders/${orderId}`),
 }

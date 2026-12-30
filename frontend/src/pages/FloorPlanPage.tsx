@@ -166,7 +166,7 @@ export default function FloorPlanPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900">
+    <div className="min-h-dvh-screen bg-slate-900 safe-bottom">
       {/* Header */}
       <div className="bg-slate-800 border-b border-slate-700 px-3 sm:px-6 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 safe-top">
         <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 min-w-0">

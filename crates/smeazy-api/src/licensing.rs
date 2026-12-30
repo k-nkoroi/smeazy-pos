@@ -1011,6 +1011,7 @@ fn is_whitelisted_during_disconnect(method: &Method, path: &str) -> bool {
             | "/auth/register"
             | "/auth/onboard/business"
             | "/auth/me"
+            | "/fiscal/digitax/webhook"
     ) {
         return true;
     }

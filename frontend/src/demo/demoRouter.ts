@@ -1909,9 +1909,160 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
     const low = [...state.products, ...state.ingredients].map(formatInventoryItem).filter((i) => i.track_inventory && i.quantity_on_hand <= i.reorder_level)
     return okResponse(config, wrap(low))
   }
-  if (path === '/inventory/export') {
-    const csv = ['sku,name,category,cost_price,sale_price,quantity_on_hand', ...state.products.map((p) => `"${p.sku}","${p.name}","${p.category_name}",${p.cost_price},${p.sale_price},${p.quantity_on_hand}`)].join('\n')
-    return okResponse(config, new Blob([csv], { type: 'text/csv' }))
+  if (path === '/inventory/export' || path === '/inventory/export/products') {
+    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const csv = [
+      'id,name,category,sku,sale_price,cost_price,stock_qty,reorder_level,is_assembled,production_mode,image_url,tags',
+      ...state.products.map((p) =>
+        [
+          esc(p.id),
+          esc(p.name),
+          esc(p.category_name || ''),
+          esc(p.sku || ''),
+          p.sale_price ?? '',
+          p.cost_price ?? '',
+          p.quantity_on_hand ?? 0,
+          p.reorder_level ?? 5,
+          p.is_assembled ? 'true' : 'false',
+          esc(p.production_type === 'staged' ? 'staged' : 'one_step'),
+          esc(p.image_url || ''),
+          esc(p.tags || ''),
+        ].join(','),
+      ),
+    ].join('\n') + '\n'
+    return okResponse(config, new Blob([csv], { type: 'text/csv;charset=utf-8' }))
+  }
+  if (path === '/inventory/export/ingredients') {
+    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const csv = [
+      'id,name,unit,cost_price,stock_qty,reorder_level',
+      ...state.ingredients.map((i) =>
+        [
+          esc(i.id),
+          esc(i.name),
+          esc(i.unit_of_measure || i.unit || 'unit'),
+          i.cost_price ?? '',
+          i.quantity_on_hand ?? 0,
+          i.reorder_level ?? 5,
+        ].join(','),
+      ),
+    ].join('\n') + '\n'
+    return okResponse(config, new Blob([csv], { type: 'text/csv;charset=utf-8' }))
+  }
+  if (path === '/inventory/export/recipes') {
+    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const rows = Object.entries(state.recipes || {})
+      .filter(([, comps]) => Array.isArray(comps) && comps.length > 0)
+      .map(([prodId, comps]) => {
+        const list = (comps as any[])
+          .map((c) => {
+            const q = Number(c.quantity ?? 1)
+            return Math.abs(q - 1) < 1e-6 ? String(c.ingredient_id) : `${c.ingredient_id}:${q}`
+          })
+          .join('|')
+        return `${esc(prodId)},${esc(list)}`
+      })
+    return okResponse(config, new Blob([['products,ingredients', ...rows].join('\n') + '\n'], { type: 'text/csv;charset=utf-8' }))
+  }
+  if (
+    (path === '/inventory/import' ||
+      path === '/inventory/import/products' ||
+      path === '/inventory/import/ingredients' ||
+      path === '/inventory/import/recipes') &&
+    method === 'POST'
+  ) {
+    const raw = typeof config.data === 'string' ? config.data : ''
+    const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    if (lines.length < 2) {
+      return okResponse(config, wrap({ imported: 0, updated: 0, skipped: 0, linked_recipes: 0, recalculated_products: 0, errors: ['CSV has no data rows'] }))
+    }
+    const parseLine = (line: string) =>
+      line.split(',').map((s) => s.trim().replace(/^"|"$/g, ''))
+    const headers = parseLine(lines[0]).map((h) => h.toLowerCase())
+    const col = (row: string[], name: string) => {
+      const idx = headers.indexOf(name)
+      return idx >= 0 ? (row[idx] ?? '').trim() : ''
+    }
+    let imported = 0, updated = 0, skipped = 0, linked_recipes = 0, recalculated_products = 0
+    const errors: string[] = []
+    if (path.endsWith('/recipes')) {
+      const seen = new Set<string>()
+      for (let i = 1; i < lines.length; i++) {
+        const row = parseLine(lines[i])
+        const pRef = col(row, 'products') || col(row, 'product') || col(row, 'product_id')
+        const ingSpec = col(row, 'ingredients') || col(row, 'ingredient_ids')
+        if (!pRef || !ingSpec) { skipped++; errors.push(`Row ${i + 1}: missing products or ingredients`); continue }
+        const prod = state.products.find((p) => p.id === pRef || p.sku === pRef || p.name.toLowerCase() === pRef.toLowerCase())
+        if (!prod) { skipped++; errors.push(`Row ${i + 1}: unknown product "${pRef}"`); continue }
+        if (seen.has(prod.id)) { skipped++; errors.push(`Row ${i + 1}: duplicate product "${pRef}" in recipes CSV`); continue }
+        seen.add(prod.id)
+        const comps: any[] = []
+        let rowErr = false
+        for (const tok of ingSpec.split('|').map((s) => s.trim()).filter(Boolean)) {
+          const [ref, qtyStr] = tok.split(':')
+          const ing = state.ingredients.find((x) => x.id === ref || x.sku === ref || x.name.toLowerCase() === ref.toLowerCase())
+          if (!ing) { rowErr = true; errors.push(`Row ${i + 1}: unknown ingredient "${ref}"`); break }
+          const q = qtyStr ? parseFloat(qtyStr) : 1
+          if (!Number.isFinite(q) || q <= 0) { rowErr = true; errors.push(`Row ${i + 1}: invalid quantity for "${ref}"`); break }
+          comps.push({ ingredient_id: ing.id, quantity: q })
+        }
+        if (rowErr || comps.length === 0) { skipped++; continue }
+        state.recipes[prod.id] = comps
+        prod.is_assembled = true
+        prod.is_unmanaged = false
+        const minBatch = comps.reduce((acc, c) => {
+          const ing = state.ingredients.find((x) => x.id === c.ingredient_id)
+          const avail = Math.floor(Number(ing?.quantity_on_hand ?? 0) / Math.max(1e-6, c.quantity))
+          return Math.min(acc, avail)
+        }, Number.MAX_SAFE_INTEGER)
+        prod.quantity_on_hand = Number.isFinite(minBatch) ? Math.max(0, minBatch) : 0
+        linked_recipes++; recalculated_products++; imported++
+      }
+    } else if (path.endsWith('/ingredients')) {
+      for (let i = 1; i < lines.length; i++) {
+        const row = parseLine(lines[i])
+        const id = col(row, 'id')
+        const name = col(row, 'name')
+        if (!name) { skipped++; continue }
+        const existing = state.ingredients.find((x) => (id && x.id === id) || x.name.toLowerCase() === name.toLowerCase())
+        const payload = {
+          name,
+          unit_of_measure: col(row, 'unit') || 'unit',
+          cost_price: parseFloat(col(row, 'cost_price')) || 0,
+          quantity_on_hand: parseFloat(col(row, 'stock_qty')) || 0,
+          reorder_level: parseFloat(col(row, 'reorder_level')) || 5,
+        }
+        if (existing) { Object.assign(existing, payload); updated++ }
+        else { state.ingredients.push(formatInventoryItem({ id: id || demoId('ing'), sku: id || demoId('ING'), item_type: 'assembly', sale_price: 0, ...payload })); imported++ }
+      }
+    } else {
+      for (let i = 1; i < lines.length; i++) {
+        const row = parseLine(lines[i])
+        const id = col(row, 'id')
+        const name = col(row, 'name')
+        if (!name) { skipped++; continue }
+        const catName = col(row, 'category') || 'General'
+        let cat = state.categories.find((c) => c.name.toLowerCase() === catName.toLowerCase())
+        if (!cat) { cat = { id: demoId('cat'), name: catName, color: '#6366f1', department: null, is_active: 1, is_system: 0 }; state.categories.push(cat) }
+        const sku = col(row, 'sku') || id || `SKU-${Math.floor(1000 + Math.random() * 9000)}`
+        const existing = state.products.find((x) => (id && x.id === id) || (sku && x.sku === sku) || x.name.toLowerCase() === name.toLowerCase())
+        const payload = {
+          name, sku, category_id: cat.id, category_name: cat.name,
+          sale_price: parseFloat(col(row, 'sale_price')) || 0,
+          cost_price: parseFloat(col(row, 'cost_price')) || 0,
+          quantity_on_hand: parseFloat(col(row, 'stock_qty')) || 0,
+          reorder_level: parseFloat(col(row, 'reorder_level')) || 5,
+          is_assembled: col(row, 'is_assembled').toLowerCase() === 'true',
+          production_type: col(row, 'production_mode').toLowerCase() === 'staged' ? 'staged' : 'one_step',
+          image_url: col(row, 'image_url') || null,
+          tags: col(row, 'tags') || null,
+        }
+        if (existing) { Object.assign(existing, payload); updated++ }
+        else { state.products.push(formatInventoryItem({ id: id || demoId('prd'), item_type: 'product', ...payload })); imported++ }
+      }
+    }
+    saveDemoState(state)
+    return okResponse(config, wrap({ imported, updated, skipped, linked_recipes, recalculated_products, errors }))
   }
   if (path === '/inventory/batches/expiring') {
     const days = Number(params.days || 30)
@@ -2139,7 +2290,7 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
       device_id: 'demo-device-001',
       storage_path: `${state.business.id}/demo-backup.json.gz`,
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-      schema_version: '4.3.0',
+      schema_version: '4.4.0',
       size_bytes: 18944,
       row_counts_json: '{}',
       created_at: new Date().toISOString(),
@@ -2153,7 +2304,7 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
         device_id: 'demo-device-001',
         storage_path: `${state.business.id}/20261227T000000Z.json.gz`,
         sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-        schema_version: '4.3.0',
+        schema_version: '4.4.0',
         size_bytes: 18432,
         row_counts_json: '{}',
         created_at: new Date().toISOString(),
@@ -2172,6 +2323,107 @@ async function routeDemoRequest(config: InternalAxiosRequestConfig): Promise<Axi
       avg_response_seconds: 42,
       peak_hours: [{ hour: '13:00', requests_count: 4 }, { hour: '19:00', requests_count: 9 }, { hour: '20:00', requests_count: 11 }],
       per_table: [{ table_number: 14, total: 5, call_waiter: 2, request_bill: 3, avg_response_seconds: 38 }],
+    }))
+  }
+
+  // ── DIGITAX KENYA eTIMS FISCAL DEMO SIMULATION ─────────────────────────────
+  const demoFiscal = ((state as any).fiscalConfig ??= {
+    provider: 'digitax',
+    environment: 'sandbox',
+    enabled: false,
+    auto_submit_on_checkout: true,
+    digitax_business_id: 'DEMO-BIZ-001',
+    has_api_key: false,
+    api_key_masked: null,
+    auth_header_mode: 'bearer',
+    callback_url: '',
+    has_webhook_secret: false,
+    default_catering_levy_pct: 2,
+    default_service_charge_pct: 0,
+    kra_connection_ready: false,
+    pending_count: 0,
+    submitted_count: 0,
+    completed_count: 0,
+    failed_count: 0,
+  })
+  if (path === '/fiscal/config') {
+    if (method === 'PUT') {
+      if (body.provider !== undefined) demoFiscal.provider = body.provider
+      if (body.environment !== undefined) demoFiscal.environment = body.environment
+      if (body.enabled !== undefined) demoFiscal.enabled = Boolean(body.enabled)
+      if (body.auto_submit_on_checkout !== undefined) demoFiscal.auto_submit_on_checkout = Boolean(body.auto_submit_on_checkout)
+      if (body.digitax_business_id !== undefined) demoFiscal.digitax_business_id = String(body.digitax_business_id || '').trim()
+      if (body.auth_header_mode !== undefined) demoFiscal.auth_header_mode = body.auth_header_mode
+      if (body.callback_url !== undefined) demoFiscal.callback_url = String(body.callback_url || '').trim()
+      if (body.default_catering_levy_pct !== undefined) demoFiscal.default_catering_levy_pct = Number(body.default_catering_levy_pct || 0)
+      if (body.default_service_charge_pct !== undefined) demoFiscal.default_service_charge_pct = Number(body.default_service_charge_pct || 0)
+      if (body.clear_api_key) { demoFiscal.has_api_key = false; demoFiscal.api_key_masked = null }
+      else if (body.api_key) {
+        const k = String(body.api_key).trim()
+        demoFiscal.has_api_key = true
+        demoFiscal.api_key_masked = k.length > 8 ? `${k.slice(0, 4)}••••${k.slice(-4)}` : '••••••••'
+      }
+      if (body.clear_webhook_secret) demoFiscal.has_webhook_secret = false
+      else if (body.webhook_secret) demoFiscal.has_webhook_secret = true
+      saveDemoState(state)
+    }
+    return okResponse(config, wrap(demoFiscal))
+  }
+  if (path === '/fiscal/test-connection' && method === 'POST') {
+    demoFiscal.kra_connection_ready = Boolean(demoFiscal.has_api_key)
+    saveDemoState(state)
+    return okResponse(config, wrap({
+      ok: true,
+      environment: demoFiscal.environment,
+      message: 'Demo mode: DigiTax Kenya v2 connection check simulated cleanly.',
+    }))
+  }
+  if (path === '/fiscal/items') {
+    return okResponse(config, wrap(state.products.map((p) => ({
+      local_item_id: p.id,
+      name: p.name,
+      sku: p.sku,
+      sale_price: p.sale_price,
+      item_class_code: '50202201',
+      tax_type: 'B',
+      item_type_code: '2',
+      quantity_unit: 'U',
+      package_unit: 'NT',
+      catering_levy_pct: demoFiscal.default_catering_levy_pct ?? 0,
+      digitax_item_id: `dt_item_${p.id.slice(-6)}`,
+      synced_at: nowSql(),
+    }))))
+  }
+  if (path === '/fiscal/items/sync-all' && method === 'POST') {
+    return okResponse(config, wrap({ synced: state.products.length, failed: 0, errors: [] }))
+  }
+  if (path === '/fiscal/outbox') {
+    return okResponse(config, wrap({ pending_count: 0, submitted_count: 0, completed_count: 0, failed_count: 0, items: [] }))
+  }
+  if ((path === '/fiscal/outbox/process' || path === '/fiscal/outbox/retry-failed') && method === 'POST') {
+    return okResponse(config, wrap({ processed: 0, completed: 0, failed: 0 }))
+  }
+  m = path.match(/^\/fiscal\/orders\/([^/]+)$/)
+  if (m) {
+    if (!demoFiscal.enabled || demoFiscal.provider !== 'digitax') {
+      return okResponse(config, wrap(null))
+    }
+    const shortInv = `SMZ-${m[1].replace(/[^A-Za-z0-9]/g, '').slice(-10).toUpperCase()}`
+    const bizId = demoFiscal.digitax_business_id || 'DEMO-BIZ-001'
+    return okResponse(config, wrap({
+      id: `fisc_${m[1]}`,
+      order_id: m[1],
+      provider: 'digitax',
+      doc_type: 'sale',
+      status: 'completed',
+      trader_invoice_number: shortInv,
+      offline_qr_url: `https://receipt.dg.tax/r/${bizId}/${shortInv}`,
+      etims_qr_url: `https://receipt.dg.tax/r/${bizId}/${shortInv}`,
+      kra_receipt_number: `KRA-DEMO-${shortInv.slice(-6)}`,
+      kra_invoice_number: shortInv,
+      catering_levy_amount: 0,
+      service_charge_amount: 0,
+      error_message: null,
     }))
   }
 

@@ -83,21 +83,84 @@ pub async fn low_stock_alerts(State(s): State<InvState>, Extension(ctx): Extensi
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     Ok(ApiResponse::ok(s.low_stock_alerts(&bid).await?))
 }
-pub async fn import_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, body: Bytes) -> Result<(StatusCode, Json<ApiResponse<ImportResult>>), ApiError> {
+pub async fn import_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Query(params): Query<HashMap<String,String>>, body: Bytes) -> Result<(StatusCode, Json<ApiResponse<ImportResult>>), ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can import inventory")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
     let csv_str = String::from_utf8(body.to_vec()).map_err(|_| ApiError::bad_request("Invalid UTF-8 in CSV"))?;
-    let result = s.import_csv(&bid, &csv_str).await?;
-    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.import", "inventory_item", format!("CSV import: {} new, {} updated, {} skipped", result.imported, result.updated, result.skipped)).actor(ctx.user_id.to_string()).meta(&result)).await;
+    let kind = params.get("type").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+    let (action, label, result) = match kind.as_str() {
+        "products" => ("inventory.import_products", "Products CSV import", s.import_products_csv(&bid, &csv_str).await?),
+        "ingredients" => ("inventory.import_ingredients", "Ingredients CSV import", s.import_ingredients_csv(&bid, &csv_str).await?),
+        "recipes" => ("inventory.import_recipes", "Recipes CSV import", s.import_recipes_csv(&bid, &csv_str).await?),
+        _ => ("inventory.import", "CSV import", s.import_csv(&bid, &csv_str).await?),
+    };
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, action, "inventory_item", format!("{}: {} new, {} updated, {} skipped", label, result.imported, result.updated, result.skipped)).actor(ctx.user_id.to_string()).meta(&result)).await;
     Ok(ApiResponse::ok(result))
 }
-pub async fn export_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<Response, ApiError> {
+pub async fn import_products_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, body: Bytes) -> Result<(StatusCode, Json<ApiResponse<ImportResult>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can import products")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let csv_str = String::from_utf8(body.to_vec()).map_err(|_| ApiError::bad_request("Invalid UTF-8 in CSV"))?;
+    let result = s.import_products_csv(&bid, &csv_str).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.import_products", "inventory_item", format!("Products CSV import: {} new, {} updated, {} skipped", result.imported, result.updated, result.skipped)).actor(ctx.user_id.to_string()).meta(&result)).await;
+    Ok(ApiResponse::ok(result))
+}
+pub async fn import_ingredients_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, body: Bytes) -> Result<(StatusCode, Json<ApiResponse<ImportResult>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can import ingredients")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let csv_str = String::from_utf8(body.to_vec()).map_err(|_| ApiError::bad_request("Invalid UTF-8 in CSV"))?;
+    let result = s.import_ingredients_csv(&bid, &csv_str).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.import_ingredients", "inventory_item", format!("Ingredients CSV import: {} new, {} updated, {} skipped ({} recipe products recalculated)", result.imported, result.updated, result.skipped, result.recalculated_products)).actor(ctx.user_id.to_string()).meta(&result)).await;
+    Ok(ApiResponse::ok(result))
+}
+pub async fn import_recipes_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, body: Bytes) -> Result<(StatusCode, Json<ApiResponse<ImportResult>>), ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can import recipes")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let csv_str = String::from_utf8(body.to_vec()).map_err(|_| ApiError::bad_request("Invalid UTF-8 in CSV"))?;
+    let result = s.import_recipes_csv(&bid, &csv_str).await?;
+    smeazy_common::audit::audit(&s.db, smeazy_common::audit::AuditEntry::new(&bid, "inventory.import_recipes", "recipe", format!("Recipes CSV import: {} linked, {} recalculated, {} skipped", result.linked_recipes, result.recalculated_products, result.skipped)).actor(ctx.user_id.to_string()).meta(&result)).await;
+    Ok(ApiResponse::ok(result))
+}
+pub async fn export_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>, Query(params): Query<HashMap<String,String>>) -> Result<Response, ApiError> {
     if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can export inventory")); }
     let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
-    let csv = s.export_csv(&bid).await?;
+    let kind = params.get("type").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+    let (filename, csv) = match kind.as_str() {
+        "products" => ("products_export.csv", s.export_products_csv(&bid).await?),
+        "ingredients" => ("ingredients_export.csv", s.export_ingredients_csv(&bid).await?),
+        "recipes" => ("recipes_export.csv", s.export_recipes_csv(&bid).await?),
+        _ => ("smeazy_inventory.csv", s.export_csv(&bid).await?),
+    };
     Ok(Response::builder().status(200)
-        .header(header::CONTENT_TYPE, "text/csv")
-        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"smeazy_inventory.csv\"")
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", filename))
+        .body(axum::body::Body::from(csv)).unwrap())
+}
+pub async fn export_products_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<Response, ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can export products")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let csv = s.export_products_csv(&bid).await?;
+    Ok(Response::builder().status(200)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"products_export.csv\"")
+        .body(axum::body::Body::from(csv)).unwrap())
+}
+pub async fn export_ingredients_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<Response, ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can export ingredients")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let csv = s.export_ingredients_csv(&bid).await?;
+    Ok(Response::builder().status(200)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"ingredients_export.csv\"")
+        .body(axum::body::Body::from(csv)).unwrap())
+}
+pub async fn export_recipes_csv(State(s): State<InvState>, Extension(ctx): Extension<TenantContext>) -> Result<Response, ApiError> {
+    if !smeazy_common::roles::is_manager_or_admin(&ctx) { return Err(ApiError::forbidden("Only admins and managers can export recipes")); }
+    let bid = ctx.business_id.ok_or_else(|| ApiError::forbidden("No business context"))?.to_string();
+    let csv = s.export_recipes_csv(&bid).await?;
+    Ok(Response::builder().status(200)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"recipes_export.csv\"")
         .body(axum::body::Body::from(csv)).unwrap())
 }
 

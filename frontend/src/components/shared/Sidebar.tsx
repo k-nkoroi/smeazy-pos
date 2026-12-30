@@ -105,7 +105,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
           <div className="min-w-0">
             <p className="text-sm font-bold text-white truncate">{business?.name ?? 'SMEazy POS'}</p>
             <p className="text-[11px] text-slate-400 truncate">
-              {isRemoteExec ? 'Remote Snapshot · v4.3.0' : remoteMode === 'live' ? 'Remote Live · v4.3.0' : execOnly ? 'Executive Suite · v4.3.0' : 'SMEazy POS · v4.3.0'}
+              {isRemoteExec ? 'Remote Snapshot · v4.4.0' : remoteMode === 'live' ? 'Remote Live · v4.4.0' : execOnly ? 'Executive Suite · v4.4.0' : 'SMEazy POS · v4.4.0'}
             </p>
           </div>
         </div>
@@ -208,7 +208,7 @@ export function Sidebar({ mobileOpen = false, onClose }: SidebarProps) {
   return (
     <>
       {/* Desktop fixed sidebar */}
-      <aside className="hidden lg:flex w-56 bg-slate-900 h-screen flex-col fixed left-0 top-0 z-30 print:hidden">
+      <aside className="hidden lg:flex w-56 bg-slate-900 h-dvh-screen flex-col fixed left-0 top-0 z-30 print:hidden">
         {sidebarContent}
       </aside>
 

@@ -7,6 +7,7 @@ import { api, apiErrorMessage, authApi, receiptTemplatesApi, setSupabaseCloudCon
 import { useAuthStore, useDeviceStore } from '../hooks/useAuth'
 import { formatGraceCountdown, formatLicenseCycleLabel, isLicenseLocked, useLicenseStore } from '../hooks/useLicenseStore'
 import { ConnectionAndSyncSection } from '../components/settings/ConnectionAndSyncSection'
+import { DigiTaxFiscalSection } from '../components/settings/DigiTaxFiscalSection'
 import { can } from '../lib/permissions'
 import {
   getPn532PortOverride,
@@ -837,6 +838,9 @@ export default function SettingsPage() {
           </p>
         </div>
 
+        {/* KRA eTIMS Compliance (DigiTax Kenya BYOK) */}
+        <DigiTaxFiscalSection canEdit={canEditCompany} />
+
         {/* M-Pesa Daraja (scaffold — activated in a later update) */}
         <div className="card p-6">
           <div className="flex items-center justify-between mb-4">
@@ -1033,7 +1037,7 @@ export default function SettingsPage() {
               <h2 className="font-semibold text-lg">Software Update</h2>
             </div>
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">
-              Current: v{updateInfo?.current_version ?? '4.3.0'}
+              Current: v{updateInfo?.current_version ?? '4.4.0'}
             </span>
           </div>
           {!isDesktopApp() ? (

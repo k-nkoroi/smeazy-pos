@@ -590,6 +590,41 @@ impl PosService {
             .bind(&ledger_id).bind(&bid).bind(total).bind(order_id)
             .execute(&mut *tx).await.map_err(ApiError::from)?;
 
+        // Atomic offline-safe DigiTax Kenya eTIMS fiscal outbox enqueue (no-op if fiscal disabled)
+        let primary_payment_method = req
+            .payments
+            .first()
+            .map(|p| p.method.as_str())
+            .unwrap_or("cash");
+        let fiscal_lines: Vec<smeazy_common::fiscal::FiscalSaleLineInput> = items
+            .iter()
+            .map(|it| smeazy_common::fiscal::FiscalSaleLineInput {
+                local_item_id: it.item_id.clone(),
+                sku: it.sku.clone(),
+                name: it.name.clone(),
+                quantity: it.quantity as f64,
+                unit_price: it.unit_price,
+                discount: it.discount,
+            })
+            .collect();
+        smeazy_common::fiscal::enqueue_digitax_sale_tx(
+            &mut tx,
+            smeazy_common::fiscal::EnqueueFiscalSaleInput {
+                business_id: &bid,
+                order_id,
+                total_amount: total,
+                vat_rate_pct,
+                order_discount: persisted_order_discount,
+                payment_method: primary_payment_method,
+                customer_name: order.customer_name.as_deref(),
+                customer_phone: order.customer_phone.as_deref(),
+                cashier_id: &ctx.user_id.to_string(),
+                items: fiscal_lines,
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
+
         // Atomic cross-platform Supabase sync_outbox enqueue for order + line items
         smeazy_common::sync_outbox::enqueue_sync_event_tx(
             &mut tx,
@@ -2257,7 +2292,36 @@ impl PosService {
             }
         }
 
-        // 5. Atomic audit trail entry
+        // 5. Atomic offline-safe DigiTax Credit Note enqueue when fiscal sync is active
+        let vat_rate_pct_cn: f64 = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT value FROM business_settings WHERE business_id=? AND key='vat_rate'",
+        )
+        .bind(&bid)
+        .fetch_optional(&mut *tx)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(16.0);
+        smeazy_common::fiscal::enqueue_digitax_credit_note_tx(
+            &mut tx,
+            smeazy_common::fiscal::EnqueueFiscalCreditNoteInput {
+                business_id: &bid,
+                refund_request_id: id,
+                original_order_id: &rr.order_id,
+                refund_amount,
+                vat_rate_pct: vat_rate_pct_cn,
+                refund_method: &rr.refund_method,
+                reason: &rr.reason,
+                explicit_reason_code: None,
+                customer_name: order.customer_name.as_deref(),
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
+
+        // 6. Atomic audit trail entry
         let order_no = format!("#{}", Self::short_order_no(&rr.order_id));
         smeazy_common::audit::audit_tx(
             &mut tx,
@@ -2917,5 +2981,86 @@ mod tests {
         assert!((chk2.total - 1300.0).abs() < 0.001);
         let closed2 = svc.get_order(&o2.id).await.unwrap();
         assert!((closed2.discount - 200.0).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn digitax_offline_checkout_and_refund_enqueue_outbox_with_qr_and_levies() {
+        let fx = TestFixture::new().await;
+        let svc = make_pos_service(&fx);
+        let cashier = fx.cashier_ctx();
+        let owner = fx.admin_ctx();
+        let bid = fx.business_id.to_string();
+
+        // Enable DigiTax Kenya BYOK config locally (no network call required!)
+        sqlx::query(
+            "INSERT INTO company_fiscal_config (
+                company_id, provider, environment, api_key_enc, api_key_masked,
+                enabled, auto_submit_on_checkout, digitax_business_id, auth_header_mode,
+                default_catering_levy_pct, default_service_charge_pct
+            ) VALUES (?, 'digitax', 'sandbox', 'enc:v1:dummy', 'dt_s••••1234', 1, 1, 'COTR-KE-01', 'bearer', 2.0, 10.0)",
+        )
+        .bind(&bid)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+
+        let order = svc.create_order(&cashier, CreateOrderReq {
+            table_id: None, table_name: Some("Pool 4".into()), guest_count: Some(2),
+            waitstaff_id: None, waitstaff_name: None, customer_name: Some("Amina".into()),
+            customer_phone: Some("0712345678".into()), notes: None,
+        }).await.unwrap();
+        svc.add_item(&cashier, &order.id, AddItemReq {
+            item_id: None, name: "Grilled Tilapia".into(), sku: Some("KIT-TIL".into()),
+            quantity: 1, unit_price: 1280.0, notes: None,
+        }).await.unwrap();
+
+        // 1. Offline checkout succeeds immediately and atomically creates fiscal_outbox sale row
+        let chk = svc.checkout(&cashier, &order.id, CheckoutReq {
+            payments: vec![ConfirmPaymentReq { method: "mpesa".into(), amount: 1280.0, reference: Some("SLK9988".into()) }],
+            discount: None, discount_type: None, authorized_by: None, allow_partial: None,
+        }).await.unwrap();
+        assert_eq!(chk.status, "paid");
+
+        let (state, trader_inv, offline_qr, cat_levy, sc_amt): (String, String, String, f64, f64) =
+            sqlx::query_as(
+                "SELECT submission_state, trader_invoice_number, offline_qr_url, catering_levy_amount, service_charge_amount
+                 FROM fiscal_outbox WHERE business_id = ? AND local_sale_id = ? AND doc_type = 'invoice'",
+            )
+            .bind(&bid)
+            .bind(&order.id)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+        assert_eq!(state, "local_pending");
+        assert!(trader_inv.len() <= 50);
+        assert!(offline_qr.starts_with("https://receipt.dg.tax/r/COTR-KE-01/"));
+        assert!((cat_levy - 20.0).abs() < 0.01);
+        assert!((sc_amt - 100.0).abs() < 0.01);
+
+        // 2. Approved refund atomically enqueues a DigiTax Credit Note with KRA reason code 03 (Damaged)
+        let rr = svc.create_refund_request(&cashier, CreateRefundRequestReq {
+            order_id: order.id.clone(),
+            payment_id: None,
+            request_type: "refund".into(),
+            amount: 1280.0,
+            refund_method: Some("mpesa".into()),
+            reason: "Damaged dish returned".into(),
+            restock_items: Some(false),
+        }).await.unwrap();
+        svc.approve_refund_request(&owner, &rr.request.id, ReviewRefundRequestReq {
+            review_notes: Some("Approved by manager".into()),
+        }).await.unwrap();
+
+        let (cn_state, cn_reason, cn_orig): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT submission_state, credit_note_reason_code, original_sale_id
+             FROM fiscal_outbox WHERE business_id = ? AND doc_type = 'credit_note'",
+        )
+        .bind(&bid)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+        assert_eq!(cn_state, "local_pending");
+        assert_eq!(cn_reason, "03");
+        assert_eq!(cn_orig.as_deref(), Some(order.id.as_str()));
     }
 }

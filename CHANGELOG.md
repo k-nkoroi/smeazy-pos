@@ -4,6 +4,27 @@ All notable changes to SMEazy POS are documented in this file.
 
 ---
 
+## v4.4.0
+
+### Android CSV Import Fix & Separate Products / Ingredients / Recipes CSV Import/Export (`crates/smeazy-inventory`, `frontend/src/lib/download.ts`, `InventoryCsvModal.tsx`, `InventoryPage.tsx`)
+- **Fixed Greyed-Out `.csv` Files on Android SAF/WebView:** Replaced strict `accept=".csv"` with `CSV_FILE_ACCEPT` (`*/*` on Android WebView + permissive CSV MIME types on desktop) paired with client-side filename/header validation (`readAndValidateCsvFile`) and Android-safe export fallbacks (Tauri Dialog/FS → Web Share file sheet → Blob download).
+- **Separate Products, Ingredients & Recipes Import/Export:** Added dedicated endpoints (`POST/GET /inventory/{import,export}/{products,ingredients,recipes}` alongside backward-compatible `/inventory/{import,export}`) and a guided 3-step **Import / Export CSV** modal (`1. Products → 2. Ingredients → 3. Recipes`) with downloadable sample templates:
+  - **Products (`products_export.csv`):** `id,name,category,sku,sale_price,cost_price,stock_qty,reorder_level,is_assembled,production_mode,image_url,tags` (auto-creates missing categories, preserves FEFO batches on stock reduction).
+  - **Ingredients (`ingredients_export.csv`):** `id,name,unit,cost_price,stock_qty,reorder_level`.
+  - **Recipes (`recipes_export.csv`):** `products,ingredients` enforcing strictly unique product rows and pipe-separated ingredient lists (`ING-001|ING-002` or `ING-001:0.5|ING-002:0.1`), automatically marking linked products `is_assembled = 1` and recalculating sellable product stock (`floor(min(ingredient_stock / recipe_qty))`).
+
+### DigiTax Kenya (`https://api.digitax.tech/ke/v2`) eTIMS OSCU BYOK Integration (`migrations/1008_v4_4_0_digitax_fiscal_and_levies.sql`, `crates/smeazy-common/src/fiscal.rs`, `crates/smeazy-api/src/fiscal/`, `DigiTaxFiscalSection.tsx`, `ReceiptModal.tsx`, `PosOrderPage.tsx`)
+- **Provider-Agnostic `FiscalAdapter` & Local AES-256-GCM BYOK Vault:** Added additive migration `1008` extending `company_fiscal_config`, `fiscal_item_map`, and `fiscal_outbox` without touching shipped migration `1005`. Stores each company's DigiTax Business ID, API Key (`Authorization: Bearer` or `X-API-Key`), optional Svix Webhook Secret (`whsec_...`), and hospitality defaults (**Catering Levy %** & **Service Charge %**) strictly locally — excluded from `SYNC_TABLES`, `sync_outbox`, and cloud backups.
+- **Zero-Blocking Offline Checkout, Credit Notes & Offline Thermal QR:** POS checkouts and approved refunds atomically enqueue `fiscal_outbox` sales & credit notes (mapping KRA reason codes `01`–`06`) with sanitized `trader_invoice_number` (`<= 50` chars, `[A-Za-z0-9\-_.,]`) and immediate offline QR URL (`https://receipt.dg.tax/r/{business_id}/{trader_invoice_number}`), rendering crisp black-only thermal QR codes on receipts right away and upgrading to KRA receipt number + `etims_qr_url` once synced.
+- **Background Worker, KRA Item Mapper & Svix Webhook Receiver:** Added 20s exponential-backoff outbox drainer (suppressed in `LAN_CLIENT` mode), **Settings → KRA eTIMS Compliance (DigiTax Kenya BYOK)** UI with Test Connection, Sync Menu Items, KRA Tax Type (`A|B|C|D`) & Catering Levy mapper, Queue Monitor (**Process Now** / **Retry Failed**), and optional raw-body `POST /fiscal/digitax/webhook` with constant-time Svix HMAC-SHA256 verification (±5m timestamp replay guard + `fiscal_webhook_events` deduplication).
+
+### Android Screen Fit, System-Bar Insets & CSP Hardening (`MainActivity.kt`, `themes.xml`, `index.css`, `Layout.tsx`, `PosOrderPage.tsx`, `src-tauri/tauri.conf.json`)
+- **Eliminated Bottom Navigation Bar & Status Bar Overlap (Android 11–16+):** Configured dark `#0F172A` system bars via `SystemBarStyle.dark` and attached `ViewCompat.setOnApplyWindowInsetsListener` on `android.R.id.content` applying `systemBars() or displayCutout() or ime()` padding natively so the WebView never renders underneath 3-button or gesture navigation bars, notches, or the soft keyboard.
+- **Dynamic Viewport (`100dvh`) & Safe-Area Layouts:** Switched rigid `h-screen` / `min-h-screen` layouts to `h-dvh-screen` / `min-h-dvh-screen` and added `pb-mobile-nav` / `safe-bottom` padding across `Layout.tsx`, `PosOrderPage.tsx`, `FloorPlanPage.tsx`, `KitchenPage.tsx`, `LoginPage.tsx`, `RegisterPage.tsx`, `Sidebar.tsx`, and `DemoRibbon.tsx`.
+- **Android WebView CSP Fix:** Replaced invalid wildcard RFC1918 IP literals in `src-tauri/tauri.conf.json` `connect-src` with clean `http: https: ws: wss:` and allowed Google Fonts stylesheets/fonts while leaving `plugins.updater.pubkey` untouched.
+
+---
+
 ## v4.3.0
 
 ### Staff Shift Management with Provisioned RFID Badges (`migrations/1007_v4_3_0_staff_shifts_and_rfid.sql`, `crates/smeazy-iam/src/shifts.rs`, `StaffShiftsPanel.tsx`, `StaffPage.tsx`, `LoginPage.tsx`)

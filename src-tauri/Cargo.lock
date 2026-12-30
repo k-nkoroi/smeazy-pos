@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "smeazy-api"
-version = "4.3.0"
+version = "4.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4379,7 +4379,7 @@ dependencies = [
 
 [[package]]
 name = "smeazy-pos-app"
-version = "4.3.0"
+version = "4.4.0"
 dependencies = [
  "argon2",
  "axum",

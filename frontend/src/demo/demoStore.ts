@@ -54,14 +54,14 @@ function readFromStorage(): DemoState | null {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (parsed && parsed.schema_version === '4.3.0' && parsed.business) return parsed
+      if (parsed && parsed.schema_version === '4.4.0' && parsed.business) return parsed
     }
   } catch { /* ignore */ }
   try {
     const raw = sessionStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (parsed && parsed.schema_version === '4.3.0' && parsed.business) return parsed
+      if (parsed && parsed.schema_version === '4.4.0' && parsed.business) return parsed
     }
   } catch { /* ignore */ }
   return null

@@ -45,7 +45,7 @@ pub async fn health_check(State(st): State<HealthState>) -> Json<Value> {
         "port": st.port,
         "db": "sqlite (offline-first)",
         "business": business,
-        "modules": ["iam", "pos", "inventory", "tables", "kitchen", "analytics", "accommodation", "sync"],
-        "features": ["floor_plan", "split_payments", "kitchen_screen", "csv_import_export", "product_categories", "zero_port_ipc", "sync_outbox", "cloud_backup", "staff_rfid_shifts"]
+        "modules": ["iam", "pos", "inventory", "tables", "kitchen", "analytics", "accommodation", "sync", "fiscal"],
+        "features": ["floor_plan", "split_payments", "kitchen_screen", "csv_import_export", "split_csv_import_export", "product_categories", "zero_port_ipc", "sync_outbox", "cloud_backup", "staff_rfid_shifts", "digitax_etims"]
     }))
 }

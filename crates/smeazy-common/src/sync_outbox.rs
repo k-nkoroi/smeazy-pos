@@ -40,6 +40,8 @@ pub const FORBIDDEN_SECRET_FIELDS: &[&str] = &[
     "daraja_consumer_secret",
     "daraja_passkey",
     "risiti_api_key",
+    "digitax_api_key",
+    "digitax_webhook_secret",
     "webhook_secret",
     "pesapal_consumer_secret",
     "paystack_secret_key",
@@ -69,6 +71,7 @@ pub fn is_secret_field_name(key: &str) -> bool {
         || k.starts_with("mpesa_consumer_")
         || k.starts_with("jwt_")
         || k.starts_with("risiti_")
+        || k.starts_with("digitax_")
         || k == "members_supabase_key"
         || k == "members_pos_staff_api_key"
         || k == "pos_staff_api_key"

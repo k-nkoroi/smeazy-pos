@@ -1,10 +1,10 @@
-import { useEffect, useState, useRef } from 'react'
-import { Plus, Upload, Download, AlertTriangle, Search, Edit2, Package, Tag, ClipboardList, ShoppingCart, Truck, Printer, CheckCircle2, Building, Soup, ChefHat, X, Trash2, Layers, PlayCircle, CheckSquare, RefreshCw, Lock, Power, RotateCcw } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Plus, FileSpreadsheet, AlertTriangle, Search, Edit2, Package, Tag, ClipboardList, ShoppingCart, Truck, Printer, CheckCircle2, Building, Soup, ChefHat, X, Trash2, Layers, PlayCircle, CheckSquare, RefreshCw, Lock, Power, RotateCcw } from 'lucide-react'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { Layout } from '../components/shared/Layout'
 import { inventoryApi } from '../lib/api'
-import { saveBlob } from '../lib/download'
+import { InventoryCsvModal } from '../components/inventory/InventoryCsvModal'
 import { DEPARTMENTS, can } from '../lib/permissions'
 import { useAuthStore } from '../hooks/useAuth'
 import { Spinner } from '../components/shared/Spinner'
@@ -38,8 +38,7 @@ export default function InventoryPage() {
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [activeCat, setActiveCat] = useState('all')
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const [importLoading, setImportLoading] = useState(false)
+  const [showCsvModal, setShowCsvModal] = useState(false)
   const [syncingCloudMenu, setSyncingCloudMenu] = useState(false)
 
   // Modals
@@ -405,25 +404,6 @@ export default function InventoryPage() {
   }
   function removeComponent(i: number) { setRecipeData(p => ({ ...p, components: p.components.filter((_, idx) => idx !== i) })) }
 
-  async function handleImport(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]; if (!file) return
-    setImportLoading(true)
-    try {
-      const text = await file.text()
-      const res = await inventoryApi.importCsv(text)
-      const d = res.data.data
-      toast.success(`${d.imported} new, ${d.updated} updated${d.skipped ? `, ${d.skipped} skipped` : ''}`)
-      load()
-    } catch { toast.error('Import failed') }
-    finally { setImportLoading(false); if (fileInputRef.current) fileInputRef.current.value = '' }
-  }
-  async function handleExport() {
-    const res = await inventoryApi.exportCsv().catch(() => null); if (!res) return toast.error('Export failed')
-    const blob = res.data instanceof Blob ? res.data : new Blob([res.data], { type: 'text/csv' })
-    const ok = await saveBlob('smeazy_inventory.csv', blob)
-    if (ok) toast.success('Inventory exported')
-  }
-
   async function handleSyncMenuToCloud() {
     setSyncingCloudMenu(true)
     try {
@@ -633,11 +613,9 @@ export default function InventoryPage() {
         </div>
         <div className="flex gap-2 flex-wrap">
           {canEdit && <>
-            <input type="file" ref={fileInputRef} accept=".csv" onChange={handleImport} className="hidden" />
-            <button onClick={() => fileInputRef.current?.click()} disabled={importLoading} className="btn-secondary flex items-center gap-2">
-              {importLoading ? <Spinner size="sm" /> : <Upload className="w-4 h-4" />} Import CSV
+            <button onClick={() => setShowCsvModal(true)} className="btn-secondary flex items-center gap-2">
+              <FileSpreadsheet className="w-4 h-4" /> Import / Export CSV
             </button>
-            <button onClick={handleExport} className="btn-secondary flex items-center gap-2"><Download className="w-4 h-4" /> Export CSV</button>
             <button onClick={handleSyncMenuToCloud} disabled={syncingCloudMenu} className="btn-secondary flex items-center gap-2 border-emerald-300 text-emerald-700 hover:bg-emerald-50" title="Push current POS menu items, prices, and stock availability to Supabase public_menu_items for the QR Digital Menu">
               {syncingCloudMenu ? <Spinner size="sm" /> : <RefreshCw className="w-4 h-4" />} Sync Menu to QR Cloud
             </button>
@@ -1749,6 +1727,11 @@ export default function InventoryPage() {
           </div>
         </div>
       )}
+      <InventoryCsvModal
+        open={showCsvModal}
+        onClose={() => setShowCsvModal(false)}
+        onImported={load}
+      />
     </Layout>
   )
 }

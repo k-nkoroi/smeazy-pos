@@ -31,6 +31,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 pub mod crypto;
 mod discovery;
+pub mod fiscal;
 mod health;
 mod internal;
 pub mod licensing;
@@ -95,6 +96,7 @@ pub struct AppState {
     pub accommodation_svc: Arc<AccommodationService>,
     pub sync_state: sync::SyncState,
     pub license_state: licensing::LicenseApiState,
+    pub fiscal_state: fiscal::FiscalApiState,
 }
 
 /// Request envelope for zero-port in-process Tauri IPC dispatch (`local_api_request`).
@@ -220,6 +222,12 @@ pub async fn init_app_state(config: ServerConfig) -> anyhow::Result<AppState> {
     );
     let license_state =
         licensing::LicenseApiState::new(db.clone(), iam_svc.clone(), auth_state.clone());
+    let fiscal_state = fiscal::FiscalApiState::new(
+        db.clone(),
+        jwt_secret.clone(),
+        config.runtime_mode.clone(),
+        auth_state.clone(),
+    );
 
     Ok(AppState {
         db,
@@ -237,6 +245,7 @@ pub async fn init_app_state(config: ServerConfig) -> anyhow::Result<AppState> {
         accommodation_svc,
         sync_state,
         license_state,
+        fiscal_state,
     })
 }
 
@@ -245,6 +254,7 @@ pub async fn init_app_state(config: ServerConfig) -> anyhow::Result<AppState> {
 pub fn spawn_background_workers(state: &AppState) {
     sync::spawn_auto_sync_loop(state.sync_state.clone());
     licensing::spawn_license_heartbeat_loop(state.license_state.clone());
+    fiscal::spawn_fiscal_worker(state.fiscal_state.clone());
 
     let sweep_svc = state.accommodation_svc.clone();
     tokio::spawn(async move {
@@ -329,6 +339,7 @@ pub fn build_router(
             state.sync_state.clone(),
             state.auth_state.clone(),
         ))
+        .merge(fiscal::fiscal_routes(state.fiscal_state.clone()))
         .layer(axum::middleware::from_fn_with_state(
             state.license_state.clone(),
             licensing::enforce_company_license,

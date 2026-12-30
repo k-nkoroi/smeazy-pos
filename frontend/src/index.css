@@ -10,6 +10,9 @@
 
 .safe-top { padding-top: env(safe-area-inset-top, 0px); }
 .safe-bottom { padding-bottom: env(safe-area-inset-bottom, 0px); }
+.h-dvh-screen { height: 100vh; height: 100dvh; }
+.min-h-dvh-screen { min-height: 100vh; min-height: 100dvh; }
+.pb-mobile-nav { padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px)); }
 
 @layer components {
   .btn-primary {

@@ -179,11 +179,13 @@ export function DemoRibbon() {
           top: var(--smeazy-demo-ribbon-h) !important;
           height: calc(100vh - var(--smeazy-demo-ribbon-h)) !important;
         }
-        html.smeazy-demo-ribbon-active .h-screen:not(aside) {
-          height: calc(100vh - var(--smeazy-demo-ribbon-h)) !important;
+        html.smeazy-demo-ribbon-active .h-screen:not(aside),
+        html.smeazy-demo-ribbon-active .h-dvh-screen:not(aside) {
+          height: calc(100dvh - var(--smeazy-demo-ribbon-h)) !important;
         }
-        html.smeazy-demo-ribbon-active .min-h-screen {
-          min-height: calc(100vh - var(--smeazy-demo-ribbon-h)) !important;
+        html.smeazy-demo-ribbon-active .min-h-screen,
+        html.smeazy-demo-ribbon-active .min-h-dvh-screen {
+          min-height: calc(100dvh - var(--smeazy-demo-ribbon-h)) !important;
         }
         html.smeazy-demo-ribbon-active header.sticky.top-0,
         html.smeazy-demo-ribbon-active div.sticky.top-0 {
@@ -199,7 +201,7 @@ export function DemoRibbon() {
             <ShieldCheck className="w-3 h-3" /> LIVE DEMO
           </span>
           <span className="font-semibold truncate hidden md:inline">
-            SMEazy POS v4.3.0 · Savannah Breeze Resort (In-Browser Sample Data)
+            SMEazy POS v4.4.0 · Savannah Breeze Resort (In-Browser Sample Data)
           </span>
         </div>
 
